@@ -1,0 +1,74 @@
+# Graphify ignore file for pacebase
+# Controls which files/directories Graphify excludes from code graph extraction.
+#
+# Graphify automatically ignores:
+#   .git/, .graphify/, graphify-out/
+#   node_modules/, __pycache__/, .venv/, venv/
+#   *.pyc, *.pyo, *.so, *.dll, *.dylib
+#   .DS_Store, Thumbs.db
+#
+# Add project-specific paths below.
+
+# Virtual environments
+.venv/
+venv/
+env/
+.env/
+
+# Python
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+*.egg
+
+# Node / Frontend
+node_modules/
+.next/
+dist-frontend/
+.cache/
+
+# Databases/SQLite
+*.sqlite
+*.sqlite3
+*.db
+*.db-journal
+*.db-wal
+
+# Environment & secrets
+.env
+.env.*
+*.env.local
+*.env.production
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Data artifacts (raw fitness data dumps, etc.)
+data/raw/
+data/cache/
+
+# Logs
+*.log
+logs/
+
+# Test artifacts
+htmlcov/
+.coverage
+coverage.xml
+.tox/
+
+# Docker
+.docker/
+
+# OS files
+.DS_Store
+Thumbs.db
