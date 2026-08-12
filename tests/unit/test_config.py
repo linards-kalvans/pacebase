@@ -1,0 +1,111 @@
+"""Unit tests for configuration (Task 1).
+
+Covers:
+- Missing INTERVALS_API_KEY → ConfigurationError
+- Secrets never in repr/errors
+- Optional .env reading
+- All five supported env vars
+- Default values
+"""
+
+import dataclasses
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from pacebase.config import (  # type: ignore[import-untyped]
+    ConfigurationError,
+    load_settings,
+)
+
+# ---------------------------------------------------------------------------
+# Mandatory key
+# ---------------------------------------------------------------------------
+
+
+def test_load_settings_rejects_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Missing INTERVALS_API_KEY must raise ConfigurationError mentioning the var name."""
+    monkeypatch.delenv("INTERVALS_API_KEY", raising=False)
+    with pytest.raises(ConfigurationError, match="INTERVALS_API_KEY"):
+        load_settings()
+
+
+def test_load_settings_rejects_empty_api_key() -> None:
+    """Empty INTERVALS_API_KEY must raise ConfigurationError."""
+    with pytest.raises(ConfigurationError, match="INTERVALS_API_KEY"):
+        load_settings(env={"INTERVALS_API_KEY": ""})
+
+
+# ---------------------------------------------------------------------------
+# Secret safety
+# ---------------------------------------------------------------------------
+
+
+def test_settings_repr_never_prints_api_key() -> None:
+    """Settings.__repr__ must not include the secret value."""
+    settings = load_settings(env={"INTERVALS_API_KEY": "sk-test-secret-value-12345"})
+    rep = repr(settings)
+    assert "sk-test-secret-value-12345" not in rep
+
+
+def test_configuration_error_never_includes_secret() -> None:
+    """Errors during settings load must never include the key value."""
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_settings(env={"INTERVALS_API_KEY": "s3cr3t!", "PACEBASE_TIMEZONE": "Mars/Nowhere"})
+    assert "s3cr3t!" not in str(exc_info.value)
+    assert "s3cr3t!" not in repr(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Full input coverage
+# ---------------------------------------------------------------------------
+
+
+def test_load_settings_reads_all_env_variables() -> None:
+    """All five recognised env vars are mapped to Settings fields."""
+    settings = load_settings(
+        env={
+            "INTERVALS_API_KEY": "key-1",
+            "PACEBASE_TIMEZONE": "Europe/Riga",
+            "INTERVALS_API_BASE_URL": "https://custom.example.com/v1",
+            "PACEBASE_DATABASE_PATH": "/tmp/custom.db",
+            "PACEBASE_LOG_LEVEL": "DEBUG",
+        }
+    )
+    assert settings.intervals_api_key == "key-1"
+    assert settings.timezone == ZoneInfo("Europe/Riga")
+    assert settings.intervals_api_base_url == "https://custom.example.com/v1"
+    assert settings.database_path == Path("/tmp/custom.db")
+    assert settings.log_level == "DEBUG"
+
+
+# ---------------------------------------------------------------------------
+# Default values
+# ---------------------------------------------------------------------------
+
+
+def test_load_settings_uses_defaults_when_env_not_set() -> None:
+    """Optional settings fall back to documented defaults."""
+    settings = load_settings(env={"INTERVALS_API_KEY": "key-1", "PACEBASE_TIMEZONE": "UTC"})
+    assert settings.intervals_api_base_url == "https://intervals.icu/api/v1"
+    assert settings.database_path == Path("pacebase.db")
+    assert settings.log_level == "INFO"
+
+
+def test_load_settings_default_timezone_is_utc() -> None:
+    """PACEBASE_TIMEZONE defaults to UTC when not provided."""
+    settings = load_settings(env={"INTERVALS_API_KEY": "key-1"})
+    assert settings.timezone == ZoneInfo("UTC")
+
+
+# ---------------------------------------------------------------------------
+# Frozen / immutability
+# ---------------------------------------------------------------------------
+
+
+def test_settings_is_frozen_dataclass() -> None:
+    """Settings must be immutable."""
+    settings = load_settings(env={"INTERVALS_API_KEY": "key-1"})
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        settings.log_level = "changed"  # type: ignore[misc]

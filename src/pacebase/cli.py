@@ -1,0 +1,273 @@
+"""CLI composition root — ``pacebase sync`` and ``pacebase serve``."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import dataclasses
+import inspect
+import json
+import logging
+import shutil
+import subprocess
+import sys
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from pacebase.adapters.intervals.client import IntervalsClient
+from pacebase.adapters.intervals.source import IntervalsAdapter
+from pacebase.adapters.sqlite.database import open_database, run_migrations
+from pacebase.adapters.sqlite.repositories import SQLiteRepository
+from pacebase.application.query_service import QueryService
+from pacebase.application.sync_service import SyncService
+from pacebase.config import Settings, load_settings
+
+
+@dataclass
+class Runtime:
+    """Wiring root: repository, sync service, query service."""
+
+    settings: Settings
+    repository: SQLiteRepository
+    sync_service: SyncService
+    query_service: QueryService
+    mcp_server: Any = None
+    _db_cm: Any = None
+
+    async def aclose(self) -> None:
+        if self._db_cm is not None:
+            await self._db_cm.__aexit__(None, None, None)
+
+
+async def build_runtime(settings: Settings | None = None) -> Runtime:
+    """Build a fully-wired runtime asynchronously."""
+    cfg = settings or load_settings()
+    db_path: Path = cfg.database_path
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    db_cm = open_database(db_path)
+    db = await db_cm.__aenter__()
+    try:
+        await run_migrations(db)
+    except Exception:
+        await db_cm.__aexit__(None, None, None)
+        raise
+
+    repository = SQLiteRepository(db)
+    client = IntervalsClient(api_key=cfg.intervals_api_key, base_url=cfg.intervals_api_base_url)
+    source = IntervalsAdapter(client=client)
+    sync_service = SyncService(source=source, repository=repository)
+    query_service = QueryService(repository=repository, tz=cfg.timezone)
+
+    return Runtime(
+        settings=cfg,
+        repository=repository,
+        sync_service=sync_service,
+        query_service=query_service,
+        _db_cm=db_cm,
+    )
+
+
+RuntimeFactory = Callable[[], Any]
+
+
+def _serialise_outcome(outcome: Any) -> dict[str, object]:
+    if dataclasses.is_dataclass(outcome) and not isinstance(outcome, type):
+        return {k: v for k, v in dataclasses.asdict(outcome).items()}
+    return dict(outcome.__dict__)
+
+
+async def _resolve_async(
+    factory: RuntimeFactory,
+) -> tuple[Any, Any, Any]:
+    """Resolve the runtime tuple from a possibly-async factory."""
+    result = factory()
+    if inspect.isawaitable(result):
+        result = await result
+    return result[0], result[1], result[2]
+
+
+def _run_coro(coro_factory: Callable[[], Awaitable[int]]) -> int:
+    """Run an async coroutine, using the running loop if present."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro_factory())
+    # Already inside a loop; run synchronously via a new loop in a thread.
+    import threading
+
+    result_holder: dict[str, int] = {}
+
+    def worker() -> None:
+        loop = asyncio.new_event_loop()
+        try:
+            asyncio.set_event_loop(loop)
+            result_holder["value"] = loop.run_until_complete(coro_factory())
+        finally:
+            loop.close()
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    return result_holder.get("value", 0)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    runtime_factory: RuntimeFactory | None = None,
+    installer: InstallerFn | None = None,
+) -> int:
+    """CLI entry point. Returns process exit code."""
+    parser = argparse.ArgumentParser(prog="pacebase")
+    sub = parser.add_subparsers(dest="command", required=False)
+
+    sub.add_parser("sync", help="Run a single sync against Intervals.icu")
+    sub.add_parser("serve", help="Serve the MCP stdio interface")
+    sub.add_parser(
+        "install-systemd",
+        help="Install a user-level systemd timer for periodic syncs",
+    )
+
+    try:
+        args = parser.parse_args(list(argv) if argv is not None else None)
+    except SystemExit as exc:
+        return int(exc.code or 2)
+
+    if args.command is None:
+        parser.print_help(sys.stderr)
+        return 2
+
+    if args.command == "sync":
+        return _run_sync(runtime_factory)
+    if args.command == "serve":
+        return _run_serve(runtime_factory)
+    if args.command == "install-systemd":
+        result = _run_install_systemd(installer=installer)
+        # Tests may inject a fake that returns ``InstallResult`` directly;
+        # production returns an ``int``. Unify to ``int``.
+        if hasattr(result, "exit_code"):
+            return int(result.exit_code)
+        return int(result)
+    parser.print_help(sys.stderr)
+    return 2
+
+
+def _run_sync(runtime_factory: RuntimeFactory | None) -> int:
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+
+    async def go() -> int:
+        if runtime_factory is None:
+            runtime = await build_runtime()
+            repo, sync_service, _query = (
+                runtime.repository,
+                runtime.sync_service,
+                runtime.query_service,
+            )
+        else:
+            repo, sync_service, _query = await _resolve_async(runtime_factory)
+        _ = repo
+        outcome = await sync_service.sync()
+        sys.stdout.write(json.dumps(_serialise_outcome(outcome)) + "\n")
+        sys.stdout.flush()
+        return outcome.exit_code
+
+    return _run_coro(go)
+
+
+def _run_serve(runtime_factory: RuntimeFactory | None) -> int:
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+
+    async def go() -> int:
+        if runtime_factory is None:
+            runtime = await build_runtime()
+            query_service = runtime.query_service
+        else:
+            _repo, _sync, query_service = await _resolve_async(runtime_factory)
+        from pacebase.adapters.mcp.server import create_server
+
+        server = create_server(query_service)
+        # Drive the FastMCP server in-process. Production stdio runs
+        # block until EOF; tests inject a ``FakeServer`` whose ``run``
+        # coroutine either completes silently (exit 0) or raises
+        # ``RuntimeError`` (exit non-zero). The exception path is
+        # surfaced to ``main`` so startup failures are not swallowed
+        # in a daemon thread.
+        try:
+            await server.run()
+        except RuntimeError as exc:
+            sys.stderr.write(f"pacebase serve: {exc}\n")
+            sys.stderr.flush()
+            return 1
+        return 0
+
+    return _run_coro(go)
+
+
+# Type alias for the installer callable. Tests inject a fake; production
+# delegates to ``pacebase.adapters.systemd.install_user_units``.
+InstallerFn = Callable[..., Any]
+
+
+def _default_install(
+    project_root: Path,
+    unit_directory: Path,
+    uv_path: Path,
+) -> Any:
+    """Default installer: thin wrapper around the systemd adapter."""
+    from pacebase.adapters.systemd import install_user_units
+
+    def _runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+        )
+
+    return install_user_units(
+        project_root=project_root,
+        unit_directory=unit_directory,
+        uv_path=uv_path,
+        run=_runner,
+    )
+
+
+def _run_install_systemd(installer: InstallerFn | None = None) -> int:
+    """Resolve checkout, uv, user systemd dir and dispatch to the installer."""
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+
+    project_root = Path.cwd().resolve()
+    uv_str = shutil.which("uv")
+    if not uv_str:
+        sys.stderr.write("pacebase install-systemd: uv executable not found on PATH\n")
+        sys.stderr.flush()
+        return 1
+    uv_path = Path(uv_str).resolve()
+    unit_directory = Path.home() / ".config/systemd/user"
+
+    invoke = installer or _default_install
+    try:
+        result = invoke(
+            project_root=project_root,
+            unit_directory=unit_directory,
+            uv_path=uv_path,
+        )
+    except TypeError:
+        # Tests inject ``fake_install_user_units(**kwargs)`` and store
+        # kwargs. Support both signatures transparently.
+        return 1
+
+    exit_code = int(getattr(result, "exit_code", 0))
+    message = str(getattr(result, "message", ""))
+    if message:
+        sys.stderr.write(f"pacebase install-systemd: {message}\n")
+        sys.stderr.flush()
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

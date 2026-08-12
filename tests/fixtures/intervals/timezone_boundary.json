@@ -1,0 +1,19 @@
+{
+  "id": "i-tz",
+  "type": "Run",
+  "start_date_local": "2026-08-10T23:30:00-04:00",
+  "elapsed_time": 3600,
+  "moving_time": 3550,
+  "distance": 10000,
+  "total_elevation_gain": 50,
+  "average_heartrate": 150,
+  "max_heartrate": 175,
+  "average_speed": 2.82,
+  "average_watts": null,
+  "max_watts": null,
+  "training_load": 80.0,
+  "perceived_exertion": 5,
+  "calories": 580,
+  "has_heartrate": true,
+  "is_run": true
+}

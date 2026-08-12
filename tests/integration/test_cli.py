@@ -1,0 +1,427 @@
+"""Integration tests for CLI entry point (Task 9).
+
+Covers:
+- main with sync subcommand returns exit 0 on clean outcome
+- main with sync returns exit 2 on partial failure
+- main with sync returns exit 1 on fatal error
+- main with serve starts MCP stdio server with no HTTP kwargs
+- Secret values never appear in stderr/logs
+- Sync JSON outcome written to stdout
+- argparse subcommands sync and serve
+"""
+
+from datetime import UTC
+from typing import Any
+
+import pytest
+
+from pacebase.application.query_service import QueryService  # type: ignore[import-untyped]
+from pacebase.application.sync_service import SyncOutcome  # type: ignore[import-untyped]
+from pacebase.cli import main  # type: ignore[import-untyped]
+from tests.integration.conftest import FakeReader
+
+# ---------------------------------------------------------------------------
+# Fake runtime factory
+# ---------------------------------------------------------------------------
+
+
+class FakeRuntime:
+    """Captures calls to build_runtime and lets tests control outcomes."""
+
+    def __init__(self) -> None:
+        self.sync_outcome: SyncOutcome = SyncOutcome(
+            exit_code=0,
+            raw_payloads_written=0,
+            activities_written=0,
+            wellness_written=0,
+            streams_written=0,
+            item_error_count=0,
+        )
+        self.run_kwargs: dict[str, Any] = {}
+        self.server_called = False
+
+    class FakeSyncService:
+        def __init__(self, parent: FakeRuntime) -> None:
+            self._parent = parent
+
+        async def sync(self) -> SyncOutcome:
+            return self._parent.sync_outcome
+
+    def build(self) -> tuple[Any, Any, Any]:
+        """Build runtime: returns (repository, sync_service, query_service)."""
+
+        class FakeRepo:
+            async def apply_migrations(self) -> None:
+                pass
+
+        return (
+            FakeRepo(),
+            self.FakeSyncService(self),
+            QueryService(repository=FakeReader(), tz=UTC),
+        )
+
+
+@pytest.fixture
+def fake_runtime() -> FakeRuntime:
+    """Return a FakeRuntime instance for CLI tests."""
+    return FakeRuntime()
+
+
+# ---------------------------------------------------------------------------
+# Sync: exit codes
+# ---------------------------------------------------------------------------
+
+
+def test_sync_subcommand_returns_zero_for_clean_outcome(
+    fake_runtime: FakeRuntime,
+) -> None:
+    """Clean sync → exit code 0."""
+    fake_runtime.sync_outcome = SyncOutcome(
+        exit_code=0,
+        raw_payloads_written=5,
+        activities_written=3,
+        wellness_written=2,
+        streams_written=4,
+        item_error_count=0,
+    )
+
+    def build():
+        return fake_runtime.build()
+
+    result = main(argv=["sync"], runtime_factory=build)
+    assert result == 0
+
+
+def test_sync_subcommand_returns_one_for_fatal_error(
+    fake_runtime: FakeRuntime,
+) -> None:
+    """Fatal sync error → exit code 1."""
+    fake_runtime.sync_outcome = SyncOutcome(
+        exit_code=1,
+        raw_payloads_written=0,
+        activities_written=0,
+        wellness_written=0,
+        streams_written=0,
+        item_error_count=0,
+    )
+
+    def build():
+        return fake_runtime.build()
+
+    result = main(argv=["sync"], runtime_factory=build)
+    assert result == 1
+
+
+def test_sync_subcommand_returns_two_for_partial_failure(
+    fake_runtime: FakeRuntime,
+) -> None:
+    """Partial failure (some items bad) → exit code 2."""
+    fake_runtime.sync_outcome = SyncOutcome(
+        exit_code=2,
+        raw_payloads_written=3,
+        activities_written=2,
+        wellness_written=0,
+        streams_written=1,
+        item_error_count=1,
+    )
+
+    def build():
+        return fake_runtime.build()
+
+    result = main(argv=["sync"], runtime_factory=build)
+    assert result == 2
+
+
+# ---------------------------------------------------------------------------
+# Secret redaction in stderr
+# ---------------------------------------------------------------------------
+
+
+def test_sync_redacts_secret_in_stderr(
+    fake_runtime: FakeRuntime, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Secret (API key) must never appear in log output."""
+    fake_runtime.sync_outcome = SyncOutcome(
+        exit_code=2,
+        raw_payloads_written=0,
+        activities_written=0,
+        wellness_written=0,
+        streams_written=0,
+        item_error_count=0,
+    )
+
+    def build():
+        return fake_runtime.build()
+
+    main(argv=["sync"], runtime_factory=build)
+    captured = capsys.readouterr()
+    assert "test-secret" not in captured.err
+    assert "test-secret" not in captured.out
+
+
+# ---------------------------------------------------------------------------
+# Serve
+# ---------------------------------------------------------------------------
+
+
+def test_serve_subcommand_does_not_pass_http_kwargs_to_mcp_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """serve must call mcp.run() with no transport/HTTP kwargs.
+
+    Monkeypatches ``pacebase.cli.create_server`` so no real FastMCP
+    stdio runs. Captures the kwargs passed to ``run()`` and asserts
+    none are host, port, or transport.
+    """
+    captured: dict[str, Any] = {}
+
+    class FakeServer:
+        async def run(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+    def _fake_create(query_service: Any) -> FakeServer:
+        return FakeServer()
+
+    monkeypatch.setattr("pacebase.adapters.mcp.server.create_server", _fake_create)
+    monkeypatch.setenv("INTERVALS_API_KEY", "test-key")
+
+    result = main(argv=["serve"])
+    assert result == 0
+    for key in captured:
+        assert key not in ("host", "port", "transport"), (
+            f"serve passed forbidden transport kwarg '{key}'"
+        )
+
+
+def test_serve_subcommand_runs_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """serve subcommand must exit 0 (no real FastMCP invoked)."""
+
+    class FakeServer:
+        async def run(self, **kwargs: Any) -> None:
+            pass
+
+    def _fake_create(query_service: Any) -> FakeServer:
+        return FakeServer()
+
+    monkeypatch.setattr("pacebase.adapters.mcp.server.create_server", _fake_create)
+    monkeypatch.setenv("INTERVALS_API_KEY", "test-key")
+
+    result = main(argv=["serve"])
+    assert result == 0
+
+
+# ---------------------------------------------------------------------------
+# Invalid arguments
+# ---------------------------------------------------------------------------
+
+
+def test_no_subcommand_returns_non_zero() -> None:
+    """Calling main with no subcommand must return non-zero exit."""
+    result = main(argv=[])
+    assert result != 0
+
+
+def test_unknown_subcommand_returns_non_zero() -> None:
+    """Unknown subcommand must return non-zero."""
+    result = main(argv=["unknown-command"])
+    assert result != 0
+
+
+# ---------------------------------------------------------------------------
+# Serve failure
+# ---------------------------------------------------------------------------
+
+
+def test_serve_startup_failure_reports_non_zero_and_safe_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """serve RuntimeError must exit non-zero and never leak secrets."""
+    monkeypatch.setenv("INTERVALS_API_KEY", "test-key-s3cr3t")
+
+    class FailingServer:
+        async def run(self, **kwargs: object) -> None:
+            raise RuntimeError("startup failed")
+
+    monkeypatch.setattr(
+        "pacebase.adapters.mcp.server.create_server",
+        lambda _qs: FailingServer(),
+    )
+
+    result = main(argv=["serve"])
+    assert result != 0, f"Expected non-zero exit on serve failure, got {result}"
+    captured = capsys.readouterr()
+    assert "test-key-s3cr3t" not in captured.err
+
+
+# ---------------------------------------------------------------------------
+# install-systemd CLI subcommand
+# ---------------------------------------------------------------------------
+
+
+def test_install_systemd_subcommand_registered(monkeypatch: pytest.MonkeyPatch) -> None:
+    """install-systemd must be a recognised subcommand alongside sync/serve.
+
+    Uses main(installer=...) to pass a fake installer that captures keyword
+    arguments from ``_run_install_systemd`` — never patches it directly.
+    """
+    import pacebase.cli
+    from pacebase.adapters.systemd import (
+        InstallResult,  # type: ignore[import-not-found,import-untyped]
+    )
+
+    captured_kwargs: dict[str, object] = {}
+
+    def fake_install(**kwargs: object) -> InstallResult:
+        captured_kwargs.update(kwargs)
+        return InstallResult(exit_code=0, message="installed")
+
+    monkeypatch.setattr(pacebase.cli.shutil, "which", lambda _cmd: "/usr/bin/uv")
+
+    result = main(argv=["install-systemd"], installer=fake_install)
+    assert result == 0
+
+
+def test_install_systemd_success_returns_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Successful install-systemd must return exit code 0."""
+    import pacebase.cli
+    from pacebase.adapters.systemd import (
+        InstallResult,  # type: ignore[import-not-found,import-untyped]
+    )
+
+    def fake_install(**kwargs: object) -> InstallResult:
+        return InstallResult(exit_code=0, message="timer installed")
+
+    monkeypatch.setattr(pacebase.cli.shutil, "which", lambda _cmd: "/usr/bin/uv")
+
+    result = main(argv=["install-systemd"], installer=fake_install)
+    assert result == 0
+
+
+def test_install_systemd_failure_returns_nonzero(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failed install-systemd must return nonzero exit code."""
+    import pacebase.cli
+    from pacebase.adapters.systemd import (
+        InstallResult,  # type: ignore[import-not-found,import-untyped]
+    )
+
+    def fake_install(**kwargs: object) -> InstallResult:
+        return InstallResult(exit_code=1, message=".env not found")
+
+    monkeypatch.setattr(pacebase.cli.shutil, "which", lambda _cmd: "/usr/bin/uv")
+
+    result = main(argv=["install-systemd"], installer=fake_install)
+    assert result != 0
+
+
+def test_install_systemd_no_secret_in_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """install-systemd error output must never reveal secret values."""
+    import pacebase.cli
+    from pacebase.adapters.systemd import (
+        InstallResult,  # type: ignore[import-not-found,import-untyped]
+    )
+
+    def fake_install(**kwargs: object) -> InstallResult:
+        return InstallResult(exit_code=1, message=".env not found in checkout root")
+
+    monkeypatch.setattr(pacebase.cli.shutil, "which", lambda _cmd: "/usr/bin/uv")
+
+    result = main(argv=["install-systemd"], installer=fake_install)
+    captured = capsys.readouterr()
+    assert result != 0
+    assert "test-secret" not in captured.err
+    assert "INTERVALS_API_KEY" not in captured.err
+
+
+def test_install_systemd_resolves_cwd(monkeypatch: pytest.MonkeyPatch) -> None:
+    """install-systemd must pass project_root=Path.cwd().resolve() to adapter.
+
+    Patches ``pacebase.cli.Path.cwd`` and ``pacebase.cli.shutil.which``
+    (both object targets, never dotted strings). Passes a fake installer
+    to ``main()`` that captures the keyword args from ``_run_install_systemd``.
+    """
+    from pathlib import Path
+
+    import pacebase.cli
+    from pacebase.adapters.systemd import (
+        InstallResult,  # type: ignore[import-not-found,import-untyped]
+    )
+
+    captured_kwargs: dict[str, object] = {}
+
+    def fake_install(**kwargs: object) -> InstallResult:
+        captured_kwargs.update(kwargs)
+        return InstallResult(exit_code=0, message="ok")
+
+    monkeypatch.setattr(pacebase.cli.shutil, "which", lambda _cmd: "/usr/bin/uv")
+    monkeypatch.setattr(pacebase.cli.Path, "cwd", lambda: Path("/fake/checkout"))
+
+    result = main(argv=["install-systemd"], installer=fake_install)
+    assert result == 0
+    assert captured_kwargs.get("project_root") == Path("/fake/checkout")
+
+
+def test_install_systemd_resolves_uv_via_shutil_which(monkeypatch: pytest.MonkeyPatch) -> None:
+    """install-systemd must pass uv_path=Path(shutil.which('uv')).resolve() to adapter."""
+    from pathlib import Path
+
+    import pacebase.cli
+    from pacebase.adapters.systemd import (
+        InstallResult,  # type: ignore[import-not-found,import-untyped]
+    )
+
+    captured_kwargs: dict[str, object] = {}
+
+    def fake_install(**kwargs: object) -> InstallResult:
+        captured_kwargs.update(kwargs)
+        return InstallResult(exit_code=0, message="ok")
+
+    monkeypatch.setattr(pacebase.cli.shutil, "which", lambda _cmd: "/custom/path/uv")
+
+    result = main(argv=["install-systemd"], installer=fake_install)
+    assert result == 0
+    assert captured_kwargs.get("uv_path") == Path("/custom/path/uv")
+
+
+def test_install_systemd_targets_user_units_via_path_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    """install-systemd must pass unit_directory=Path.home()/.config/systemd/user to adapter."""
+    from pathlib import Path
+
+    import pacebase.cli
+    from pacebase.adapters.systemd import (
+        InstallResult,  # type: ignore[import-not-found,import-untyped]
+    )
+
+    captured_kwargs: dict[str, object] = {}
+
+    def fake_install(**kwargs: object) -> InstallResult:
+        captured_kwargs.update(kwargs)
+        return InstallResult(exit_code=0, message="ok")
+
+    monkeypatch.setattr(pacebase.cli.shutil, "which", lambda _cmd: "/usr/bin/uv")
+    monkeypatch.setattr(pacebase.cli.Path, "home", lambda: Path("/home/testuser"))
+
+    result = main(argv=["install-systemd"], installer=fake_install)
+    assert result == 0
+    assert captured_kwargs.get("unit_directory") == Path("/home/testuser/.config/systemd/user")
+
+
+def test_install_systemd_missing_uv_reports_error(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When uv is not found, install-systemd must exit nonzero with safe error."""
+    import pacebase.cli
+
+    monkeypatch.setattr(pacebase.cli.shutil, "which", lambda _cmd: None)
+
+    result = main(argv=["install-systemd"])
+    captured = capsys.readouterr()
+
+    assert result != 0
+    assert "uv" in captured.err.lower() or "not found" in captured.err.lower()
+    # Must not leak any secret
+    assert "test-secret" not in captured.err

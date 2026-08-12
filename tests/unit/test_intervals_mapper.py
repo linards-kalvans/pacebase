@@ -1,0 +1,314 @@
+"""Unit tests for Intervals provider → domain mapper (Task 4).
+
+Covers:
+- Activity mapping: run, ride, missing fields
+- Only run activities get flagged as runs
+- Absent provider metrics become None
+- Wellness record mapping
+- Run stream mapping
+- SourcePayloadError for malformed payload/time/numeric values
+"""
+
+import json
+from datetime import UTC, date, datetime
+from pathlib import Path
+
+import pytest
+
+from pacebase.adapters.intervals.mapper import (  # type: ignore[import-untyped]
+    map_activity,
+    map_run_streams,
+    map_wellness,
+)
+from pacebase.domain.errors import SourcePayloadError  # type: ignore[import-untyped]
+
+# ---------------------------------------------------------------------------
+# Fixture helpers
+# ---------------------------------------------------------------------------
+
+FIXTURE_DIR = Path(__file__).parent.parent / "fixtures" / "intervals"
+
+
+def _load_json(name: str) -> list[dict] | dict:
+    path = FIXTURE_DIR / name
+    if not path.exists():
+        # Fallback for cases where fixtures are read from a different CWD
+        alt = Path.cwd() / "tests" / "fixtures" / "intervals" / name
+        if alt.exists():
+            path = alt
+    return json.loads(path.read_text())
+
+
+# ---------------------------------------------------------------------------
+# Activity mapping
+# ---------------------------------------------------------------------------
+
+
+def test_map_activity_converts_intervals_run() -> None:
+    """Running activity is mapped with run type and all available fields."""
+    payload = _load_json("activities.json")[0]
+    activity = map_activity(payload, source="intervals")
+
+    assert activity.external_id == "i1"
+    assert activity.source == "intervals"
+    assert activity.activity_type == "run"
+    assert activity.start_time == datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC)
+    assert activity.duration == 3600
+    assert activity.distance == 10000.0
+    assert activity.elevation_gain == 50.0
+    assert activity.average_hr == 155
+    assert activity.max_hr == 180
+    assert activity.training_load == 85.5
+    assert activity.perceived_effort == 6
+    assert activity.average_speed == 2.82
+
+
+def test_map_activity_converts_ride() -> None:
+    """Ride activity is mapped with ride type."""
+    payload = _load_json("activities.json")[1]
+    activity = map_activity(payload, source="intervals")
+
+    assert activity.external_id == "i2"
+    assert activity.activity_type == "ride"
+    assert activity.distance == 40000.0
+
+
+def test_map_activity_preserves_absent_fields_as_none() -> None:
+    """Missing optional provider metrics must be None, never defaulted."""
+    payload = _load_json("activities.json")[2]
+    activity = map_activity(payload, source="intervals")
+
+    assert activity.average_hr is None
+    assert activity.max_hr is None
+    assert activity.external_id == "i3"
+    assert activity.activity_type == "run"
+
+
+def test_map_activity_with_null_source_updated_at() -> None:
+    """Activity with no source_updated_at field works."""
+    payload = {
+        "id": "x1",
+        "type": "Run",
+        "start_date_local": "2026-08-11T06:00:00",
+        "elapsed_time": 1800,
+        "distance": 5000,
+        "has_heartrate": False,
+        "is_run": True,
+    }
+    activity = map_activity(payload, source="intervals")
+    assert activity.source_updated_at is None
+
+
+def test_map_activity_source_updated_at_when_present() -> None:
+    """source_updated_at from provider is captured and timezone-aware."""
+    payload = {
+        "id": "x1",
+        "type": "Run",
+        "start_date_local": "2026-08-11T06:00:00",
+        "elapsed_time": 1800,
+        "distance": 5000,
+        "has_heartrate": False,
+        "is_run": True,
+        "updated": "2026-08-11T14:30:00+00:00",
+    }
+    activity = map_activity(payload, source="intervals")
+    assert activity.source_updated_at is not None
+    assert activity.source_updated_at.tzinfo is not None  # type: ignore[union-attr]
+
+
+def test_map_activity_without_distance_and_duration() -> None:
+    """Activity with entirely missing numeric fields maps cleanly."""
+    payload = {
+        "id": "x1",
+        "type": "Walk",
+        "start_date_local": "2026-08-11T06:00:00",
+        "elapsed_time": 0,
+        "has_heartrate": False,
+        "is_run": False,
+    }
+    activity = map_activity(payload, source="intervals")
+    assert activity.activity_type == "walk"
+    assert activity.distance is None
+
+
+# ---------------------------------------------------------------------------
+# Malformed payloads → SourcePayloadError
+# ---------------------------------------------------------------------------
+
+
+def test_map_activity_missing_id_raises_source_payload_error() -> None:
+    """Missing external ID must raise SourcePayloadError with external_id context."""
+    with pytest.raises(SourcePayloadError) as exc_info:
+        map_activity({"type": "Run", "start_date_local": "2026-08-11T06:00:00"}, source="intervals")
+    assert "id" in str(exc_info.value).lower()
+
+
+def test_map_activity_malformed_timestamp_raises_source_payload_error() -> None:
+    """Unparseable timestamp must raise SourcePayloadError tied to external_id."""
+    payload = {"id": "bad-ts", "type": "Run", "start_date_local": "not-a-date"}
+    with pytest.raises(SourcePayloadError) as exc_info:
+        map_activity(payload, source="intervals")
+    assert exc_info.value.external_id == "bad-ts"  # type: ignore[attr-defined]
+
+
+def test_map_activity_non_numeric_field_raises_source_payload_error() -> None:
+    """Non-numeric duration/distance must raise SourcePayloadError."""
+    payload = {
+        "id": "bad-num",
+        "type": "Run",
+        "start_date_local": "2026-08-11T06:00:00",
+        "elapsed_time": "abc",
+    }
+    with pytest.raises(SourcePayloadError) as exc_info:
+        map_activity(payload, source="intervals")
+    assert exc_info.value.external_id == "bad-num"  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# Wellness mapping
+# ---------------------------------------------------------------------------
+
+
+def test_map_wellness_converts_all_fields() -> None:
+    """Wellness payload with all fields maps correctly."""
+    payload = _load_json("wellness.json")[0]
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.date == date(2026, 8, 11)
+    assert wellness.resting_hr == 52
+    assert wellness.hrv == 78
+    assert wellness.sleep_duration == 7.5  # 27000s ÷ 3600
+    assert wellness.sleep_score == 85.0
+    assert wellness.stress == 22.0
+    assert wellness.weight == 72.5
+    assert wellness.vo2max == 55.0
+
+
+def test_map_wellness_all_null_fields() -> None:
+    """Wellness with all null metrics must map them as None."""
+    payload = json.loads(FIXTURE_DIR.joinpath("missing_wellness.json").read_text())
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.resting_hr is None
+    assert wellness.hrv is None
+    assert wellness.sleep_duration is None
+    assert wellness.sleep_score is None
+    assert wellness.weight is None
+    assert wellness.vo2max is None
+
+
+def test_map_wellness_missing_calendar_date_raises_source_payload_error() -> None:
+    """Missing calendar_date must raise SourcePayloadError."""
+    with pytest.raises(SourcePayloadError):
+        map_wellness({"id": "w1", "resting_hr": 52}, source="intervals")
+
+
+def test_map_wellness_malformed_date_raises_source_payload_error() -> None:
+    """Unparseable calendar_date must raise SourcePayloadError."""
+    payload = {"id": "w1", "calendar_date": "garbage"}
+    with pytest.raises(SourcePayloadError) as exc_info:
+        map_wellness(payload, source="intervals")
+    assert "garbage" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------------------
+# Timezone boundary
+# ---------------------------------------------------------------------------
+
+
+def test_map_activity_timezone_boundary_preserves_source_offset() -> None:
+    """Activity crossing timezone boundary preserves the original offset."""
+    payload = json.loads(FIXTURE_DIR.joinpath("timezone_boundary.json").read_text())
+    activity = map_activity(payload, source="intervals")
+    # 2026-08-10T23:30:00-04:00 → 2026-08-11T03:30:00 UTC
+    assert activity.start_time.hour == 3
+    assert activity.start_time.utcoffset() is not None
+
+
+# ---------------------------------------------------------------------------
+# Run stream mapping
+# ---------------------------------------------------------------------------
+
+
+def test_map_run_streams_extracts_hr_and_pace_samples() -> None:
+    """Run stream payload yields (timestamp, value) tuples for hr and pace."""
+    payload = json.loads(FIXTURE_DIR.joinpath("run_streams.json").read_text())
+    streams = map_run_streams(payload, start_time=datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC))
+
+    assert streams is not None
+    assert len(streams.hr) == 6
+    assert len(streams.pace) == 6
+    assert streams.hr[0] == (datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC), 135.0)
+    # pace = 1000 / velocity_smooth → 1000 / 3.0 = 333.33
+    assert abs(streams.pace[0][1] - 333.33) < 1.0
+
+
+def test_map_run_streams_with_missing_hr_field() -> None:
+    """Streams missing heartrate data must raise SourcePayloadError."""
+    payload = {"id": "i1", "streams": {"time": [0], "velocity_smooth": [3.0]}}
+    with pytest.raises(SourcePayloadError):
+        map_run_streams(payload, start_time=datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC))
+
+
+def test_map_run_streams_with_missing_velocity_field() -> None:
+    """Streams missing velocity/pace data must raise SourcePayloadError."""
+    payload = {"id": "i1", "streams": {"time": [0], "heartrate": [140]}}
+    with pytest.raises(SourcePayloadError):
+        map_run_streams(payload, start_time=datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC))
+
+
+def test_map_run_streams_malformed_time_value_raises_source_payload_error() -> None:
+    """Non-numeric time must raise SourcePayloadError."""
+    payload = {
+        "id": "i1",
+        "streams": {"time": ["bad"], "heartrate": [140], "velocity_smooth": [3.0]},
+    }
+    with pytest.raises(SourcePayloadError) as exc_info:
+        map_run_streams(payload, start_time=datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC))
+    assert exc_info.value.external_id == "i1"  # type: ignore[attr-defined]
+
+
+# ---------------------------------------------------------------------------
+# Revised activity (idempotency)
+# ---------------------------------------------------------------------------
+
+
+def test_map_revised_activity_shows_updated_values() -> None:
+    """Revised activity JSON maps with changed distance/duration."""
+    payload = json.loads(FIXTURE_DIR.joinpath("revised_activity.json").read_text())
+    activity = map_activity(payload, source="intervals")
+
+    assert activity.external_id == "i1"
+    assert activity.distance == 10500.0
+    assert activity.duration == 3700
+    assert activity.average_hr == 152
+
+
+# ---------------------------------------------------------------------------
+# Velocity → pace: zero/negative → absent, positive → 1000/v
+# ---------------------------------------------------------------------------
+
+
+def test_map_run_streams_zero_or_negative_velocity_produces_no_pace() -> None:
+    """Zero or negative velocity must yield absent pace samples, never 0.0.
+
+    Also validates: positive velocity maps to 1000 / velocity.
+    """
+    payload = {
+        "id": "i-vel",
+        "streams": {
+            "time": [0, 60, 120],
+            "heartrate": [140, 145, 150],
+            "velocity_smooth": [0.0, 4.0, -2.0],
+        },
+    }
+    streams = map_run_streams(payload, start_time=datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC))
+    assert streams is not None
+
+    # velocity 0.0 → pace absent (excluded from pace list)
+    # velocity 4.0 → pace ≈ 1000 / 4.0 = 250.0
+    # velocity -2.0 → pace absent
+    assert len(streams.pace) == 1, (
+        f"Expected 1 pace sample from velocity [0, 4, -2], got {len(streams.pace)}"
+    )
+    assert abs(streams.pace[0][1] - 250.0) < 0.1

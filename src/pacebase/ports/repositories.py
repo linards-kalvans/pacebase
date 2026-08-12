@@ -1,0 +1,130 @@
+"""Repository protocols — split between write and read surfaces."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from datetime import date, datetime
+from typing import Protocol, runtime_checkable
+
+from pacebase.domain.entities import (
+    Activity,
+    ActivityStream,
+    DailyWellness,
+    RawPayload,
+    RunStreams,
+    SyncCursor,
+    SyncRun,
+)
+
+
+@runtime_checkable
+class ActivityReader(Protocol):
+    """Read-only access to activities and their streams."""
+
+    async def get_activity(self, external_id: str) -> Activity | None:
+        """Return one activity by ``external_id`` or ``None``."""
+        ...
+
+    async def get_activity_by_id(self, activity_id: int) -> Activity | None:
+        """Return one activity by internal numeric id, or ``None``."""
+        ...
+
+    async def list_range(self, start: datetime, end: datetime) -> Sequence[Activity]:
+        """Return activities whose ``start_time`` is within ``[start, end]``."""
+        ...
+
+    async def list_recent(self, since: datetime, sport: str | None = None) -> Sequence[Activity]:
+        """Return recent activities, optionally filtered by sport."""
+        ...
+
+    async def activity_count(self) -> int:
+        """Return total activity count."""
+        ...
+
+    async def stream_count(self, activity_id: int) -> int:
+        """Return number of stored stream samples for one activity."""
+        ...
+
+    async def get_streams(self, activity_id: int) -> list[ActivityStream]:
+        """Return stored stream samples for one activity."""
+        ...
+
+
+@runtime_checkable
+class WellnessReader(Protocol):
+    """Read-only access to daily wellness."""
+
+    async def get_wellness(self, day: date) -> DailyWellness | None:
+        """Return one wellness record for a local calendar date."""
+        ...
+
+    async def list_wellness_range(self, start: date, end: date) -> Sequence[DailyWellness]:
+        """Return wellness records within ``[start, end]`` inclusive."""
+        ...
+
+    async def list_wellness_recent(self, since: date) -> Sequence[DailyWellness]:
+        """Return wellness records on or after ``since``."""
+        ...
+
+    async def wellness_count(self) -> int:
+        """Return total wellness record count."""
+        ...
+
+
+@runtime_checkable
+class SyncStateReader(Protocol):
+    """Read-only access to sync lifecycle."""
+
+    async def get_cursor(self, dataset: str) -> SyncCursor | None:
+        """Return the cursor for a dataset or ``None``."""
+        ...
+
+    async def cursor_value(self, dataset: str) -> str | None:
+        """Return only the ``last_cursor_value`` for a dataset or ``None``."""
+        ...
+
+    async def get_sync_run(self, run_id: int) -> SyncRun | None:
+        """Return one sync run by id."""
+        ...
+
+
+@runtime_checkable
+class SyncStateWriter(Protocol):
+    """Write access to sync lifecycle and atomic page persistence."""
+
+    async def start_sync_run(self) -> SyncRun:
+        """Create a new sync run with status ``started``."""
+        ...
+
+    async def finish_sync_run(
+        self, run_id: int, status: str, error_summary: str | None = None
+    ) -> None:
+        """Transition a sync run to a final status."""
+        ...
+
+    async def set_cursor(self, dataset: str, value: str, synced_at: datetime | None = None) -> None:
+        """Set or replace a dataset cursor."""
+        ...
+
+    async def raw_payload_count(self, entity_type: str, entity_external_id: str) -> int:
+        """Count raw payloads for one entity (append-only check)."""
+        ...
+
+    async def persist_page(
+        self,
+        *,
+        raw_payloads: Sequence[RawPayload],
+        activities: Sequence[Activity],
+        wellness: Sequence[DailyWellness],
+        streams: Mapping[str, Sequence[Mapping[str, object]]] | Mapping[str, RunStreams] | None,
+        cursor: SyncCursor | None,
+    ) -> None:
+        """Atomically persist one page and advance the cursor."""
+        ...
+
+
+@runtime_checkable
+class RepositoryProtocol(
+    ActivityReader, WellnessReader, SyncStateReader, SyncStateWriter, Protocol
+):
+    """Composite protocol that satisfies all reader/writer roles."""

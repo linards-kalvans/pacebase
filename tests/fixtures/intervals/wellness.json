@@ -1,0 +1,41 @@
+[
+  {
+    "id": "w1",
+    "calendar_date": "2026-08-11",
+    "resting_hr": 52,
+    "hrv": 78,
+    "sleep_duration": 27000,
+    "sleep_score": 85,
+    "stress": 22,
+    "readiness": 80,
+    "weight": 72.5,
+    "vo2max": 55,
+    "sp_o2": null
+  },
+  {
+    "id": "w2",
+    "calendar_date": "2026-08-10",
+    "resting_hr": 54,
+    "hrv": 75,
+    "sleep_duration": 25200,
+    "sleep_score": 75,
+    "stress": 28,
+    "readiness": 72,
+    "weight": 72.3,
+    "vo2max": 55,
+    "sp_o2": null
+  },
+  {
+    "id": "w3",
+    "calendar_date": "2026-08-09",
+    "resting_hr": 50,
+    "hrv": 80,
+    "sleep_duration": 28800,
+    "sleep_score": 90,
+    "stress": 18,
+    "readiness": 85,
+    "weight": 72.0,
+    "vo2max": 55,
+    "sp_o2": null
+  }
+]
