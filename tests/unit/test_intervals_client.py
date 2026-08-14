@@ -8,7 +8,10 @@ Covers:
 - No API key in error messages
 - 30-second timeout
 - Response body returned for success
+- HTTP Basic auth (username ``API_KEY``, password = configured key)
 """
+
+import base64
 
 import httpx
 import pytest
@@ -22,6 +25,9 @@ from pacebase.domain.errors import (  # type: ignore[import-untyped]
 
 BASE_URL = "https://intervals.icu/api/v1"
 TEST_KEY = "test-api-key-12345"
+
+# Module-level capture buffer for side-effect handlers.
+captured: dict[str, str] = {}
 
 
 @pytest.fixture
@@ -232,3 +238,79 @@ async def test_client_reuses_boundary_across_429_then_200(respx_mock: MockRouter
     result = await client.get_json("/test")
     assert result == {"ok": True}
     assert route.call_count == 2  # 1 initial + 1 retry within same client
+
+
+# ---------------------------------------------------------------------------
+# HTTP Basic auth for Intervals personal API key
+# ---------------------------------------------------------------------------
+
+
+def _capture_authorization(
+    request: httpx.Request,
+) -> httpx.Response:
+    """Side-effect handler that records the ``Authorization`` header."""
+    captured["authorization"] = request.headers.get("authorization", "")
+    return httpx.Response(200, json={"ok": True})
+
+
+@pytest.mark.asyncio
+async def test_client_sends_basic_auth_with_api_key_username_and_key_password(
+    respx_mock: MockRouter,
+) -> None:
+    """Outgoing request must use HTTP Basic with username ``API_KEY``.
+
+    The Intervals personal API key is transmitted as Basic auth where
+    the username is the literal string ``API_KEY`` and the password is
+    the configured key value. The header is decoded and asserted
+    directly; the key value never appears in any log/print path.
+    """
+    captured.clear()
+    respx_mock.get(f"{BASE_URL}/test").mock(side_effect=_capture_authorization)
+
+    result = await client.get_json("/test")
+
+    assert result == {"ok": True}
+
+    auth_header = captured["authorization"]
+    assert auth_header, "Authorization header must be present"
+
+    scheme, _, encoded = auth_header.partition(" ")
+    assert scheme == "Basic", f"expected Basic scheme, got {scheme!r}"
+
+    decoded = base64.b64decode(encoded).decode("ascii")
+    username, separator, password = decoded.partition(":")
+
+    assert username == "API_KEY"
+    assert separator == ":"
+    assert password == TEST_KEY
+
+    # The captured header value is base64, never the raw key. Confirm
+    # the raw key string never appears in any python repr the test
+    # might surface to logs.
+    assert TEST_KEY not in repr(captured)
+    assert TEST_KEY not in repr(auth_header)
+
+
+@pytest.mark.asyncio
+async def test_client_does_not_send_bearer_authorization(respx_mock: MockRouter) -> None:
+    """Authorization header must not use the ``Bearer`` scheme."""
+    captured.clear()
+    respx_mock.get(f"{BASE_URL}/test").mock(side_effect=_capture_authorization)
+
+    await client.get_json("/test")
+
+    auth_header = captured["authorization"]
+    assert auth_header, "Authorization header must be present"
+    assert not auth_header.lower().startswith("bearer "), (
+        "Authorization must not use the Bearer scheme"
+    )
+
+
+@pytest.mark.asyncio
+async def test_client_parses_success_response_with_basic_auth(respx_mock: MockRouter) -> None:
+    """A 200 response under Basic auth must still be parsed into JSON."""
+    respx_mock.get(f"{BASE_URL}/test").respond(200, json={"ok": True, "items": [1, 2, 3]})
+
+    result = await client.get_json("/test")
+
+    assert result == {"ok": True, "items": [1, 2, 3]}

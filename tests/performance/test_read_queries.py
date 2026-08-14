@@ -6,6 +6,9 @@ Covers:
 - get_activity < 1.0s
 - training_summary < 1.0s
 - recovery_status < 1.0s
+- trail_race_readiness < 1.0s
+- training_readiness < 1.0s
+- assess_session_load < 1.0s
 """
 
 from datetime import UTC, date, datetime, timedelta
@@ -35,17 +38,21 @@ async def _seed_10k(repo: SQLiteRepository) -> None:
     activities = []
     base = datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC)
     for i in range(TOTAL_ACTIVITIES):
+        # Run-type activities get elevation; non-run (ride) get numeric training_load.
+        is_run = i % 3 != 0
         activities.append(
             Activity(
                 source="intervals",
                 external_id=f"perf-{i:05d}",
-                activity_type="run" if i % 3 != 0 else "ride",
+                activity_type="run" if is_run else "ride",
                 start_time=base - timedelta(minutes=60 * i),
                 source_updated_at=None,
                 duration=3600,
                 distance=10000.0 + (i % 1000) * 10,
+                elevation_gain=200.0 if is_run else 500.0,
                 average_hr=140 + (i % 30),
                 average_pace=330.0 + (i % 50),
+                training_load=None if is_run else 40.0 + (i % 60),
             )
         )
     # Seed in batches of 1000 to avoid memory issues
@@ -179,4 +186,81 @@ async def test_recovery_status_under_one_second_for_10k(tmp_path: Path) -> None:
         assert result is not None
         assert elapsed < PERF_THRESHOLD, (
             f"recovery_status took {elapsed:.3f}s, threshold is {PERF_THRESHOLD}s"
+        )
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_trail_race_readiness_under_one_second_for_10k(tmp_path: Path) -> None:
+    """trail_race_readiness must complete under 1.0s with 10,000 activities."""
+    db_path = tmp_path / "perf.db"
+    async with open_database(db_path) as db:
+        await run_migrations(db)
+        repo = SQLiteRepository(db)
+        await _seed_10k(repo)
+
+        service = QueryService(repository=repo, tz=UTC)
+
+        started = perf_counter()
+        result = await service.trail_race_readiness(
+            race_date=date(2026, 9, 1),
+            distance_m=35000.0,
+            elevation_gain_m=1600.0,
+        )
+        elapsed = perf_counter() - started
+
+        assert result is not None
+        assert elapsed < PERF_THRESHOLD, (
+            f"trail_race_readiness took {elapsed:.3f}s, threshold is {PERF_THRESHOLD}s"
+        )
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_training_readiness_under_one_second_for_10k(tmp_path: Path) -> None:
+    """training_readiness must complete under 1.0s with 10,000 activities."""
+    db_path = tmp_path / "perf.db"
+    async with open_database(db_path) as db:
+        await run_migrations(db)
+        repo = SQLiteRepository(db)
+        await _seed_10k(repo)
+
+        service = QueryService(repository=repo, tz=UTC)
+
+        started = perf_counter()
+        result = await service.training_readiness(day=date(2026, 8, 11))
+        elapsed = perf_counter() - started
+
+        assert result is not None
+        assert elapsed < PERF_THRESHOLD, (
+            f"training_readiness took {elapsed:.3f}s, threshold is {PERF_THRESHOLD}s"
+        )
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
+async def test_assess_session_load_under_one_second_for_10k(tmp_path: Path) -> None:
+    """assess_session_load must complete under 1.0s with 10,000 activities."""
+    db_path = tmp_path / "perf.db"
+    async with open_database(db_path) as db:
+        await run_migrations(db)
+        repo = SQLiteRepository(db)
+        await _seed_10k(repo)
+
+        service = QueryService(repository=repo, tz=UTC)
+
+        started = perf_counter()
+        result = await service.assess_session_load(
+            activity_type="run",
+            distance_m=15000.0,
+            duration_s=3600,
+            elevation_gain_m=300.0,
+            planned_week_run_distance_m=42000.0,
+            day=date(2026, 8, 11),
+        )
+        elapsed = perf_counter() - started
+
+        assert result is not None
+        assert elapsed < PERF_THRESHOLD, (
+            f"assess_session_load took {elapsed:.3f}s, threshold is {PERF_THRESHOLD}s"
         )

@@ -236,6 +236,27 @@ class SQLiteRepository:
             return None
         return _row_to_sync_run(row)
 
+    async def latest_terminal_completed_at(self) -> datetime | None:
+        """Return the most recent terminal (succeeded/partial-failure) completion.
+
+        Failed runs are excluded — only terminal-completed runs
+        advance the planner's baseline. Returns ``None`` when no
+        prior terminal run exists.
+        """
+        cursor = await self._db.execute(
+            "SELECT completed_at FROM sync_runs "
+            "WHERE status IN ('succeeded', 'partial-failure') "
+            "AND completed_at IS NOT NULL "
+            "ORDER BY completed_at DESC LIMIT 1"
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        raw = row["completed_at"]
+        if not isinstance(raw, str):
+            return None
+        return datetime.fromisoformat(raw)
+
     async def raw_payload_count(self, entity_type: str, entity_external_id: str) -> int:
         cursor = await self._db.execute(
             "SELECT COUNT(*) FROM raw_payloads WHERE entity_type = ? AND entity_external_id = ?",

@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -35,6 +36,7 @@ class Settings:
     database_path: Path
     timezone: ZoneInfo
     log_level: str
+    bootstrap_oldest: date | None = None
 
     def __repr__(self) -> str:
         """Custom repr that hides the API key value."""
@@ -42,8 +44,18 @@ class Settings:
             f"Settings(intervals_api_key='***', "
             f"intervals_api_base_url={self.intervals_api_base_url!r}, "
             f"database_path={self.database_path!r}, "
-            f"timezone={self.timezone!r}, log_level={self.log_level!r})"
+            f"timezone={self.timezone!r}, "
+            f"bootstrap_oldest={self.bootstrap_oldest.isoformat() if self.bootstrap_oldest else None!r}, "
+            f"log_level={self.log_level!r})"
         )
+
+
+def _parse_bootstrap_oldest(raw: str) -> date | None:
+    """Parse ``PACEBASE_BOOTSTRAP_OLDEST`` as a strict ISO calendar date."""
+    try:
+        return date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ConfigurationError(f"PACEBASE_BOOTSTRAP_OLDEST must be YYYY-MM-DD: {raw!r}") from exc
 
 
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
@@ -79,6 +91,11 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             f"PACEBASE_TIMEZONE is not a valid IANA timezone: {tz_raw!r}"
         ) from exc
 
+    bootstrap_raw = source.get("PACEBASE_BOOTSTRAP_OLDEST", "").strip()
+    bootstrap_oldest: date | None = (
+        _parse_bootstrap_oldest(bootstrap_raw) if bootstrap_raw else None
+    )
+
     log_level = source.get("PACEBASE_LOG_LEVEL", "").strip().upper() or DEFAULT_LOG_LEVEL
 
     return Settings(
@@ -87,6 +104,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         database_path=database_path,
         timezone=timezone,
         log_level=log_level,
+        bootstrap_oldest=bootstrap_oldest,
     )
 
 

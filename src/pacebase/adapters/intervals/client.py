@@ -18,6 +18,12 @@ AUTH_STATUSES: frozenset[int] = frozenset({401, 403})
 MAX_ATTEMPTS = 4  # 1 initial + 3 retries
 DEFAULT_TIMEOUT = 30.0
 
+# Intervals.icu expects the literal username ``API_KEY`` paired with the
+# configured personal key as the password. The Basic scheme transmits
+# the pair base64-encoded; the raw key never appears in plain text on
+# the wire or in any log/print path.
+BASIC_AUTH_USERNAME = "API_KEY"
+
 
 class IntervalsClient:
     """Async authenticated HTTP client for the Intervals.icu API.
@@ -25,7 +31,9 @@ class IntervalsClient:
     Retries only transport errors, 429, and 5xx (500/502/503/504).
     Other 4xx errors (including 401/403) raise immediately as
     authentication or transport errors. ``Retry-After`` is honoured
-    when present on retried responses.
+    when present on retried responses. Authentication uses HTTP Basic
+    with the username ``API_KEY`` and the configured personal key as
+    the password.
     """
 
     def __init__(
@@ -42,10 +50,10 @@ class IntervalsClient:
         self._sleep = sleep or asyncio.sleep
 
     def _headers(self) -> dict[str, str]:
-        return {
-            "Authorization": f"Bearer {self.api_key}",
-            "Accept": "application/json",
-        }
+        return {"Accept": "application/json"}
+
+    def _auth(self) -> httpx.BasicAuth:
+        return httpx.BasicAuth(username=BASIC_AUTH_USERNAME, password=self.api_key)
 
     async def get_json(self, path: str) -> Any:
         """GET ``path`` and return parsed JSON.
@@ -62,7 +70,7 @@ class IntervalsClient:
             attempt += 1
             try:
                 async with httpx.AsyncClient(timeout=self.timeout) as http:
-                    response = await http.get(url, headers=self._headers())
+                    response = await http.get(url, headers=self._headers(), auth=self._auth())
             except httpx.TransportError as exc:
                 last_exc = exc
                 if attempt >= MAX_ATTEMPTS:

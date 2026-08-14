@@ -35,13 +35,22 @@ control.
 |----------|----------|---------|---------|
 | `INTERVALS_API_KEY` | yes | Personal API key for Intervals.icu | — |
 | `INTERVALS_API_BASE_URL` | no | API base URL | `https://intervals.icu/api/v1` |
-| `PACEBASE_TIMEZONE` | no | Athlete IANA timezone for daily wellness | `UTC` |
+| `PACEBASE_TIMEZONE` | no | Athlete IANA timezone for daily wellness and date-window math | `UTC` |
 | `PACEBASE_DATABASE_PATH` | no | SQLite database file path | `./pacebase.db` |
 | `PACEBASE_LOG_LEVEL` | no | Operational log level | `INFO` |
+| `PACEBASE_BOOTSTRAP_OLDEST` | no | Optional earliest calendar date (`YYYY-MM-DD`) for the first sync. Must be today or earlier | athlete-local today minus 10 calendar years |
 
 Copy `.env.example` to `.env` and set `INTERVALS_API_KEY`. Secrets are
 never logged, printed, or written to stdout. The `Settings.__repr__`
 redacts the API key.
+
+`PACEBASE_BOOTSTRAP_OLDEST` controls the earliest date fetched on the
+first sync. When unset, the planner uses the athlete-local today
+minus 10 calendar years as the bootstrap window. A future date raises
+`ConfigurationError` before any HTTP call; an unparseable value raises
+the same error. The setting only affects the first run; subsequent
+runs use a 7-day incremental overlap based on the most recent
+terminal-completed sync run.
 
 ## Sync
 
@@ -54,12 +63,21 @@ pacebase sync
 This command:
 
 1. Opens the SQLite database and applies pending migrations.
-2. Pulls activity pages and daily wellness from Intervals.icu.
-3. Persists each source page atomically: raw payload (immutable),
-   normalized projection, and cursor advance all happen in one
-   transaction.
-4. Writes `sync_runs` and updates `sync_cursors` so a subsequent
-   invocation resumes from the last successful page.
+2. Computes one shared athlete-local date window via
+   `DateWindowPlanner`. The window combines the configured
+   `PACEBASE_BOOTSTRAP_OLDEST` (or a 10-year fallback) for the first
+   run with a 7-day overlap from the most recent terminal completion
+   for subsequent runs.
+3. Sends `?oldest=YYYY-MM-DD&newest=YYYY-MM-DD` to the Intervals
+   activity and wellness list endpoints using that window. The query
+   strings include the dates in fixed order and use the athlete's
+   configured timezone.
+4. Persists each response atomically: raw payload (immutable),
+   normalized projection, and cursor advance happen in one
+   transaction. The cursor advances only when the provider returns a
+   real token; the literal `page-complete` sentinel is never stored.
+5. Writes `sync_runs` so a subsequent invocation can advance the
+   terminal-completion baseline.
 
 Exit codes:
 

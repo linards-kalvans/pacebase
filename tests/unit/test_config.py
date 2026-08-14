@@ -24,11 +24,15 @@ from pacebase.config import (  # type: ignore[import-untyped]
 # ---------------------------------------------------------------------------
 
 
-def test_load_settings_rejects_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Missing INTERVALS_API_KEY must raise ConfigurationError mentioning the var name."""
-    monkeypatch.delenv("INTERVALS_API_KEY", raising=False)
+def test_load_settings_rejects_missing_api_key() -> None:
+    """Missing INTERVALS_API_KEY must raise ConfigurationError mentioning the var name.
+
+    Uses an explicit empty ``env`` mapping so the assertion is independent
+    of any values that might leak in from ``os.environ`` or a local
+    ``.env`` file via ``load_dotenv``.
+    """
     with pytest.raises(ConfigurationError, match="INTERVALS_API_KEY"):
-        load_settings()
+        load_settings(env={})
 
 
 def test_load_settings_rejects_empty_api_key() -> None:

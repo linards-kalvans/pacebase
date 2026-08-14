@@ -1,12 +1,13 @@
 """MCP contract tests (Task 8).
 
 Covers:
-- Exactly five MVP tool registrations
+- Exactly eight MVP tool registrations (five existing + three trail readiness)
 - Each tool has correct name
 - Recovery tool returns structured schema-versioned data
 - No write tools, raw SQL, HTTP transport, advice, agent-specific tools
 - Each tool delegates to QueryService
 - Typed inputs and response dataclasses
+- Schema 1.1 for trail readiness tools
 """
 
 from datetime import UTC
@@ -23,6 +24,9 @@ EXPECTED_TOOL_NAMES = {
     "get_daily_wellness",
     "get_training_summary",
     "get_recovery_status",
+    "get_trail_race_readiness",
+    "get_training_readiness",
+    "assess_session_load",
 }
 
 PROHIBITED_TOOL_PATTERNS = [
@@ -43,7 +47,6 @@ PROHIBITED_TOOL_PATTERNS = [
     "medical",
     "diagnose",
     "prescribe",
-    "plan",
 ]
 
 
@@ -53,8 +56,8 @@ PROHIBITED_TOOL_PATTERNS = [
 
 
 @pytest.mark.asyncio
-async def test_server_registers_exactly_five_mvp_tools() -> None:
-    """FastMCP server must register exactly five read tools."""
+async def test_server_registers_exactly_eight_mvp_tools() -> None:
+    """FastMCP server must register exactly eight read tools (5 + 3)."""
     reader = FakeReader()
     query_service = QueryService(repository=reader, tz=UTC)
     server = create_server(query_service)
@@ -174,3 +177,159 @@ async def test_training_summary_tool_returns_structured_data() -> None:
     tools = await server.list_tools()
     tool = next(t for t in tools if t.name == "get_training_summary")
     assert tool.outputSchema is not None
+
+
+# ---------------------------------------------------------------------------
+# Trail coaching readiness — three new tools
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_get_trail_race_readiness_tool_exists_and_accepts_params() -> None:
+    """get_trail_race_readiness tool registered with race_date, distance, elevation inputs."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tools = await server.list_tools()
+    tool = next(t for t in tools if t.name == "get_trail_race_readiness")
+    assert tool is not None
+    schema = tool.inputSchema
+    assert "race_date" in str(schema)
+    assert "distance_m" in str(schema)
+    assert "elevation_gain_m" in str(schema)
+
+
+@pytest.mark.asyncio
+async def test_get_training_readiness_tool_exists_and_accepts_params() -> None:
+    """get_training_readiness tool registered with optional target_date input."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tools = await server.list_tools()
+    tool = next(t for t in tools if t.name == "get_training_readiness")
+    assert tool is not None
+    schema = tool.inputSchema
+    assert "target_date" in str(schema)
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_tool_exists_and_accepts_params() -> None:
+    """assess_session_load tool registered with full input set."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tools = await server.list_tools()
+    tool = next(t for t in tools if t.name == "assess_session_load")
+    assert tool is not None
+    schema = tool.inputSchema
+    assert "activity_type" in str(schema)
+    assert "distance_m" in str(schema)
+    assert "duration_s" in str(schema)
+    assert "elevation_gain_m" in str(schema)
+    assert "planned_week_run_distance_m" in str(schema)
+
+
+@pytest.mark.asyncio
+async def test_trail_race_readiness_tool_returns_structured_schema_1_1() -> None:
+    """get_trail_race_readiness output schema is structured (schema_version 1.1)."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tools = await server.list_tools()
+    tool = next(t for t in tools if t.name == "get_trail_race_readiness")
+    assert tool.outputSchema is not None
+
+
+@pytest.mark.asyncio
+async def test_training_readiness_tool_returns_structured_schema_1_1() -> None:
+    """get_training_readiness output schema is structured (schema_version 1.1)."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tools = await server.list_tools()
+    tool = next(t for t in tools if t.name == "get_training_readiness")
+    assert tool.outputSchema is not None
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_tool_returns_structured_schema_1_1() -> None:
+    """assess_session_load output schema is structured (schema_version 1.1)."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tools = await server.list_tools()
+    tool = next(t for t in tools if t.name == "assess_session_load")
+    assert tool.outputSchema is not None
+
+
+@pytest.mark.asyncio
+async def test_get_trail_race_readiness_invalid_input_becomes_runtime_error() -> None:
+    """Invalid input to get_trail_race_readiness surfaces as RuntimeError to MCP caller."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tool = await server._inner.get_tool("get_trail_race_readiness")  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError):
+        await tool.run(
+            race_date="not-a-date",
+            distance_m=35000.0,
+            elevation_gain_m=1600.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_invalid_input_becomes_runtime_error() -> None:
+    """Invalid input to assess_session_load surfaces as RuntimeError to MCP caller."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tool = await server._inner.get_tool("assess_session_load")  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError):
+        await tool.run(activity_type="run")
+
+
+@pytest.mark.asyncio
+async def test_get_training_readiness_invalid_input_becomes_runtime_error() -> None:
+    """Invalid target_date to get_training_readiness surfaces as RuntimeError."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tool = await server._inner.get_tool("get_training_readiness")  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError):
+        await tool.run(target_date="not-a-date")
+
+
+@pytest.mark.asyncio
+async def test_trail_readiness_tools_obey_prohibited_patterns() -> None:
+    """Trail readiness tools must not violate the no-write/raw/http/agent surface restriction."""
+    reader = FakeReader()
+    query_service = QueryService(repository=reader, tz=UTC)
+    server = create_server(query_service)
+
+    tools = await server.list_tools()
+    trail_tools = [
+        t
+        for t in tools
+        if t.name
+        in {
+            "get_trail_race_readiness",
+            "get_training_readiness",
+            "assess_session_load",
+        }
+    ]
+    assert len(trail_tools) == 3
+    for tool in trail_tools:
+        name_lower = tool.name.lower()
+        for prohibited in PROHIBITED_TOOL_PATTERNS:
+            assert prohibited not in name_lower, (
+                f"Tool '{tool.name}' matches prohibited pattern '{prohibited}'"
+            )

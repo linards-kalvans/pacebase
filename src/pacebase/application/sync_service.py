@@ -1,12 +1,15 @@
-"""Sync orchestration: per-page persistence, cursor safety, exit semantics."""
+"""Sync orchestration: shared date window, per-page persistence, exit semantics."""
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from typing import Any
 
 from pacebase.adapters.intervals.mapper import map_activity, map_wellness
+from pacebase.application.sync_window import DateWindowPlanner, SyncDateWindow
+from pacebase.config import load_settings
 from pacebase.domain.entities import (
     Activity,
     DailyWellness,
@@ -46,12 +49,18 @@ def _utcnow() -> datetime:
 
 
 class SyncService:
-    """Coordinates one sync run: raw → normalize → upsert → cursor.
+    """Coordinates one sync run: raw → normalize → upsert → window advance.
 
-    Page-level transactions are owned by the repository. Provider-wide
-    failures abort without advancing the cursor; per-item payload
-    errors are recorded but allow the run to continue as a partial
-    failure.
+    The planner owns the shared date window. Both activity and wellness
+    adapters receive the same ``SyncDateWindow``. The page-persistence
+    cursor advances only when the provider supplies a real token; the
+    literal ``page-complete`` sentinel is never stored.
+
+    ``window_planner`` is optional for backwards compatibility with
+    callers that pre-date the date-window model. When omitted, a
+    planner is constructed lazily from the runtime settings (timezone
+    + optional ``bootstrap_oldest``). Tests that need a deterministic
+    window may still inject a planner directly.
     """
 
     def __init__(
@@ -59,17 +68,32 @@ class SyncService:
         *,
         source: SourceAdapter,
         repository: RepositoryProtocol,
+        window_planner: DateWindowPlanner | None = None,
+        timezone: Any = None,
     ) -> None:
+        # ``timezone`` is intentionally untyped so legacy callers
+        # (and tests that pre-date the date-window model) can pass
+        # ``None`` while CLI wires the real ``ZoneInfo``.
         self._source = source
         self._repository = repository
+        self._window_planner = window_planner
+        self._timezone = timezone
 
     async def sync(self) -> SyncOutcome:
         """Run one full sync over activities and wellness."""
         run: SyncRun = await self._repository.start_sync_run()
-        outcome = SyncOutcome()
+        window = await self._plan_window()
         try:
-            activities = await self._sync_dataset(dataset="activities", entity_type="activity")
-            wellness = await self._sync_dataset(dataset="wellness", entity_type="wellness")
+            activities = await self._sync_dataset(
+                dataset="activities",
+                entity_type="activity",
+                window=window,
+            )
+            wellness = await self._sync_dataset(
+                dataset="wellness",
+                entity_type="wellness",
+                window=window,
+            )
             outcome = SyncOutcome(
                 raw_payloads_written=activities.raw_written + wellness.raw_written,
                 activities_written=activities.projection_written,
@@ -102,21 +126,63 @@ class SyncService:
             )
             return SyncOutcome(exit_code=1)
 
-    async def _sync_dataset(self, *, dataset: str, entity_type: str) -> _DatasetOutcome:
+    async def _plan_window(self) -> SyncDateWindow:
+        """Plan the shared window from bootstrap setting or terminal baseline.
+
+        When ``window_planner`` was injected, it is reused with its
+        ``today`` anchor. Otherwise a planner is built on demand from
+        the current runtime settings so the athlete timezone and the
+        optional ``bootstrap_oldest`` propagate correctly.
+        """
+        from zoneinfo import ZoneInfo
+
+        completed = await self._repository.latest_terminal_completed_at()
+
+        settings = load_settings()
+        planner_tz: ZoneInfo
+        if self._window_planner is None:
+            planner_tz = (
+                self._timezone if isinstance(self._timezone, ZoneInfo) else settings.timezone
+            )
+            planner = DateWindowPlanner(today=datetime.now(tz=planner_tz).date())
+            bootstrap_date = settings.bootstrap_oldest
+        else:
+            planner = self._window_planner
+            bootstrap_date = None
+
+        if completed is None:
+            return planner.plan_bootstrap(bootstrap_date=bootstrap_date)
+
+        # Incremental window: convert terminal completion to the
+        # athlete's local date and subtract the overlap buffer.
+        incr_tz: ZoneInfo = ZoneInfo("UTC")
+        if isinstance(self._timezone, ZoneInfo):
+            incr_tz = self._timezone
+        elif self._window_planner is None:
+            incr_tz = settings.timezone
+        return planner.plan_incremental(
+            now=completed,
+            timezone=incr_tz,
+        )
+
+    async def _sync_dataset(
+        self,
+        *,
+        dataset: str,
+        entity_type: str,
+        window: SyncDateWindow,
+    ) -> _DatasetOutcome:
         raw_written = 0
         projection_written = 0
         item_errors = 0
         streams_written = 0
 
-        existing_cursor = await self._repository.get_cursor(dataset)
-        cursor_value: str | None = existing_cursor.last_cursor_value if existing_cursor else None
+        if entity_type == "activity":
+            page_iter = self._source.activity_pages(window)
+        else:
+            page_iter = self._source.wellness_pages(window)
 
-        page_source = (
-            self._source.activity_pages(cursor_value)
-            if entity_type == "activity"
-            else self._source.wellness_pages(cursor_value)
-        )
-        async for page in page_source:
+        async for page in page_iter:
             items = list(page.items)
             raw_payloads = [
                 RawPayload(
@@ -153,18 +219,24 @@ class SyncService:
                 except ValueError, TypeError, KeyError, AttributeError:
                     item_errors += 1
 
-            next_cursor_value = page.next_cursor or "page-complete"
+            # Only persist a cursor when the provider supplied a real
+            # token. The literal ``page-complete`` sentinel must never
+            # land in storage: the date window drives the API request,
+            # not the cursor.
+            cursor_to_persist: SyncCursor | None = None
+            if page.next_cursor is not None:
+                cursor_to_persist = SyncCursor(
+                    dataset=dataset,
+                    last_cursor_value=page.next_cursor,
+                    last_synced_at=_utcnow(),
+                )
 
             await self._repository.persist_page(
                 raw_payloads=raw_payloads,
                 activities=valid_activities,
                 wellness=valid_wellness,
                 streams=streams_map,
-                cursor=SyncCursor(
-                    dataset=dataset,
-                    last_cursor_value=next_cursor_value,
-                    last_synced_at=_utcnow(),
-                ),
+                cursor=cursor_to_persist,
             )
 
             projection_written += len(valid_activities) + len(valid_wellness)
@@ -190,3 +262,7 @@ def _safe_message(exc: BaseException) -> str:
     """Return a redacted error message."""
     msg = str(exc) or type(exc).__name__
     return msg[:500]
+
+
+# Reference unused import to keep tz/datetime re-export explicit for tools.
+_ = (UTC, date)

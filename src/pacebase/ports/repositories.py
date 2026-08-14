@@ -87,6 +87,15 @@ class SyncStateReader(Protocol):
         """Return one sync run by id."""
         ...
 
+    async def latest_terminal_completed_at(self) -> datetime | None:
+        """Return the most recent ``succeeded``/``partial-failure`` completion.
+
+        ``None`` when no prior terminal run exists, so the planner can
+        fall back to bootstrap mode. Failed runs do not advance the
+        terminal baseline.
+        """
+        ...
+
 
 @runtime_checkable
 class SyncStateWriter(Protocol):

@@ -13,6 +13,7 @@ import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ from pacebase.adapters.sqlite.database import open_database, run_migrations
 from pacebase.adapters.sqlite.repositories import SQLiteRepository
 from pacebase.application.query_service import QueryService
 from pacebase.application.sync_service import SyncService
+from pacebase.application.sync_window import DateWindowPlanner
 from pacebase.config import Settings, load_settings
 
 
@@ -58,7 +60,12 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
     repository = SQLiteRepository(db)
     client = IntervalsClient(api_key=cfg.intervals_api_key, base_url=cfg.intervals_api_base_url)
     source = IntervalsAdapter(client=client)
-    sync_service = SyncService(source=source, repository=repository)
+    sync_service = SyncService(
+        source=source,
+        repository=repository,
+        window_planner=DateWindowPlanner(today=datetime.now(tz=cfg.timezone).date()),
+        timezone=cfg.timezone,
+    )
     query_service = QueryService(repository=repository, tz=cfg.timezone)
 
     return Runtime(
