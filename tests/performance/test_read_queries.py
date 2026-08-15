@@ -38,8 +38,11 @@ async def _seed_10k(repo: SQLiteRepository) -> None:
     activities = []
     base = datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC)
     for i in range(TOTAL_ACTIVITIES):
-        # Run-type activities get elevation; non-run (ride) get numeric training_load.
+        # Run-type activities get deterministic varied elevation; non-run (ride) get numeric training_load every third.
         is_run = i % 3 != 0
+        # Every third non-run has numeric training_load
+        non_run_index = i // 3 if not is_run else 0
+        has_training_load = not is_run and non_run_index % 3 == 0
         activities.append(
             Activity(
                 source="intervals",
@@ -49,10 +52,10 @@ async def _seed_10k(repo: SQLiteRepository) -> None:
                 source_updated_at=None,
                 duration=3600,
                 distance=10000.0 + (i % 1000) * 10,
-                elevation_gain=200.0 if is_run else 500.0,
+                elevation_gain=(200.0 + (i % 100)) if is_run else 500.0,
                 average_hr=140 + (i % 30),
                 average_pace=330.0 + (i % 50),
-                training_load=None if is_run else 40.0 + (i % 60),
+                training_load=(40.0 + (i % 60)) if has_training_load else None,
             )
         )
     # Seed in batches of 1000 to avoid memory issues
@@ -203,7 +206,7 @@ async def test_trail_race_readiness_under_one_second_for_10k(tmp_path: Path) -> 
 
         started = perf_counter()
         result = await service.trail_race_readiness(
-            race_date=date(2026, 9, 1),
+            race_date=date(2026, 9, 23),
             distance_m=35000.0,
             elevation_gain_m=1600.0,
         )
@@ -253,8 +256,8 @@ async def test_assess_session_load_under_one_second_for_10k(tmp_path: Path) -> N
         result = await service.assess_session_load(
             activity_type="run",
             distance_m=15000.0,
-            duration_s=3600,
-            elevation_gain_m=300.0,
+            duration_s=None,
+            elevation_gain_m=600.0,
             planned_week_run_distance_m=42000.0,
             day=date(2026, 8, 11),
         )

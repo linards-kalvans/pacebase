@@ -68,7 +68,13 @@ from pacebase.analytics.trail_readiness import calculate_trail_race_readiness
 
 TODAY = date(2026, 8, 14)
 
-def run(days_ago: int, *, distance: float | None, elevation: float | None) -> dict[str, object]:
+
+def run(
+    days_ago: int,
+    *,
+    distance: float | None,
+    elevation: float | None,
+) -> dict[str, object]:
     return {
         "activity_type": "run",
         "start_time": datetime.combine(TODAY - timedelta(days=days_ago), datetime.min.time(), UTC),
@@ -78,9 +84,14 @@ def run(days_ago: int, *, distance: float | None, elevation: float | None) -> di
         "training_load": None,
     }
 
+
 def test_race_readiness_reports_ratios_score_limiter_and_low_confidence_range() -> None:
     result = calculate_trail_race_readiness(
-        [run(2, distance=20_000, elevation=1_000), run(9, distance=15_000, elevation=700), run(20, distance=10_000, elevation=500)],
+        [
+            run(2, distance=20_000, elevation=1_000),
+            run(9, distance=15_000, elevation=700),
+            run(20, distance=10_000, elevation=500),
+        ],
         race_distance_m=35_000,
         race_elevation_gain_m=1_600,
         assessment_day=TODAY,
@@ -97,16 +108,34 @@ def test_race_readiness_reports_ratios_score_limiter_and_low_confidence_range() 
     assert result.limiter == "vertical_specificity"
     assert result.method == "trail_readiness_v1_90d_non_calibrated"
 
+
 def test_race_readiness_returns_insufficient_evidence_without_three_runs() -> None:
-    result = calculate_trail_race_readiness([run(2, distance=20_000, elevation=1_000)], race_distance_m=35_000, race_elevation_gain_m=1_600, assessment_day=TODAY, tz=UTC)
+    result = calculate_trail_race_readiness(
+        [run(2, distance=20_000, elevation=1_000)],
+        race_distance_m=35_000,
+        race_elevation_gain_m=1_600,
+        assessment_day=TODAY,
+        tz=UTC,
+    )
     assert result.suitability == "insufficient_evidence"
     assert result.confidence == "low"
     assert result.evidence_score is None
     assert result.probability_lower_percent is None
     assert "insufficient_qualifying_runs" in result.missing_data
 
+
 def test_race_readiness_never_converts_missing_elevation_to_zero() -> None:
-    result = calculate_trail_race_readiness([run(2, distance=20_000, elevation=None), run(9, distance=15_000, elevation=None), run(20, distance=10_000, elevation=None)], race_distance_m=35_000, race_elevation_gain_m=1_600, assessment_day=TODAY, tz=UTC)
+    result = calculate_trail_race_readiness(
+        [
+            run(2, distance=20_000, elevation=None),
+            run(9, distance=15_000, elevation=None),
+            run(20, distance=10_000, elevation=None),
+        ],
+        race_distance_m=35_000,
+        race_elevation_gain_m=1_600,
+        assessment_day=TODAY,
+        tz=UTC,
+    )
     assert result.suitability == "insufficient_evidence"
     assert result.max_single_run_elevation_gain_m is None
     assert "missing_run_elevation" in result.missing_data
@@ -126,13 +155,22 @@ Add tests that assert:
 
 ```python
 def test_training_context_reports_non_run_load_only_when_provider_values_exist() -> None:
-    context = calculate_training_context([
-        run(1, distance=10_000, elevation=300),
-        {**run(2, distance=0, elevation=None), "activity_type": "ride", "training_load": 48.0},
-        {**run(3, distance=0, elevation=None), "activity_type": "strength", "training_load": None},
-    ], assessment_day=TODAY, tz=UTC)
+    context = calculate_training_context(
+        [
+            run(1, distance=10_000, elevation=300),
+            {**run(2, distance=0, elevation=None), "activity_type": "ride", "training_load": 48.0},
+            {
+                **run(3, distance=0, elevation=None),
+                "activity_type": "strength",
+                "training_load": None,
+            },
+        ],
+        assessment_day=TODAY,
+        tz=UTC,
+    )
     assert context.non_run_training_load_28d == 48.0
     assert context.non_run_training_load_sample_count == 1
+
 
 def test_session_context_returns_null_projected_week_without_caller_week_plan() -> None:
     result = calculate_session_load_context(
@@ -175,6 +213,7 @@ RACE_METHOD = "trail_readiness_v1_90d_non_calibrated"
 TRAINING_CONTEXT_METHOD = "training_readiness_v1_7d_28d_athlete_local"
 SESSION_METHOD = "session_load_v1_context_only"
 
+
 @dataclass(frozen=True, kw_only=True)
 class LoadWindow:
     days: int
@@ -182,6 +221,7 @@ class LoadWindow:
     run_distance_m: float | None
     run_duration_s: int | None
     run_elevation_gain_m: float | None
+
 
 @dataclass(frozen=True, kw_only=True)
 class TrainingContext:
@@ -194,6 +234,7 @@ class TrainingContext:
     latest_activity_date: date | None
     latest_activity_type: str | None
     missing_data: tuple[str, ...]
+
 
 @dataclass(frozen=True, kw_only=True)
 class TrailRaceReadinessResult:
@@ -215,6 +256,7 @@ class TrailRaceReadinessResult:
     training_context: TrainingContext
     missing_data: tuple[str, ...]
 
+
 @dataclass(frozen=True, kw_only=True)
 class SessionLoadContextResult:
     schema_version: str = "1.1"
@@ -227,9 +269,17 @@ class SessionLoadContextResult:
     training_context: TrainingContext
     comparable_activities: tuple[ComparableActivity, ...]
     missing_data: tuple[str, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ComparableActivity:
+    date: date
+    distance_m: float | None
+    duration_s: int | None
+    elevation_gain_m: float | None
 ```
 
-Also define `ComparableActivity` with `date`, `distance_m`, `duration_s`, and `elevation_gain_m`, plus only private helpers for validating aware timestamps, athlete-local dates, and nullable numeric aggregation.
+Also define only private helpers for validating aware timestamps, athlete-local dates, and nullable numeric aggregation.
 
 - [ ] **Step 2: Implement windows and missingness without zero filling**
 
@@ -254,6 +304,7 @@ def calculate_trail_race_readiness(
     assessment_day: date,
     tz: tzinfo | None,
 ) -> TrailRaceReadinessResult: ...
+
 
 def calculate_session_load_context(
     activities: list[dict[str, Any]],
@@ -315,7 +366,9 @@ Add seeded activities containing recent runs with elevation, a ride with `traini
 
 ```python
 race = await service.trail_race_readiness(
-    race_date=date(2026, 9, 23), distance_m=35_000, elevation_gain_m=1_600
+    race_date=date(2026, 9, 23),
+    distance_m=35_000,
+    elevation_gain_m=1_600,
 )
 readiness = await service.training_readiness(day=date(2026, 8, 14))
 session = await service.assess_session_load(
@@ -346,6 +399,7 @@ In `query_service.py`, add:
 RACE_HORIZON_MIN_DAYS = 1
 RACE_HORIZON_MAX_DAYS = 62
 
+
 @dataclass(frozen=True, kw_only=True)
 class TrainingReadinessResult:
     schema_version: str = "1.1"
@@ -353,9 +407,25 @@ class TrainingReadinessResult:
     training_context: TrainingContext
     insufficient_data: bool
 
-async def trail_race_readiness(self, *, race_date: date, distance_m: float, elevation_gain_m: float) -> TrailRaceReadinessResult: ...
+
+async def trail_race_readiness(
+    self, *, race_date: date, distance_m: float, elevation_gain_m: float
+) -> TrailRaceReadinessResult: ...
+
+
 async def training_readiness(self, *, day: date | None = None) -> TrainingReadinessResult: ...
-async def assess_session_load(self, *, activity_type: str, distance_m: float | None, duration_s: int | None, elevation_gain_m: float | None, planned_week_run_distance_m: float | None, day: date | None = None) -> SessionLoadContextResult: ...
+
+
+async def assess_session_load(
+    self,
+    *,
+    activity_type: str,
+    distance_m: float | None,
+    duration_s: int | None,
+    elevation_gain_m: float | None,
+    planned_week_run_distance_m: float | None,
+    day: date | None = None,
+) -> SessionLoadContextResult: ...
 ```
 
 Introduce one private `_activity_range(start_day, end_day)` helper that anchors athlete-local midnight/minute-max to the configured timezone then converts both to UTC, matching existing `training_summary` boundary behavior. It must fetch exactly 90 days for race/session comparability and 28 days for daily readiness. Keep `_activity_to_dict` single-source and extend it to include `elevation_gain` and `training_load`.
@@ -381,9 +451,14 @@ Replace five-tool expectation with:
 
 ```python
 EXPECTED_TOOL_NAMES = {
-    "get_recent_activities", "get_activity", "get_daily_wellness",
-    "get_training_summary", "get_recovery_status",
-    "get_trail_race_readiness", "get_training_readiness", "assess_session_load",
+    "get_recent_activities",
+    "get_activity",
+    "get_daily_wellness",
+    "get_training_summary",
+    "get_recovery_status",
+    "get_trail_race_readiness",
+    "get_training_readiness",
+    "assess_session_load",
 }
 ```
 
@@ -394,7 +469,13 @@ Assert new input schemas include exactly expected required inputs:
 ```python
 assert {"race_date", "distance_m", "elevation_gain_m"} <= set(race_tool.inputSchema["properties"])
 assert "target_date" in readiness_tool.inputSchema["properties"]
-assert {"activity_type", "distance_m", "duration_s", "elevation_gain_m", "planned_week_run_distance_m"} <= set(session_tool.inputSchema["properties"])
+assert {
+    "activity_type",
+    "distance_m",
+    "duration_s",
+    "elevation_gain_m",
+    "planned_week_run_distance_m",
+} <= set(session_tool.inputSchema["properties"])
 ```
 
 Use a minimal `QueryService` fake or real seeded service to invoke each function-tool; assert date parsing failure becomes an MCP `RuntimeError` message and successful returned dict has `schema_version == "1.1"`, calculation metadata, explicit nulls, and no advice fields.
@@ -440,9 +521,20 @@ Expected: pass.
 Extend 10,000-row seeds so every run has deterministic `elevation_gain` and every third non-run has numeric `training_load`. Add three `@pytest.mark.slow` tests, each timing one await with `perf_counter()` and asserting `elapsed < 1.0`:
 
 ```python
-await service.trail_race_readiness(race_date=date(2026, 9, 23), distance_m=35_000, elevation_gain_m=1_600)
+await service.trail_race_readiness(
+    race_date=date(2026, 9, 23),
+    distance_m=35_000,
+    elevation_gain_m=1_600,
+)
 await service.training_readiness(day=date(2026, 8, 11))
-await service.assess_session_load(activity_type="run", distance_m=15_000, duration_s=None, elevation_gain_m=600, planned_week_run_distance_m=42_000, day=date(2026, 8, 11))
+await service.assess_session_load(
+    activity_type="run",
+    distance_m=15_000,
+    duration_s=None,
+    elevation_gain_m=600,
+    planned_week_run_distance_m=42_000,
+    day=date(2026, 8, 11),
+)
 ```
 
 - [ ] **Step 2: Run performance tests**

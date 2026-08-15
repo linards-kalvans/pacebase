@@ -8,6 +8,14 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol
 
 from pacebase.analytics.recovery import RecoveryResult, calculate_recovery
+from pacebase.analytics.trail_readiness import (
+    SessionLoadContextResult,
+    TrailRaceReadinessResult,
+    TrainingContext,
+    calculate_session_load_context,
+    calculate_trail_race_readiness,
+    calculate_training_context,
+)
 from pacebase.analytics.volume import VolumeResult, calculate_volume
 from pacebase.domain.entities import (
     Activity,
@@ -17,6 +25,8 @@ from pacebase.domain.entities import (
 from pacebase.domain.errors import NotFoundError
 
 MAX_DAYS = 3650
+RACE_HORIZON_MIN_DAYS = 1
+RACE_HORIZON_MAX_DAYS = 62
 
 
 class _Reader(Protocol):
@@ -76,6 +86,21 @@ class TrainingSummaryResult:
     volume: VolumeResult | None = None
 
 
+@dataclass(frozen=True, kw_only=True)
+class TrainingReadinessResult:
+    """Combined recovery status and athlete-local training context.
+
+    Frozen, facts-only wrapper. ``insufficient_data`` is true when
+    either recovery reports insufficient data or training context
+    reports missing required data.
+    """
+
+    schema_version: str = "1.1"
+    recovery: RecoveryResult
+    training_context: TrainingContext
+    insufficient_data: bool
+
+
 class QueryService:
     """Read-side application service consumed by MCP and tests."""
 
@@ -102,6 +127,23 @@ class QueryService:
 
     def _today(self) -> date:
         return self._now().date()
+
+    async def _activity_range(self, start_day: date, end_day: date) -> Sequence[Activity]:
+        """Return activities between ``start_day`` and ``end_day`` (inclusive).
+
+        Anchors athlete-local day boundaries in the configured timezone
+        (or UTC when unset), then converts to UTC so the repository
+        comparison uses instants rather than lexicographic ISO strings.
+        Sole activity-range logic for the trail-readiness use cases.
+        """
+        start_dt = datetime.combine(start_day, datetime.min.time())
+        end_dt = datetime.combine(end_day, datetime.max.time())
+        tz = self._tz if self._tz is not None else UTC
+        start_dt = start_dt.replace(tzinfo=tz)
+        end_dt = end_dt.replace(tzinfo=tz)
+        start_utc = start_dt.astimezone(UTC)
+        end_utc = end_dt.astimezone(UTC)
+        return await self._repository.list_range(start_utc, end_utc)
 
     # ------------------------------------------------------------------
     # Use cases
@@ -179,6 +221,97 @@ class QueryService:
         ]
         return calculate_recovery(wellness_dicts, today=day, tz=self._tz)
 
+    async def trail_race_readiness(
+        self, *, race_date: date, distance_m: float, elevation_gain_m: float
+    ) -> TrailRaceReadinessResult:
+        assessment_day = self._today()
+        horizon_days = (race_date - assessment_day).days
+        if not (RACE_HORIZON_MIN_DAYS <= horizon_days <= RACE_HORIZON_MAX_DAYS):
+            raise ValueError(
+                f"race_date must be {RACE_HORIZON_MIN_DAYS}..{RACE_HORIZON_MAX_DAYS} "
+                f"days ahead of assessment day, got {horizon_days}"
+            )
+        if distance_m <= 0:
+            raise ValueError(f"distance_m must be positive, got {distance_m}")
+        if elevation_gain_m < 0:
+            raise ValueError(f"elevation_gain_m must be non-negative, got {elevation_gain_m}")
+        start_day = assessment_day - timedelta(days=89)
+        activities = await self._activity_range(start_day, assessment_day)
+        activities_dicts = [self._activity_to_dict(a) for a in activities]
+        return calculate_trail_race_readiness(
+            activities_dicts,
+            race_distance_m=distance_m,
+            race_elevation_gain_m=elevation_gain_m,
+            assessment_day=assessment_day,
+            tz=self._tz,
+        )
+
+    async def training_readiness(self, *, day: date | None = None) -> TrainingReadinessResult:
+        if day is None:
+            day = self._today()
+        start_day = day - timedelta(days=27)
+        activities = await self._activity_range(start_day, day)
+        wellness = await self._repository.list_wellness_recent(start_day)
+        wellness_dicts = [
+            {
+                "date": w.date,
+                "resting_hr": w.resting_hr,
+                "hrv": w.hrv,
+                "sleep_duration": w.sleep_duration,
+            }
+            for w in wellness
+        ]
+        recovery = calculate_recovery(wellness_dicts, today=day, tz=self._tz)
+        activities_dicts = [self._activity_to_dict(a) for a in activities]
+        training_context = calculate_training_context(
+            activities_dicts, assessment_day=day, tz=self._tz
+        )
+        insufficient = bool(recovery.insufficient_data or training_context.missing_data)
+        return TrainingReadinessResult(
+            recovery=recovery,
+            training_context=training_context,
+            insufficient_data=insufficient,
+        )
+
+    async def assess_session_load(
+        self,
+        *,
+        activity_type: str,
+        distance_m: float | None,
+        duration_s: int | None,
+        elevation_gain_m: float | None,
+        planned_week_run_distance_m: float | None,
+        day: date | None = None,
+    ) -> SessionLoadContextResult:
+        if day is None:
+            day = self._today()
+        if distance_m is None and duration_s is None and elevation_gain_m is None:
+            raise ValueError("at least one of distance_m, duration_s, elevation_gain_m must be set")
+        if distance_m is not None and distance_m < 0:
+            raise ValueError(f"distance_m must be non-negative, got {distance_m}")
+        if elevation_gain_m is not None and elevation_gain_m < 0:
+            raise ValueError(f"elevation_gain_m must be non-negative, got {elevation_gain_m}")
+        if planned_week_run_distance_m is not None and planned_week_run_distance_m < 0:
+            raise ValueError(
+                f"planned_week_run_distance_m must be non-negative, "
+                f"got {planned_week_run_distance_m}"
+            )
+        if duration_s is not None and duration_s <= 0:
+            raise ValueError(f"duration_s must be positive, got {duration_s}")
+        start_day = day - timedelta(days=89)
+        activities = await self._activity_range(start_day, day)
+        activities_dicts = [self._activity_to_dict(a) for a in activities]
+        return calculate_session_load_context(
+            activities_dicts,
+            activity_type=activity_type,
+            distance_m=distance_m,
+            duration_s=duration_s,
+            elevation_gain_m=elevation_gain_m,
+            planned_week_run_distance_m=planned_week_run_distance_m,
+            assessment_day=day,
+            tz=self._tz,
+        )
+
     @staticmethod
     def _activity_to_dict(activity: Activity) -> dict[str, Any]:
         return {
@@ -186,4 +319,6 @@ class QueryService:
             "activity_type": activity.activity_type,
             "distance": activity.distance,
             "duration": activity.duration,
+            "elevation_gain": activity.elevation_gain,
+            "training_load": activity.training_load,
         }

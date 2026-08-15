@@ -9,7 +9,7 @@ Intervals.icu → raw payloads + normalized SQLite → deterministic analytics �
 Pacebase pulls training and wellness data from Intervals.icu, persists
 immutable raw payloads with provenance, normalizes them into indexed
 SQLite tables, computes deterministic recovery and volume analytics at
-read time, and serves five read-only tools over the local FastMCP
+read time, and serves eight read-only tools over the local FastMCP
 stdio transport.
 
 ## Install
@@ -116,11 +116,16 @@ listener is started. Available read tools:
 | `get_daily_wellness(start, end)` | Daily wellness records in a date range |
 | `get_training_summary(start, end)` | 7-day and 28-day volume metrics |
 | `get_recovery_status(date?)` | Latest measurements, 28-day baselines, deviations, calculation method, insufficient-data flag |
+| `get_trail_race_readiness(race_date, distance_m, elevation_gain_m)` | Score, probability band, and training context for an upcoming trail race (90-day non-calibrated heuristic) |
+| `get_training_readiness(date?)` | Combined recovery measurements and training context for a target date |
+| `assess_session_load(activity_type, distance_m?, duration_s?, elevation_gain_m?, planned_week_run_distance_m?)` | Weekly projection and comparable prior activities for a proposed session |
 
-Every response includes `schema_version="1.0"` and reports nullable
-fields as `null` where data is absent. Recovery results contain
-measurements, baselines, deviations, and method only — never
-diagnosis, prescription, or medical advice.
+Every response includes `schema_version="1.0"` (basic tools) or
+`"1.1"` (trail readiness tools) and reports nullable fields as `null`
+where data is absent. Recovery results contain measurements, baselines,
+deviations, and method only — never diagnosis, prescription, or medical
+advice. Trail readiness tools use a non-calibrated heuristic and
+explicitly state they are not medical or training prescriptions.
 
 ## Schedule (user systemd)
 
@@ -164,6 +169,15 @@ journalctl --user -u pacebase-sync.service
 
 To remove the timer manually, delete the two unit files from
 `~/.config/systemd/user/` and run `systemctl --user daemon-reload`.
+
+## Trail readiness boundary
+
+Consumer owns GPX download/parse and weather lookup. Pacebase accepts
+only normalized route facts (distance_m, elevation_gain_m) and stores
+neither race nor plan state. Suitability and probability range are
+deterministic non-calibrated heuristics with explicit evidence and
+missingness — not finish guarantees, diagnosis, or prescriptions. Consumer
+owns recommendations, plan changes, notifications, and approvals.
 
 ## Data safety boundary
 

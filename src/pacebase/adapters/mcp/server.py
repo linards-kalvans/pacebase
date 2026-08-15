@@ -1,4 +1,4 @@
-"""FastMCP adapter — register the five MVP read tools over stdio."""
+"""FastMCP adapter — register the eight MVP read tools over stdio."""
 
 from __future__ import annotations
 
@@ -8,6 +8,14 @@ from datetime import date
 from fastmcp import FastMCP
 from mcp.types import Tool as MCPTool
 
+from pacebase.analytics.recovery import RecoveryResult
+from pacebase.analytics.trail_readiness import (
+    ComparableActivity,
+    LoadWindow,
+    SessionLoadContextResult,
+    TrailRaceReadinessResult,
+    TrainingContext,
+)
 from pacebase.application.query_service import QueryService
 from pacebase.domain.errors import ConfigurationError, NotFoundError, SourcePayloadError
 
@@ -18,6 +26,9 @@ EXPECTED_TOOL_NAMES: frozenset[str] = frozenset(
         "get_daily_wellness",
         "get_training_summary",
         "get_recovery_status",
+        "get_trail_race_readiness",
+        "get_training_readiness",
+        "assess_session_load",
     }
 )
 
@@ -33,6 +44,84 @@ def _parse_iso_date_param(value: str, field: str) -> date:
         return date.fromisoformat(value)
     except ValueError as exc:
         raise _server_error(f"invalid {field}: {exc}") from exc
+
+
+def _optional_non_negative_float(value: float | None, name: str) -> float | None:
+    """Validate an optional non-negative float, preserving ``None`` as JSON null."""
+    if value is None:
+        return None
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative, got {value}")
+    return float(value)
+
+
+def _optional_positive_int(value: int | None, name: str) -> int | None:
+    """Validate an optional positive int, preserving ``None`` as JSON null."""
+    if value is None:
+        return None
+    if value <= 0:
+        raise ValueError(f"{name} must be positive, got {value}")
+    return int(value)
+
+
+def _serialize_load_window(window: LoadWindow) -> dict[str, object]:
+    """Serialize a trailing-window aggregate."""
+    return {
+        "days": window.days,
+        "run_count": window.run_count,
+        "run_distance_m": window.run_distance_m,
+        "run_duration_s": window.run_duration_s,
+        "run_elevation_gain_m": window.run_elevation_gain_m,
+    }
+
+
+def _serialize_training_context(ctx: TrainingContext) -> dict[str, object]:
+    """Serialize the athlete-local training context."""
+    return {
+        "schema_version": ctx.schema_version,
+        "method": ctx.method,
+        "days_7": _serialize_load_window(ctx.days_7),
+        "days_28": _serialize_load_window(ctx.days_28),
+        "non_run_training_load_28d": ctx.non_run_training_load_28d,
+        "non_run_training_load_sample_count": ctx.non_run_training_load_sample_count,
+        "latest_activity_date": ctx.latest_activity_date.isoformat()
+        if ctx.latest_activity_date
+        else None,
+        "latest_activity_type": ctx.latest_activity_type,
+        "missing_data": list(ctx.missing_data),
+    }
+
+
+def _serialize_recovery(rec: RecoveryResult) -> dict[str, object]:
+    """Serialize the recovery result, preserving nulls."""
+    return {
+        "schema_version": rec.schema_version,
+        "method": rec.method,
+        "insufficient_data": rec.insufficient_data,
+        "sample_count": rec.sample_count,
+        "hrv_latest": rec.hrv_latest,
+        "hrv_baseline_mean": rec.hrv_baseline_mean,
+        "hrv_deviation": rec.hrv_deviation,
+        "hrv_sample_count": rec.hrv_sample_count,
+        "resting_hr_latest": rec.resting_hr_latest,
+        "resting_hr_baseline_mean": rec.resting_hr_baseline_mean,
+        "resting_hr_deviation": rec.resting_hr_deviation,
+        "resting_hr_sample_count": rec.resting_hr_sample_count,
+        "sleep_latest": rec.sleep_latest,
+        "sleep_baseline_mean": rec.sleep_baseline_mean,
+        "sleep_deviation": rec.sleep_deviation,
+        "sleep_sample_count": rec.sleep_sample_count,
+    }
+
+
+def _serialize_comparable_activity(c: ComparableActivity) -> dict[str, object]:
+    """Serialize one comparable activity."""
+    return {
+        "date": c.date.isoformat() if c.date else None,
+        "distance_m": c.distance_m,
+        "duration_s": c.duration_s,
+        "elevation_gain_m": c.elevation_gain_m,
+    }
 
 
 class PacebaseServer:
@@ -70,7 +159,7 @@ class PacebaseServer:
 def create_server(query_service: QueryService) -> PacebaseServer:
     """Create and configure the FastMCP server.
 
-    Registers exactly the five MVP read tools. Each tool validates
+    Registers exactly the eight MVP read tools. Each tool validates
     inputs and delegates once to ``QueryService``. Tool errors
     translate domain validation/not-found into clear messages
     without database or traceback details.
@@ -253,6 +342,115 @@ def create_server(query_service: QueryService) -> PacebaseServer:
             "sleep_baseline_mean": result.sleep_baseline_mean,
             "sleep_deviation": result.sleep_deviation,
             "sleep_sample_count": result.sleep_sample_count,
+        }
+
+    @mcp.tool
+    async def get_trail_race_readiness(
+        race_date: str, distance_m: float, elevation_gain_m: float
+    ) -> dict[str, object]:
+        """Return deterministic evidence and training context for an upcoming trail race.
+
+        Surfaces score components, probability band, and athlete-local
+        training context derived from a 90-day non-calibrated heuristic.
+        Provides evidence, not medical advice or training prescription.
+        """
+        race_day = _parse_iso_date_param(race_date, "race_date")
+        try:
+            result: TrailRaceReadinessResult = await query_service.trail_race_readiness(
+                race_date=race_day,
+                distance_m=distance_m,
+                elevation_gain_m=elevation_gain_m,
+            )
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": result.schema_version,
+            "method": result.method,
+            "suitability": result.suitability,
+            "confidence": result.confidence,
+            "evidence_score": result.evidence_score,
+            "probability_lower_percent": result.probability_lower_percent,
+            "probability_upper_percent": result.probability_upper_percent,
+            "max_single_run_distance_m": result.max_single_run_distance_m,
+            "max_single_run_elevation_gain_m": result.max_single_run_elevation_gain_m,
+            "distance_ratio": result.distance_ratio,
+            "elevation_ratio": result.elevation_ratio,
+            "recent_distance_ratio": result.recent_distance_ratio,
+            "limiter": result.limiter,
+            "qualifying_run_count": result.qualifying_run_count,
+            "elevation_qualified_run_count": result.elevation_qualified_run_count,
+            "training_context": _serialize_training_context(result.training_context),
+            "missing_data": list(result.missing_data),
+        }
+
+    @mcp.tool
+    async def get_training_readiness(target_date: str | None = None) -> dict[str, object]:
+        """Return deterministic recovery and training context for a target date.
+
+        Combines 28-day recovery measurements with 7-day/28-day
+        athlete-local training context. Provides context, not medical
+        advice or training prescription. Omit ``target_date`` to use
+        the athlete-local assessment day.
+        """
+        if target_date is None:
+            day: date | None = None
+        else:
+            day = _parse_iso_date_param(target_date, "target_date")
+        try:
+            result = await query_service.training_readiness(day=day)
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": result.schema_version,
+            "recovery": _serialize_recovery(result.recovery),
+            "training_context": _serialize_training_context(result.training_context),
+            "insufficient_data": result.insufficient_data,
+        }
+
+    @mcp.tool
+    async def assess_session_load(
+        activity_type: str,
+        distance_m: float | None = None,
+        duration_s: int | None = None,
+        elevation_gain_m: float | None = None,
+        planned_week_run_distance_m: float | None = None,
+    ) -> dict[str, object]:
+        """Return deterministic weekly projection and comparables for a proposed session.
+
+        Surfaces 7-day/28-day training context and prior same-type
+        activities to give context, not training prescription.
+        Optional inputs may be omitted to describe a session by
+        whichever metrics are known.
+        """
+        d_m = _optional_non_negative_float(distance_m, "distance_m")
+        d_s = _optional_positive_int(duration_s, "duration_s")
+        e_m = _optional_non_negative_float(elevation_gain_m, "elevation_gain_m")
+        p_m = _optional_non_negative_float(
+            planned_week_run_distance_m, "planned_week_run_distance_m"
+        )
+        try:
+            result: SessionLoadContextResult = await query_service.assess_session_load(
+                activity_type=activity_type,
+                distance_m=d_m,
+                duration_s=d_s,
+                elevation_gain_m=e_m,
+                planned_week_run_distance_m=p_m,
+            )
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": result.schema_version,
+            "method": result.method,
+            "activity_type": result.activity_type,
+            "proposed_distance_m": result.proposed_distance_m,
+            "proposed_duration_s": result.proposed_duration_s,
+            "proposed_elevation_gain_m": result.proposed_elevation_gain_m,
+            "projected_week_run_distance_m": result.projected_week_run_distance_m,
+            "training_context": _serialize_training_context(result.training_context),
+            "comparable_activities": [
+                _serialize_comparable_activity(c) for c in result.comparable_activities
+            ],
+            "missing_data": list(result.missing_data),
         }
 
     return PacebaseServer(mcp)

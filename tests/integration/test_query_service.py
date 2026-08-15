@@ -1,4 +1,4 @@
-"""Integration tests for QueryService (Task 7).
+"""Integration tests for QueryService (Task 7 + Task 3 trail-readiness additions).
 
 Covers:
 - recent_activities(days, sport) with validation (1..3650)
@@ -11,14 +11,25 @@ Covers:
 - Explicit nulls, never defaulted zeros
 - Recovery response: facts only, no recommendations
 - Streams returned only when include_streams=True
+- Trail readiness: trail_race_readiness, training_readiness, assess_session_load
 """
 
+from dataclasses import FrozenInstanceError, is_dataclass
 from datetime import UTC, date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from pacebase.application.query_service import QueryService  # type: ignore[import-untyped]
+from pacebase.analytics.recovery import RecoveryResult
+from pacebase.analytics.trail_readiness import (
+    SessionLoadContextResult,
+    TrailRaceReadinessResult,
+    TrainingContext,
+)
+from pacebase.application.query_service import (  # type: ignore[import-untyped]
+    QueryService,
+    TrainingReadinessResult,
+)
 from pacebase.domain.entities import (  # type: ignore[import-untyped]
     Activity,
     DailyWellness,
@@ -257,12 +268,6 @@ async def test_daily_wellness_returns_schema_version(migrated_db) -> None:
 # ---------------------------------------------------------------------------
 
 
-TRAINING_SUMMARY_APPROVED_KEYS = {
-    "schema_version",
-    "volume",
-}
-
-
 @pytest.mark.asyncio
 async def test_training_summary_includes_volume_data(migrated_db) -> None:
     """training_summary returns 7-day and 28-day aggregated volume."""
@@ -416,18 +421,25 @@ async def test_timezone_boundary_activity_included_via_instant_comparison(
 
 
 # ---------------------------------------------------------------------------
-# Trail coaching readiness — Trail Readiness feature
+# Trail readiness seed data — assessment day 2026-08-14
 # ---------------------------------------------------------------------------
 
 
 async def _seed_trail_readiness_data(repo) -> None:
-    """Seed three elevated runs, a ride with training_load=48, and 28 wellness rows."""
+    """Seed three elevated runs, a ride with training_load=48.0, and 28 wellness rows.
+
+    Assessment day: 2026-08-14.
+    7-day window:   2026-08-08 .. 2026-08-14
+    28-day window:  2026-07-18 .. 2026-08-14
+    90-day window:  2026-05-17 .. 2026-08-14
+    """
     activities = [
+        # Run within 7-day and 28-day windows
         Activity(
             source="intervals",
             external_id="tr-run-1",
             activity_type="run",
-            start_time=datetime(2026, 8, 6, 6, 0, 0, tzinfo=UTC),
+            start_time=datetime(2026, 8, 10, 6, 0, 0, tzinfo=UTC),
             source_updated_at=None,
             duration=7200,
             distance=20000.0,
@@ -435,11 +447,12 @@ async def _seed_trail_readiness_data(repo) -> None:
             average_hr=148,
             average_pace=360.0,
         ),
+        # Run within 28-day window only
         Activity(
             source="intervals",
             external_id="tr-run-2",
             activity_type="run",
-            start_time=datetime(2026, 7, 30, 6, 0, 0, tzinfo=UTC),
+            start_time=datetime(2026, 8, 2, 6, 0, 0, tzinfo=UTC),
             source_updated_at=None,
             duration=5400,
             distance=15000.0,
@@ -447,11 +460,12 @@ async def _seed_trail_readiness_data(repo) -> None:
             average_hr=150,
             average_pace=360.0,
         ),
+        # Run within 90-day window only
         Activity(
             source="intervals",
             external_id="tr-run-3",
             activity_type="run",
-            start_time=datetime(2026, 7, 22, 6, 0, 0, tzinfo=UTC),
+            start_time=datetime(2026, 6, 15, 6, 0, 0, tzinfo=UTC),
             source_updated_at=None,
             duration=3600,
             distance=10000.0,
@@ -459,6 +473,7 @@ async def _seed_trail_readiness_data(repo) -> None:
             average_hr=152,
             average_pace=360.0,
         ),
+        # Non-run ride with training_load=48.0 within 28-day window
         Activity(
             source="intervals",
             external_id="tr-ride-1",
@@ -477,7 +492,7 @@ async def _seed_trail_readiness_data(repo) -> None:
             source="intervals",
             entity_type="activity",
             entity_external_id=a.external_id,
-            fetch_time=datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC),
+            fetch_time=datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC),
             payload_json="{}",
             request_path="/",
             request_cursor=None,
@@ -486,7 +501,7 @@ async def _seed_trail_readiness_data(repo) -> None:
     ]
     wellness = [
         DailyWellness(
-            date=date(2026, 8, 11) - timedelta(days=d),
+            date=date(2026, 8, 14) - timedelta(days=d),
             source_updated_at=None,
             hrv=78 - d % 5,
             resting_hr=52 + d % 3,
@@ -509,68 +524,183 @@ async def _seed_trail_readiness_data(repo) -> None:
 
 
 @pytest.mark.asyncio
-async def test_trail_race_readiness_returns_schema_method_context_recovery(
+async def test_trail_race_readiness_returns_analytics_result_unchanged(
     migrated_db,
 ) -> None:
-    """trail_race_readiness returns schema_version, method, context, recovery."""
+    """trail_race_readiness returns TrailRaceReadinessResult with schema_version='1.1'."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
 
     result = await service.trail_race_readiness(
-        race_date=date(2026, 9, 1),
-        distance_m=35000.0,
-        elevation_gain_m=1600.0,
+        race_date=date(2026, 9, 23),
+        distance_m=35_000,
+        elevation_gain_m=1_600,
     )
+    assert isinstance(result, TrailRaceReadinessResult)
     assert result.schema_version == "1.1"
     assert result.method == "trail_readiness_v1_90d_non_calibrated"
-    assert result.context is not None
-    assert result.recovery is not None
 
 
 @pytest.mark.asyncio
-async def test_trail_race_readiness_validates_horizon_1_to_62_days(migrated_db) -> None:
-    """trail_race_readiness rejects horizons outside 1..62 days."""
-    await _seed_trail_readiness_data(migrated_db)
-    service = QueryService(repository=migrated_db, tz=UTC)
-    with pytest.raises(ValueError, match="1"):
-        await service.trail_race_readiness(
-            race_date=date(2026, 8, 10),  # already past
-            distance_m=35000.0,
-            elevation_gain_m=1600.0,
-        )
-    with pytest.raises(ValueError, match="62"):
-        await service.trail_race_readiness(
-            race_date=date(2026, 8, 11) + timedelta(days=63),
-            distance_m=35000.0,
-            elevation_gain_m=1600.0,
-        )
-
-
-@pytest.mark.asyncio
-async def test_trail_race_readiness_returns_null_when_no_runs(migrated_db) -> None:
-    """Empty activity history → insufficient_evidence, null score."""
-    service = QueryService(repository=migrated_db, tz=UTC)
-    result = await service.trail_race_readiness(
-        race_date=date(2026, 9, 1),
-        distance_m=35000.0,
-        elevation_gain_m=1600.0,
-    )
-    assert result.insufficient_evidence is True
-    assert result.score is None
-
-
-@pytest.mark.asyncio
-async def test_trail_race_readiness_includes_europe_riga_midnight_run(
+async def test_trail_race_readiness_validates_race_date_same_as_assessment_day(
     migrated_db,
 ) -> None:
-    """Run at Riga 00:00 (UTC 21:00 prior day) is included in 90-day window."""
+    """Race date equal to assessment day raises ValueError before repo call."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+    with pytest.raises(ValueError):
+        await service.trail_race_readiness(
+            race_date=date(2026, 8, 14),
+            distance_m=35_000,
+            elevation_gain_m=1_600,
+        )
+
+
+@pytest.mark.asyncio
+async def test_trail_race_readiness_validates_horizon_63_days_rejected(
+    migrated_db,
+) -> None:
+    """Race date 63 days ahead raises ValueError; valid horizon is 1..62 inclusive."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+    with pytest.raises(ValueError):
+        await service.trail_race_readiness(
+            race_date=date(2026, 8, 14) + timedelta(days=63),
+            distance_m=35_000,
+            elevation_gain_m=1_600,
+        )
+
+
+@pytest.mark.asyncio
+async def test_trail_race_readiness_validates_horizon_62_days_accepted(
+    migrated_db,
+) -> None:
+    """Race date 62 days ahead is accepted (boundary of valid horizon)."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+    result = await service.trail_race_readiness(
+        race_date=date(2026, 8, 14) + timedelta(days=62),
+        distance_m=35_000,
+        elevation_gain_m=1_600,
+    )
+    assert isinstance(result, TrailRaceReadinessResult)
+
+
+@pytest.mark.asyncio
+async def test_trail_race_readiness_validates_distance_le_zero(
+    migrated_db,
+) -> None:
+    """distance_m <= 0 raises ValueError before repo call."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    with pytest.raises(ValueError):
+        await service.trail_race_readiness(
+            race_date=date(2026, 9, 23),
+            distance_m=0,
+            elevation_gain_m=1_600,
+        )
+    with pytest.raises(ValueError):
+        await service.trail_race_readiness(
+            race_date=date(2026, 9, 23),
+            distance_m=-100,
+            elevation_gain_m=1_600,
+        )
+
+
+@pytest.mark.asyncio
+async def test_trail_race_readiness_validates_elevation_negative(
+    migrated_db,
+) -> None:
+    """elevation_gain_m < 0 raises ValueError before repo call."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    with pytest.raises(ValueError):
+        await service.trail_race_readiness(
+            race_date=date(2026, 9, 23),
+            distance_m=35_000,
+            elevation_gain_m=-1,
+        )
+
+
+@pytest.mark.asyncio
+async def test_trail_race_readiness_validation_before_repository_call(
+    migrated_db,
+) -> None:
+    """Validation errors must occur before any activity repository call."""
+    service = QueryService(repository=migrated_db, tz=UTC)
+    # Wrap list_range to detect if it was called
+    original_list_range = migrated_db.list_range
+    called = False
+
+    async def tracking_list_range(*args, **kwargs):
+        nonlocal called
+        called = True
+        return await original_list_range(*args, **kwargs)
+
+    migrated_db.list_range = tracking_list_range  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError):
+        await service.trail_race_readiness(
+            race_date=date(2026, 9, 23),
+            distance_m=0,
+            elevation_gain_m=1_600,
+        )
+    assert called is False, "Repository list_range was called before validation"
+
+
+@pytest.mark.asyncio
+async def test_trail_race_readiness_queries_90_days_of_activities(
+    migrated_db,
+) -> None:
+    """trail_race_readiness queries exactly 90 days of activities via list_range with athlete-local boundaries."""
+    await _seed_trail_readiness_data(migrated_db)
     riga = ZoneInfo("Europe/Riga")
-    # 2026-08-11T00:00:00 Europe/Riga = 2026-08-10T21:00:00 UTC
+    service = QueryService(repository=migrated_db, tz=riga)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
+
+    # Track the start/end datetimes passed to list_range
+    captured_start = None
+    captured_end = None
+    original_list_range = migrated_db.list_range
+
+    async def tracking_list_range(start, end):
+        nonlocal captured_start, captured_end
+        captured_start = start
+        captured_end = end
+        return await original_list_range(start, end)
+
+    migrated_db.list_range = tracking_list_range  # type: ignore[method-assign]
+
+    await service.trail_race_readiness(
+        race_date=date(2026, 9, 23),
+        distance_m=35_000,
+        elevation_gain_m=1_600,
+    )
+
+    assert captured_start is not None
+    assert captured_end is not None
+    # 90-day window: [2026-05-17 00:00 local, 2026-08-14 23:59:59.999999 local]
+    expected_start_local = datetime(2026, 5, 17, 0, 0, 0, tzinfo=riga)
+    expected_end_local = datetime(2026, 8, 14, 23, 59, 59, 999999, tzinfo=riga)
+    assert captured_start == expected_start_local.astimezone(UTC)
+    assert captured_end == expected_end_local.astimezone(UTC)
+
+
+@pytest.mark.asyncio
+async def test_trail_race_readiness_europe_riga_midnight_in_90d_window(
+    migrated_db,
+) -> None:
+    """Run at Riga local midnight (UTC 21:00 prior day) is included in 90-day window."""
+    riga = ZoneInfo("Europe/Riga")
+    # 2026-08-14T00:00:00 Europe/Riga = 2026-08-13T21:00:00 UTC
     activity = Activity(
         source="intervals",
-        external_id="riga-midnight",
+        external_id="riga-midnight-90d",
         activity_type="run",
-        start_time=datetime(2026, 8, 10, 21, 0, 0, tzinfo=UTC),
+        start_time=datetime(2026, 8, 13, 21, 0, 0, tzinfo=UTC),
         source_updated_at=None,
         duration=5400,
         distance=15000.0,
@@ -579,8 +709,8 @@ async def test_trail_race_readiness_includes_europe_riga_midnight_run(
     raw = RawPayload(
         source="intervals",
         entity_type="activity",
-        entity_external_id="riga-midnight",
-        fetch_time=datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC),
+        entity_external_id="riga-midnight-90d",
+        fetch_time=datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC),
         payload_json="{}",
         request_path="/",
         request_cursor=None,
@@ -590,13 +720,15 @@ async def test_trail_race_readiness_includes_europe_riga_midnight_run(
     )
 
     service = QueryService(repository=migrated_db, tz=riga)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
+
     result = await service.trail_race_readiness(
-        race_date=date(2026, 9, 1),
-        distance_m=35000.0,
-        elevation_gain_m=1600.0,
+        race_date=date(2026, 9, 23),
+        distance_m=35_000,
+        elevation_gain_m=1_600,
     )
-    # The run must be considered a 2026-08-11 Riga day and be in the 90-day window
-    assert result.qualifying_runs >= 1
+    # The run at Riga 2026-08-14 00:00 must be in the 90-day window
+    assert result.qualifying_run_count == 1
 
 
 # ---------------------------------------------------------------------------
@@ -605,69 +737,201 @@ async def test_trail_race_readiness_includes_europe_riga_midnight_run(
 
 
 @pytest.mark.asyncio
-async def test_training_readiness_returns_schema_method_context_recovery(
+async def test_training_readiness_returns_frozen_wrapper_with_schema_1_1(
     migrated_db,
 ) -> None:
-    """training_readiness returns schema_version, method, context, recovery."""
+    """TrainingReadinessResult is a frozen dataclass with exact contract fields."""
+    # Verify TrainingReadinessResult is a frozen dataclass
+    assert is_dataclass(TrainingReadinessResult)
+    assert TrainingReadinessResult.__dataclass_params__.frozen is True
+
+    # Verify exact contract fields
+    expected_fields = {"schema_version", "recovery", "training_context", "insufficient_data"}
+    actual_fields = set(TrainingReadinessResult.__dataclass_fields__.keys())
+    assert actual_fields == expected_fields, (
+        f"Expected fields {expected_fields}, got {actual_fields}"
+    )
+
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
 
-    result = await service.training_readiness(day=date(2026, 8, 11))
+    result = await service.training_readiness(day=date(2026, 8, 14))
     assert result.schema_version == "1.1"
-    assert result.method is not None
-    assert result.context is not None
-    assert result.recovery is not None
+
+    # Verify frozen: assignment must raise FrozenInstanceError
+    with pytest.raises(FrozenInstanceError):
+        result.schema_version = "2.0"  # type: ignore[misc]
 
 
 @pytest.mark.asyncio
-async def test_training_readiness_default_day_is_today(migrated_db) -> None:
-    """training_readiness day=None defaults to today."""
+async def test_training_readiness_recovery_is_recovery_result(migrated_db) -> None:
+    """training_readiness.recovery is a RecoveryResult instance."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
-    service._now = lambda: datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
-    result = await service.training_readiness(day=None)
-    assert result.target_date == date(2026, 8, 11)
+
+    result = await service.training_readiness(day=date(2026, 8, 14))
+    assert isinstance(result.recovery, RecoveryResult)
 
 
 @pytest.mark.asyncio
-async def test_training_readiness_includes_ride_training_load_48(migrated_db) -> None:
-    """The 28d non-run training_load sum includes the ride with load=48."""
+async def test_training_readiness_context_is_training_context(migrated_db) -> None:
+    """training_readiness.training_context is a TrainingContext instance."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
-    result = await service.training_readiness(day=date(2026, 8, 11))
-    assert result.context.non_run_28d_training_load_sum == 48.0
+
+    result = await service.training_readiness(day=date(2026, 8, 14))
+    assert isinstance(result.training_context, TrainingContext)
 
 
 @pytest.mark.asyncio
-async def test_training_readiness_includes_europe_riga_midnight_wellness(
+async def test_training_readiness_non_run_training_load_exactly_48(
     migrated_db,
 ) -> None:
-    """A wellness record at Riga 00:00 (UTC 21:00 prior day) is included."""
+    """The 28d non-run training_load sum includes the ride with load=48.0."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+
+    result = await service.training_readiness(day=date(2026, 8, 14))
+    assert result.training_context.non_run_training_load_28d == 48.0
+
+
+@pytest.mark.asyncio
+async def test_training_readiness_queries_28_days_of_activities_and_wellness(
+    migrated_db,
+) -> None:
+    """training_readiness queries exactly 28 days of activities via list_range and wellness."""
+    await _seed_trail_readiness_data(migrated_db)
     riga = ZoneInfo("Europe/Riga")
-    wellness = DailyWellness(
-        date=date(2026, 8, 10),  # prior local day but same instant considered
+    service = QueryService(repository=migrated_db, tz=riga)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
+
+    # Track the start/end datetimes passed to list_range and list_wellness_recent
+    captured_activity_start = None
+    captured_activity_end = None
+    captured_wellness_since = None
+    original_list_range = migrated_db.list_range
+    original_list_wellness_recent = migrated_db.list_wellness_recent
+
+    async def tracking_list_range(start, end):
+        nonlocal captured_activity_start, captured_activity_end
+        captured_activity_start = start
+        captured_activity_end = end
+        return await original_list_range(start, end)
+
+    async def tracking_list_wellness_recent(since):
+        nonlocal captured_wellness_since
+        captured_wellness_since = since
+        return await original_list_wellness_recent(since)
+
+    migrated_db.list_range = tracking_list_range  # type: ignore[method-assign]
+    migrated_db.list_wellness_recent = tracking_list_wellness_recent  # type: ignore[method-assign]
+
+    await service.training_readiness(day=date(2026, 8, 14))
+
+    # Activities: 28-day window [2026-07-18 00:00 local, 2026-08-14 23:59:59.999999 local]
+    assert captured_activity_start is not None
+    assert captured_activity_end is not None
+    expected_activity_start_local = datetime(2026, 7, 18, 0, 0, 0, tzinfo=riga)
+    expected_activity_end_local = datetime(2026, 8, 14, 23, 59, 59, 999999, tzinfo=riga)
+    assert captured_activity_start == expected_activity_start_local.astimezone(UTC)
+    assert captured_activity_end == expected_activity_end_local.astimezone(UTC)
+
+    # Wellness: 28 days back from 2026-08-14
+    assert captured_wellness_since is not None
+    expected_wellness_since = date(2026, 7, 18)
+    assert captured_wellness_since == expected_wellness_since
+
+
+@pytest.mark.asyncio
+async def test_training_readiness_europe_riga_midnight_in_28d_window(
+    migrated_db,
+) -> None:
+    """Activity at Riga local midnight is included in 28-day window."""
+    riga = ZoneInfo("Europe/Riga")
+    # 2026-08-14T00:00:00 Europe/Riga = 2026-08-13T21:00:00 UTC
+    activity = Activity(
+        source="intervals",
+        external_id="riga-midnight-28d",
+        activity_type="run",
+        start_time=datetime(2026, 8, 13, 21, 0, 0, tzinfo=UTC),
         source_updated_at=None,
-        hrv=80,
-        resting_hr=52,
-        sleep_duration=7.5,
+        duration=3600,
+        distance=8000.0,
+        elevation_gain=200.0,
     )
     raw = RawPayload(
         source="intervals",
-        entity_type="wellness",
-        entity_external_id="2026-08-10",
-        fetch_time=datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC),
+        entity_type="activity",
+        entity_external_id="riga-midnight-28d",
+        fetch_time=datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC),
         payload_json="{}",
         request_path="/",
         request_cursor=None,
     )
     await migrated_db.persist_page(
-        raw_payloads=[raw], activities=[], wellness=[wellness], streams={}, cursor=None
+        raw_payloads=[raw], activities=[activity], wellness=[], streams={}, cursor=None
     )
 
     service = QueryService(repository=migrated_db, tz=riga)
-    result = await service.training_readiness(day=date(2026, 8, 11))
-    # The wellness record at 2026-08-10 should be visible in the 28-day window
-    assert result.recovery is not None
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
+
+    result = await service.training_readiness(day=date(2026, 8, 14))
+    # The run at Riga 2026-08-14 00:00 must be in the 7-day and 28-day windows
+    assert result.training_context.days_7.run_count == 1
+    assert result.training_context.days_28.run_count == 1
+
+
+@pytest.mark.asyncio
+async def test_training_readiness_default_day_is_today(migrated_db) -> None:
+    """training_readiness day=None defaults to today in configured timezone."""
+    await _seed_trail_readiness_data(migrated_db)
+    riga = ZoneInfo("Europe/Riga")
+    service = QueryService(repository=migrated_db, tz=riga)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
+
+    result = await service.training_readiness(day=None)
+    assert result.schema_version == "1.1"
+
+
+@pytest.mark.asyncio
+async def test_training_readiness_insufficient_data_when_wellness_missing(
+    migrated_db,
+) -> None:
+    """TrainingReadinessResult.insufficient_data is True when wellness data is missing."""
+    # Seed activities only — no wellness records
+    activities = [
+        Activity(
+            source="intervals",
+            external_id="run-no-wellness",
+            activity_type="run",
+            start_time=datetime(2026, 8, 10, 6, 0, 0, tzinfo=UTC),
+            source_updated_at=None,
+            duration=3600,
+            distance=10000.0,
+            elevation_gain=300.0,
+        ),
+    ]
+    raw = RawPayload(
+        source="intervals",
+        entity_type="activity",
+        entity_external_id="run-no-wellness",
+        fetch_time=datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC),
+        payload_json="{}",
+        request_path="/",
+        request_cursor=None,
+    )
+    await migrated_db.persist_page(
+        raw_payloads=[raw],
+        activities=activities,
+        wellness=[],
+        streams={},
+        cursor=None,
+    )
+
+    service = QueryService(repository=migrated_db, tz=UTC)
+    result = await service.training_readiness(day=date(2026, 8, 14))
+    # No wellness → recovery has insufficient data → wrapper reflects it
+    assert result.insufficient_data is True
 
 
 # ---------------------------------------------------------------------------
@@ -676,70 +940,49 @@ async def test_training_readiness_includes_europe_riga_midnight_wellness(
 
 
 @pytest.mark.asyncio
-async def test_assess_session_load_returns_schema_method_context_recovery(
+async def test_assess_session_load_returns_session_load_context_result(
     migrated_db,
 ) -> None:
-    """assess_session_load returns schema_version, method, context, recovery."""
+    """assess_session_load returns SessionLoadContextResult with schema_version='1.1'."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
 
     result = await service.assess_session_load(
         activity_type="run",
-        distance_m=15000.0,
-        duration_s=3600,
-        elevation_gain_m=300.0,
-        planned_week_run_distance_m=42000.0,
-        day=date(2026, 8, 11),
+        distance_m=15_000,
+        duration_s=None,
+        elevation_gain_m=600,
+        planned_week_run_distance_m=42_000,
+        day=date(2026, 8, 14),
     )
+    assert isinstance(result, SessionLoadContextResult)
     assert result.schema_version == "1.1"
-    assert result.method is not None
-    assert result.context is not None
-    assert result.recovery is not None
 
 
 @pytest.mark.asyncio
-async def test_assess_session_load_projects_42000_plus_15000_to_57000(
+async def test_assess_session_load_projected_weekly_distance_57000(
     migrated_db,
 ) -> None:
-    """42,000m planned + 15,000m proposed ≥ 57,000m week projection."""
+    """42,000m planned + 15,000m proposed = 57,000m weekly projection."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
+
     result = await service.assess_session_load(
         activity_type="run",
-        distance_m=15000.0,
-        duration_s=3600,
-        elevation_gain_m=300.0,
-        planned_week_run_distance_m=42000.0,
-        day=date(2026, 8, 11),
+        distance_m=15_000,
+        duration_s=None,
+        elevation_gain_m=600,
+        planned_week_run_distance_m=42_000,
+        day=date(2026, 8, 14),
     )
-    assert result.context.proposed_week_7d_run_distance_m == pytest.approx(
-        57000.0, rel=1e-6
-    )
+    assert result.projected_week_run_distance_m == 57_000
 
 
 @pytest.mark.asyncio
-async def test_assess_session_load_proposed_run_no_planned_week_null(
+async def test_assess_session_load_validates_all_dimensions_missing(
     migrated_db,
 ) -> None:
-    """Run with no planned week gives null projection."""
-    await _seed_trail_readiness_data(migrated_db)
-    service = QueryService(repository=migrated_db, tz=UTC)
-    result = await service.assess_session_load(
-        activity_type="run",
-        distance_m=15000.0,
-        duration_s=3600,
-        elevation_gain_m=300.0,
-        planned_week_run_distance_m=None,
-        day=date(2026, 8, 11),
-    )
-    assert result.context.proposed_week_7d_run_distance_m is None
-
-
-@pytest.mark.asyncio
-async def test_assess_session_load_rejects_missing_load_dimensions(
-    migrated_db,
-) -> None:
-    """All load dimensions missing → ValueError."""
+    """All load dimensions missing raises ValueError before repo call."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
     with pytest.raises(ValueError):
@@ -749,23 +992,357 @@ async def test_assess_session_load_rejects_missing_load_dimensions(
             duration_s=None,
             elevation_gain_m=None,
             planned_week_run_distance_m=None,
-            day=date(2026, 8, 11),
+            day=date(2026, 8, 14),
         )
 
 
 @pytest.mark.asyncio
-async def test_assess_session_load_uses_at_most_three_newest_comparables(
+async def test_assess_session_load_validates_negative_distance(
     migrated_db,
 ) -> None:
-    """At most three newest same-type activities are used as comparables."""
+    """Negative distance_m raises ValueError before repo call."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
+    with pytest.raises(ValueError):
+        await service.assess_session_load(
+            activity_type="run",
+            distance_m=-100,
+            duration_s=None,
+            elevation_gain_m=600,
+            planned_week_run_distance_m=42_000,
+            day=date(2026, 8, 14),
+        )
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_validates_negative_elevation(
+    migrated_db,
+) -> None:
+    """Negative elevation_gain_m raises ValueError before repo call."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    with pytest.raises(ValueError):
+        await service.assess_session_load(
+            activity_type="run",
+            distance_m=15_000,
+            duration_s=None,
+            elevation_gain_m=-1,
+            planned_week_run_distance_m=42_000,
+            day=date(2026, 8, 14),
+        )
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_validates_negative_planned_weekly_distance(
+    migrated_db,
+) -> None:
+    """Negative planned_week_run_distance_m raises ValueError before repo call."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    with pytest.raises(ValueError):
+        await service.assess_session_load(
+            activity_type="run",
+            distance_m=15_000,
+            duration_s=None,
+            elevation_gain_m=600,
+            planned_week_run_distance_m=-1,
+            day=date(2026, 8, 14),
+        )
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_validates_duration_le_zero(
+    migrated_db,
+) -> None:
+    """duration_s <= 0 raises ValueError before repo call."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    with pytest.raises(ValueError):
+        await service.assess_session_load(
+            activity_type="run",
+            distance_m=15_000,
+            duration_s=0,
+            elevation_gain_m=600,
+            planned_week_run_distance_m=42_000,
+            day=date(2026, 8, 14),
+        )
+    with pytest.raises(ValueError):
+        await service.assess_session_load(
+            activity_type="run",
+            distance_m=15_000,
+            duration_s=-100,
+            elevation_gain_m=600,
+            planned_week_run_distance_m=42_000,
+            day=date(2026, 8, 14),
+        )
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_validation_before_repository_call(
+    migrated_db,
+) -> None:
+    """Validation errors must occur before any activity repository call."""
+    service = QueryService(repository=migrated_db, tz=UTC)
+    # Wrap list_range to detect if it was called
+    original_list_range = migrated_db.list_range
+    called = False
+
+    async def tracking_list_range(*args, **kwargs):
+        nonlocal called
+        called = True
+        return await original_list_range(*args, **kwargs)
+
+    migrated_db.list_range = tracking_list_range  # type: ignore[method-assign]
+
+    with pytest.raises(ValueError):
+        await service.assess_session_load(
+            activity_type="run",
+            distance_m=None,
+            duration_s=None,
+            elevation_gain_m=None,
+            planned_week_run_distance_m=None,
+            day=date(2026, 8, 14),
+        )
+    assert called is False, "Repository list_range was called before validation"
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_queries_90_days_of_activities(
+    migrated_db,
+) -> None:
+    """assess_session_load queries exactly 90 days of activities via list_range with athlete-local boundaries."""
+    await _seed_trail_readiness_data(migrated_db)
+    riga = ZoneInfo("Europe/Riga")
+    service = QueryService(repository=migrated_db, tz=riga)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
+
+    # Track the start/end datetimes passed to list_range
+    captured_start = None
+    captured_end = None
+    original_list_range = migrated_db.list_range
+
+    async def tracking_list_range(start, end):
+        nonlocal captured_start, captured_end
+        captured_start = start
+        captured_end = end
+        return await original_list_range(start, end)
+
+    migrated_db.list_range = tracking_list_range  # type: ignore[method-assign]
+
+    await service.assess_session_load(
+        activity_type="run",
+        distance_m=15_000,
+        duration_s=None,
+        elevation_gain_m=600,
+        planned_week_run_distance_m=42_000,
+        day=date(2026, 8, 14),
+    )
+
+    assert captured_start is not None
+    assert captured_end is not None
+    # 90-day window: [2026-05-17 00:00 local, 2026-08-14 23:59:59.999999 local]
+    expected_start_local = datetime(2026, 5, 17, 0, 0, 0, tzinfo=riga)
+    expected_end_local = datetime(2026, 8, 14, 23, 59, 59, 999999, tzinfo=riga)
+    assert captured_start == expected_start_local.astimezone(UTC)
+    assert captured_end == expected_end_local.astimezone(UTC)
+
+
+@pytest.mark.asyncio
+async def test_assess_session_load_europe_riga_midnight_in_7d_window(
+    migrated_db,
+) -> None:
+    """Activity at Riga local midnight is included in 7-day training context window."""
+    riga = ZoneInfo("Europe/Riga")
+    # 2026-08-14T00:00:00 Europe/Riga = 2026-08-13T21:00:00 UTC
+    activity = Activity(
+        source="intervals",
+        external_id="riga-midnight-session",
+        activity_type="run",
+        start_time=datetime(2026, 8, 13, 21, 0, 0, tzinfo=UTC),
+        source_updated_at=None,
+        duration=3600,
+        distance=8000.0,
+        elevation_gain=200.0,
+    )
+    raw = RawPayload(
+        source="intervals",
+        entity_type="activity",
+        entity_external_id="riga-midnight-session",
+        fetch_time=datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC),
+        payload_json="{}",
+        request_path="/",
+        request_cursor=None,
+    )
+    await migrated_db.persist_page(
+        raw_payloads=[raw], activities=[activity], wellness=[], streams={}, cursor=None
+    )
+
+    service = QueryService(repository=migrated_db, tz=riga)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
+
     result = await service.assess_session_load(
         activity_type="run",
-        distance_m=10000.0,
-        duration_s=3600,
-        elevation_gain_m=200.0,
-        planned_week_run_distance_m=30000.0,
-        day=date(2026, 8, 11),
+        distance_m=15_000,
+        duration_s=None,
+        elevation_gain_m=600,
+        planned_week_run_distance_m=42_000,
+        day=date(2026, 8, 14),
     )
-    assert len(result.context.comparable_activities_used) <= 3
+    # The run at Riga 2026-08-14 00:00 must be in the 7-day window
+    assert result.training_context.days_7.run_count == 1
+
+
+# ---------------------------------------------------------------------------
+# _activity_to_dict carries elevation_gain and training_load
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_activity_to_dict_carries_elevation_gain_and_training_load(
+    migrated_db,
+) -> None:
+    """_activity_to_dict must include elevation_gain and training_load for analytics."""
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+
+    # Exercise via training_readiness — the ride's training_load=48.0 must
+    # propagate to the analytics layer through _activity_to_dict
+    result = await service.training_readiness(day=date(2026, 8, 14))
+    # If _activity_to_dict doesn't carry training_load, the analytics
+    # layer won't see it and non_run_training_load_28d will be None or 0
+    assert result.training_context.non_run_training_load_28d == 48.0
+
+    # Exercise via assess_session_load — the run's elevation_gain must
+    # propagate to comparables
+    session_result = await service.assess_session_load(
+        activity_type="run",
+        distance_m=15_000,
+        duration_s=None,
+        elevation_gain_m=600,
+        planned_week_run_distance_m=42_000,
+        day=date(2026, 8, 14),
+    )
+    # If _activity_to_dict doesn't carry elevation_gain, comparables will
+    # have None elevation
+    assert len(session_result.comparable_activities) > 0
+    assert any(comp.elevation_gain_m is not None for comp in session_result.comparable_activities)
+
+
+# ---------------------------------------------------------------------------
+# Review gap 1: tz=None must send UTC-aware bounds, not host-local
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_activity_range_tz_none_sends_utc_aware_bounds_not_host_local(
+    migrated_db,
+) -> None:
+    """When tz=None, _activity_range must send UTC-aware bounds matching calendar dates.
+
+    Bug: current code calls .astimezone(UTC) on naive datetimes, which
+    assumes host-local timezone. If host is Europe/Riga (UTC+3), then
+    2026-08-14 00:00:00 (naive) becomes 2026-08-13 21:00:00 UTC instead
+    of 2026-08-14 00:00:00 UTC.
+    """
+    await _seed_trail_readiness_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=None)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+
+    # Track bounds passed to list_range
+    captured_start = None
+    captured_end = None
+    original_list_range = migrated_db.list_range
+
+    async def tracking_list_range(start, end):
+        nonlocal captured_start, captured_end
+        captured_start = start
+        captured_end = end
+        return await original_list_range(start, end)
+
+    migrated_db.list_range = tracking_list_range  # type: ignore[method-assign]
+
+    await service.training_readiness(day=date(2026, 8, 14))
+
+    assert captured_start is not None
+    assert captured_end is not None
+    # Bounds must be UTC-aware and match calendar dates exactly
+    expected_start = datetime(2026, 7, 18, 0, 0, 0, tzinfo=UTC)
+    expected_end = datetime(2026, 8, 14, 23, 59, 59, 999999, tzinfo=UTC)
+    assert captured_start == expected_start, (
+        f"Expected start {expected_start}, got {captured_start}"
+    )
+    assert captured_end == expected_end, f"Expected end {expected_end}, got {captured_end}"
+    # Both must be tz-aware (not naive)
+    assert captured_start.tzinfo is not None
+    assert captured_end.tzinfo is not None
+
+
+# ---------------------------------------------------------------------------
+# Review gap 2: insufficient_data from training_context.missing_data
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_training_readiness_insufficient_data_from_context_missing_data(
+    migrated_db,
+) -> None:
+    """TrainingReadinessResult.insufficient_data is true when training_context.missing_data
+    is non-empty, even if recovery has sufficient data.
+
+    Seed >=14 valid wellness days so recovery.insufficient_data is false,
+    then add an in-window run missing a required metric (elevation_gain)
+    so training_context.missing_data is non-empty.
+    """
+    # Seed 14+ wellness days for sufficient recovery data
+    wellness = [
+        DailyWellness(
+            date=date(2026, 8, 14) - timedelta(days=d),
+            source_updated_at=None,
+            hrv=78 - d % 5,
+            resting_hr=52 + d % 3,
+            sleep_duration=7.5,
+        )
+        for d in range(14)
+    ]
+    # Add a run within 7-day window missing elevation_gain
+    activities = [
+        Activity(
+            source="intervals",
+            external_id="run-missing-elevation",
+            activity_type="run",
+            start_time=datetime(2026, 8, 12, 6, 0, 0, tzinfo=UTC),
+            source_updated_at=None,
+            duration=3600,
+            distance=10000.0,
+            elevation_gain=None,  # Missing required metric
+            average_hr=150,
+        ),
+    ]
+    raw = RawPayload(
+        source="intervals",
+        entity_type="activity",
+        entity_external_id="run-missing-elevation",
+        fetch_time=datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC),
+        payload_json="{}",
+        request_path="/",
+        request_cursor=None,
+    )
+    await migrated_db.persist_page(
+        raw_payloads=[raw],
+        activities=activities,
+        wellness=wellness,
+        streams={},
+        cursor=None,
+    )
+
+    service = QueryService(repository=migrated_db, tz=UTC)
+    result = await service.training_readiness(day=date(2026, 8, 14))
+
+    # Recovery should have sufficient data (14 wellness days)
+    assert result.recovery.insufficient_data is False
+    # Training context should have missing_data due to missing elevation
+    assert "elevation_gain" in result.training_context.missing_data
+    # Wrapper must reflect insufficient_data=true from context missing_data
+    assert result.insufficient_data is True, (
+        "Expected insufficient_data=True when training_context.missing_data is non-empty"
+    )

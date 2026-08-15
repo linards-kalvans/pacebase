@@ -46,6 +46,23 @@ Pacebase MCP ◄── deterministic readiness/load facts ─┘
 
 Pacebase stores no plan, goal, GPX URL, weather result, check-in, agent prompt, conversation state, or notification schedule.
 
+### Finalized input sets
+
+Each MCP call captures a deterministic input set: race readiness takes
+`race_date`, `distance_m`, `elevation_gain_m`; training readiness takes an
+optional `date`; session load takes `activity_type`, optional
+`distance_m`/`duration_s`/`elevation_gain_m`, and optional
+`planned_week_run_distance_m`. The MCP adapter records the call signature
+and parameters for audit but does not persist race or plan state.
+
+### Generic / no-persistence boundary
+
+Pacebase does not persist race definitions, training plans, weather
+results, or session proposals. Readiness and session-load tools are
+generic fitness-domain contracts — they accept normalized facts and
+return deterministic analytics. No consumer-specific configuration,
+race calendar, or coaching decisions are stored.
+
 ## Safety and uncertainty
 
 No Pacebase response diagnoses illness or injury, predicts injury, prescribes rehabilitation, or makes medical claims. Missing wellness must never imply recovery. Missing provider metrics remain null.
@@ -74,8 +91,8 @@ Existing five MCP tools remain unchanged. New versioned generic read tools are a
   - Returns suitability, probability range, confidence, evidence, training/load trends, endurance and specificity measures, limiter, missing data, and calculation metadata.
 - `get_training_readiness(date?)`
   - Returns recovery context, current short/long training trend, latest activity context, and missing data.
-- `assess_planned_session(activity_type, distance_m?, duration_s?, elevation_gain_m?, planned_week_load?, date?)`
-  - Returns current recovery and load context, incremental session load, comparable history, missing data, and calculation metadata.
+- `assess_session_load(activity_type, distance_m?, duration_s?, elevation_gain_m?, planned_week_run_distance_m?)`
+  - Returns weekly projection and comparable prior activities for a proposed session.
 
 Exact parameter names, optional route facts, output shapes, schema versioning, and validation limits require contract review in implementation planning. The tools must remain generic fitness-domain contracts, never Hermes-specific commands.
 
