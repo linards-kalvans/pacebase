@@ -178,11 +178,11 @@ async def test_recent_activities_validates_days_range(migrated_db) -> None:
 
 @pytest.mark.asyncio
 async def test_recent_activities_returns_schema_version(migrated_db) -> None:
-    """Result must contain schema_version='1.0'."""
+    """Result must contain schema_version='1.1'."""
     await _seed_base_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
     result = await service.recent_activities(days=7)
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "1.1"
 
 
 # ---------------------------------------------------------------------------
@@ -224,11 +224,11 @@ async def test_get_activity_unknown_raises_not_found(migrated_db) -> None:
 
 @pytest.mark.asyncio
 async def test_get_activity_returns_schema_version(migrated_db) -> None:
-    """Response includes schema_version='1.0'."""
+    """Response includes schema_version='1.1'."""
     await _seed_base_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
     result = await service.activity(activity_id=1, include_streams=False)
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "1.1"
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +275,7 @@ async def test_training_summary_includes_volume_data(migrated_db) -> None:
     service = QueryService(repository=migrated_db, tz=UTC)
 
     result = await service.training_summary(start=date(2026, 7, 15), end=date(2026, 8, 11))
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "2.0"
     actual = set(result.__dataclass_fields__.keys())
     assert "volume" in actual
 
@@ -537,7 +537,7 @@ async def test_trail_race_readiness_returns_analytics_result_unchanged(
         elevation_gain_m=1_600,
     )
     assert isinstance(result, TrailRaceReadinessResult)
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "1.2"
     assert result.method == "trail_readiness_v1_90d_non_calibrated"
 
 
@@ -756,7 +756,7 @@ async def test_training_readiness_returns_frozen_wrapper_with_schema_1_1(
     service = QueryService(repository=migrated_db, tz=UTC)
 
     result = await service.training_readiness(day=date(2026, 8, 14))
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "1.2"
 
     # Verify frozen: assignment must raise FrozenInstanceError
     with pytest.raises(FrozenInstanceError):
@@ -890,7 +890,7 @@ async def test_training_readiness_default_day_is_today(migrated_db) -> None:
     service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
 
     result = await service.training_readiness(day=None)
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "1.2"
 
 
 @pytest.mark.asyncio
@@ -956,7 +956,7 @@ async def test_assess_session_load_returns_session_load_context_result(
         day=date(2026, 8, 14),
     )
     assert isinstance(result, SessionLoadContextResult)
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "1.2"
 
 
 @pytest.mark.asyncio
@@ -1346,3 +1346,150 @@ async def test_training_readiness_insufficient_data_from_context_missing_data(
     assert result.insufficient_data is True, (
         "Expected insufficient_data=True when training_context.missing_data is non-empty"
     )
+
+
+# ---------------------------------------------------------------------------
+# Category filtering — sport exact raw type, category derived, both intersect
+# ---------------------------------------------------------------------------
+
+
+async def _seed_category_data(repo) -> None:
+    """Seed five same-day activities: three runs, one trailrun, one ride."""
+    base = datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC)
+    activities = [
+        Activity(
+            source="intervals",
+            external_id="run-a",
+            activity_type="run",
+            start_time=base,
+            source_updated_at=None,
+            duration=3600,
+            distance=10000.0,
+        ),
+        Activity(
+            source="intervals",
+            external_id="run-b",
+            activity_type="run",
+            start_time=base,
+            source_updated_at=None,
+            duration=2700,
+            distance=6000.0,
+        ),
+        Activity(
+            source="intervals",
+            external_id="run-c",
+            activity_type="run",
+            start_time=base,
+            source_updated_at=None,
+            duration=1800,
+            distance=4000.0,
+        ),
+        Activity(
+            source="intervals",
+            external_id="trail-1",
+            activity_type="trailrun",
+            start_time=base,
+            source_updated_at=None,
+            duration=5400,
+            distance=15000.0,
+        ),
+        Activity(
+            source="intervals",
+            external_id="ride-1",
+            activity_type="ride",
+            start_time=base,
+            source_updated_at=None,
+            duration=7200,
+            distance=40000.0,
+        ),
+    ]
+    await repo.persist_page(
+        raw_payloads=[], activities=activities, wellness=[], streams={}, cursor=None
+    )
+
+
+@pytest.mark.asyncio
+async def test_recent_activities_default_not_limited_by_days(migrated_db) -> None:
+    """Default listing returns every in-window activity, never truncated to `days`."""
+    await _seed_category_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+
+    result = await service.recent_activities(days=3)
+    assert len(result.activities) == 5  # five same-day activities, not truncated to 3
+
+
+@pytest.mark.asyncio
+async def test_recent_activities_sport_is_exact_raw_type(migrated_db) -> None:
+    """sport='run' matches the exact raw type and excludes trailrun."""
+    await _seed_category_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+
+    result = await service.recent_activities(days=7, sport="run")
+    assert {a.external_id for a in result.activities} == {"run-a", "run-b", "run-c"}
+
+
+@pytest.mark.asyncio
+async def test_recent_activities_category_running_includes_run_and_trailrun(
+    migrated_db,
+) -> None:
+    """category='running' is derived and includes both run and trailrun."""
+    await _seed_category_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+
+    result = await service.recent_activities(days=7, category="running")
+    assert {a.external_id for a in result.activities} == {
+        "run-a",
+        "run-b",
+        "run-c",
+        "trail-1",
+    }
+
+
+@pytest.mark.asyncio
+async def test_recent_activities_sport_and_category_intersect(migrated_db) -> None:
+    """sport and category filters intersect."""
+    await _seed_category_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+
+    result = await service.recent_activities(days=7, sport="trailrun", category="running")
+    assert [a.external_id for a in result.activities] == ["trail-1"]
+
+    # A run (raw) filtered to the cycling (derived) category matches nothing.
+    empty = await service.recent_activities(days=7, sport="run", category="cycling")
+    assert len(empty.activities) == 0
+
+
+@pytest.mark.asyncio
+async def test_recent_activities_invalid_category_raises(migrated_db) -> None:
+    """Unknown category value raises ValueError before any repository call."""
+    service = QueryService(repository=migrated_db, tz=UTC)
+    with pytest.raises(ValueError):
+        await service.recent_activities(days=7, category="not-a-category")
+
+
+@pytest.mark.asyncio
+async def test_recent_activities_schema_1_1_and_category_exposed(migrated_db) -> None:
+    """RecentActivitiesResult uses schema 1.1 and echoes the requested category."""
+    await _seed_category_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
+
+    result = await service.recent_activities(days=7, category="running")
+    assert result.schema_version == "1.1"
+    assert result.category == "running"
+
+
+@pytest.mark.asyncio
+async def test_get_activity_uses_schema_1_1_and_exposes_category(migrated_db) -> None:
+    """get_activity result uses schema 1.1 and the activity exposes its category."""
+    await _seed_category_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+
+    result = await service.activity(activity_id=1, include_streams=False)
+    assert result.schema_version == "1.1"
+    assert result.activity.external_id == "run-a"
+    assert result.activity.category == "running"  # type: ignore[attr-defined]

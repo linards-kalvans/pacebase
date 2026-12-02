@@ -1,19 +1,53 @@
-"""Training volume analytics — 7-day and 28-day totals."""
+"""Training volume analytics — 7-day and 28-day category-aggregate windows."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, tzinfo
 from typing import Any
 
+from pacebase.domain.activity_categories import (
+    CATEGORY_ORDER,
+    ActivityCategory,
+    category_for_activity_type,
+)
+
 
 @dataclass(frozen=True, kw_only=True)
-class WindowTotals:
-    """Aggregated totals for one trailing window."""
+class CategoryWindowTotals:
+    """Per-category aggregate metrics for one trailing window.
 
-    count: int = 0
-    distance_m: float = 0.0
-    duration_s: int = 0
+    Numeric metrics sum over non-null provider values only. When no
+    in-window activity of this category supplies a value, the aggregate
+    is exactly ``None`` — never defaulted to zero. ``training_load``
+    always reports a sample count alongside the optional sum so callers
+    can distinguish "no runs" from "zero load".
+    """
+
+    activity_count: int = 0
+    distance_m: float | None = None
+    duration_s: int | None = None
+    elevation_gain_m: float | None = None
+    training_load: float | None = None
+    training_load_sample_count: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class WindowAggregate:
+    """Aggregated totals for one trailing window, by category.
+
+    ``all_activity_count`` counts every in-window activity regardless
+    of category. ``all_training_load`` and ``all_training_load_sample_count``
+    sum across every category (so a ride contributes alongside a run).
+    ``by_category`` always carries exactly the six approved categories,
+    even those with no in-window activities (empty entries report zero
+    count and ``None`` metrics).
+    """
+
+    all_activity_count: int = 0
+    all_training_load: float | None = None
+    all_training_load_sample_count: int = 0
+    by_category: dict[ActivityCategory, CategoryWindowTotals] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -21,9 +55,14 @@ class VolumeResult:
     """Aggregated training volume over 7-day and 28-day windows."""
 
     schema_version: str = "1.0"
-    days_7: WindowTotals
-    days_28: WindowTotals
-    method: str = "sum_distance_count_duration_athlete_local"
+    days_7: WindowAggregate
+    days_28: WindowAggregate
+    method: str = "category_aggregate_distance_duration_elevation_load"
+
+
+def _empty_category_totals() -> dict[ActivityCategory, CategoryWindowTotals]:
+    """Return a fresh mapping with one zero-entry per approved category."""
+    return {cat: CategoryWindowTotals() for cat in CATEGORY_ORDER}
 
 
 def _require_aware(start_time: Any) -> datetime:
@@ -53,28 +92,115 @@ def _within_window(local_date: date, end_day: date, days: int) -> bool:
     return cutoff < local_date <= end_day
 
 
+def _coerce_numeric(value: Any) -> float | None:
+    """Return ``float(value)`` for numeric inputs, ``None`` otherwise.
+
+    Booleans are treated as non-numeric to avoid conflating ``True``
+    with the value 1.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
+def _coerce_int(value: Any) -> int | None:
+    """Return ``int(value)`` for numeric inputs, ``None`` otherwise."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _apply_numeric(
+    value: Any, current_sum: float | None, current_seen: bool
+) -> tuple[float | None, bool]:
+    """Fold ``value`` into ``current_sum`` when numeric; return new state."""
+    coerced = _coerce_numeric(value)
+    if coerced is None:
+        return current_sum, current_seen
+    return (current_sum if current_sum is not None else 0.0) + coerced, True
+
+
 def _aggregate(
     activities: list[dict[str, Any]],
     end_day: date,
     tz: tzinfo | None,
     window_days: int,
-) -> WindowTotals:
-    count = 0
-    distance = 0.0
-    duration = 0
+) -> WindowAggregate:
+    by_category: dict[ActivityCategory, CategoryWindowTotals] = _empty_category_totals()
+
+    # Track per-category numeric aggregation state without mutating the
+    # zero-entries above.
+    state: dict[ActivityCategory, dict[str, Any]] = {
+        cat: {
+            "distance_m": (None, False),
+            "duration_s": (None, False),
+            "elevation_gain_m": (None, False),
+            "training_load": (None, False),
+            "training_load_count": 0,
+            "count": 0,
+        }
+        for cat in CATEGORY_ORDER
+    }
+
+    all_count = 0
+    all_load_sum: float | None = None
+    all_load_count = 0
+
     for activity in activities:
         start_time = _require_aware(activity["start_time"])
         local_date = _to_athlete_local(start_time, tz)
         if not _within_window(local_date, end_day, window_days):
             continue
-        count += 1
-        d = activity.get("distance")
-        if isinstance(d, (int, float)):
-            distance += float(d)
-        dur = activity.get("duration")
-        if isinstance(dur, (int, float)):
-            duration += int(dur)
-    return WindowTotals(count=count, distance_m=distance, duration_s=duration)
+        all_count += 1
+        category = category_for_activity_type(activity.get("activity_type"))
+        slot = state[category]
+        slot["count"] += 1
+
+        d_sum, d_seen = _apply_numeric(activity.get("distance"), *slot["distance_m"])
+        slot["distance_m"] = (d_sum, d_seen)
+
+        int_dur = _coerce_int(activity.get("duration"))
+        if int_dur is not None:
+            current_dur, _ = slot["duration_s"]
+            new_dur = (current_dur if current_dur is not None else 0) + int_dur
+            slot["duration_s"] = (new_dur, True)
+
+        e_sum, e_seen = _apply_numeric(activity.get("elevation_gain"), *slot["elevation_gain_m"])
+        slot["elevation_gain_m"] = (e_sum, e_seen)
+
+        tl_val = _coerce_numeric(activity.get("training_load"))
+        if tl_val is not None:
+            slot["training_load"] = (
+                (slot["training_load"][0] if slot["training_load"][0] is not None else 0.0)
+                + tl_val,
+                True,
+            )
+            slot["training_load_count"] += 1
+            all_load_sum = (all_load_sum if all_load_sum is not None else 0.0) + tl_val
+            all_load_count += 1
+
+    # Materialise per-category results.
+    for cat, slot in state.items():
+        d_sum, d_seen = slot["distance_m"]
+        dur_state = slot["duration_s"]
+        dur_sum, dur_seen = dur_state
+        e_sum, e_seen = slot["elevation_gain_m"]
+        tl_sum, tl_seen = slot["training_load"]
+        by_category[cat] = CategoryWindowTotals(
+            activity_count=slot["count"],
+            distance_m=d_sum if d_seen else None,
+            duration_s=dur_sum if dur_seen else None,
+            elevation_gain_m=e_sum if e_seen else None,
+            training_load=tl_sum if tl_seen else None,
+            training_load_sample_count=slot["training_load_count"],
+        )
+
+    return WindowAggregate(
+        all_activity_count=all_count,
+        all_training_load=all_load_sum,
+        all_training_load_sample_count=all_load_count,
+        by_category=by_category,
+    )
 
 
 def calculate_volume(
@@ -83,7 +209,7 @@ def calculate_volume(
     end_day: date,
     tz: tzinfo | None = None,
 ) -> VolumeResult:
-    """Sum count, distance, duration for the 7-day and 28-day windows."""
+    """Build category-aggregate windows for the trailing 7-day and 28-day ranges."""
     days_7 = _aggregate(activities, end_day, tz, 7)
     days_28 = _aggregate(activities, end_day, tz, 28)
     return VolumeResult(days_7=days_7, days_28=days_28)

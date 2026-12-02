@@ -95,7 +95,7 @@ def test_race_readiness_schema_version() -> None:
         assessment_day=_ASSESSMENT_DAY,
         tz=_TZ,
     )
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "1.2"
 
 
 def test_race_readiness_method_string() -> None:
@@ -116,7 +116,7 @@ def test_training_context_schema_version() -> None:
     from pacebase.analytics.trail_readiness import calculate_training_context
 
     result = calculate_training_context([_run(1)], assessment_day=_ASSESSMENT_DAY, tz=_TZ)
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "1.2"
 
 
 def test_training_context_method_string() -> None:
@@ -139,7 +139,7 @@ def test_session_load_schema_version() -> None:
         assessment_day=_ASSESSMENT_DAY,
         tz=_TZ,
     )
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "1.2"
 
 
 def test_session_load_method_string() -> None:
@@ -1535,3 +1535,101 @@ def test_training_context_no_prohibited_fields() -> None:
     result = calculate_training_context(activities, assessment_day=_ASSESSMENT_DAY, tz=_TZ)
     field_names = {f.name for f in dataclasses.fields(result)}
     assert not field_names.intersection(_PROHIBITED)
+
+
+# ---------------------------------------------------------------------------
+# Trailrun counts as running
+# ---------------------------------------------------------------------------
+
+
+def test_training_context_counts_trailrun_as_run() -> None:
+    """Trailrun activities contribute to the running windows like 'run'."""
+    from pacebase.analytics.trail_readiness import calculate_training_context
+
+    activities = [
+        _run(1, activity_type="trailrun", distance=8000.0),
+        _run(3, activity_type="run", distance=5000.0),
+    ]
+    result = calculate_training_context(activities, assessment_day=_ASSESSMENT_DAY, tz=_TZ)
+    assert result.days_7.run_count == 2
+    assert result.days_7.run_distance_m == 13000.0
+
+
+def test_trail_race_readiness_qualifying_includes_trailrun() -> None:
+    """Trailrun activities qualify as runs for race evidence."""
+    from pacebase.analytics.trail_readiness import calculate_trail_race_readiness
+
+    activities = [
+        _run(1, activity_type="trailrun", distance=20_000.0, elevation_gain=800.0),
+        _run(5, distance=20_000.0, elevation_gain=800.0),
+        _run(10, distance=20_000.0, elevation_gain=800.0),
+    ]
+    result = calculate_trail_race_readiness(
+        activities,
+        race_distance_m=50_000.0,
+        race_elevation_gain_m=2000.0,
+        assessment_day=_ASSESSMENT_DAY,
+        tz=_TZ,
+    )
+    assert result.qualifying_run_count == 3
+
+
+def test_trail_race_readiness_max_distance_uses_trailrun() -> None:
+    """Race qualifying maximum distance must include trailrun runs."""
+    from pacebase.analytics.trail_readiness import calculate_trail_race_readiness
+
+    activities = [
+        _run(1, activity_type="trailrun", distance=30_000.0, elevation_gain=1000.0),
+        _run(5, distance=20_000.0, elevation_gain=800.0),
+        _run(10, distance=15_000.0, elevation_gain=500.0),
+    ]
+    result = calculate_trail_race_readiness(
+        activities,
+        race_distance_m=50_000.0,
+        race_elevation_gain_m=2000.0,
+        assessment_day=_ASSESSMENT_DAY,
+        tz=_TZ,
+    )
+    assert result.max_single_run_distance_m == 30_000.0
+
+
+def test_session_load_trailrun_gets_weekly_run_projection() -> None:
+    """Proposed trailrun session gets the weekly running projection."""
+    from pacebase.analytics.trail_readiness import calculate_session_load_context
+
+    activities = [_run(1, activity_type="trailrun", distance=10_000.0)]
+    result = calculate_session_load_context(
+        activities,
+        activity_type="trailrun",
+        distance_m=30_000.0,
+        duration_s=10_800,
+        elevation_gain_m=1500.0,
+        planned_week_run_distance_m=60_000.0,
+        assessment_day=_ASSESSMENT_DAY,
+        tz=_TZ,
+    )
+    assert result.projected_week_run_distance_m == 90_000.0
+
+
+def test_session_load_trailrun_comparables_exclude_road_runs() -> None:
+    """Comparable selection stays exact raw type: trailrun comparables exclude road runs."""
+    from pacebase.analytics.trail_readiness import calculate_session_load_context
+
+    activities = [
+        _run(1, activity_type="trailrun", distance=10_000.0),
+        _run(3, activity_type="run", distance=12_000.0),  # road run — excluded
+        _run(5, activity_type="trailrun", distance=15_000.0),
+    ]
+    result = calculate_session_load_context(
+        activities,
+        activity_type="trailrun",
+        distance_m=30_000.0,
+        duration_s=10_800,
+        elevation_gain_m=1500.0,
+        planned_week_run_distance_m=None,
+        assessment_day=_ASSESSMENT_DAY,
+        tz=_TZ,
+    )
+    assert len(result.comparable_activities) == 2
+    for comp in result.comparable_activities:
+        assert comp.distance_m in (10_000.0, 15_000.0)

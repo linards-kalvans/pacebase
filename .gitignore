@@ -97,3 +97,8 @@ Thumbs.db
 # Logs
 *.log
 logs/
+
+# SQLite sidecars (suffixes not covered above)
+*.db-shm
+*.db.bak
+pacebase.db.before-*

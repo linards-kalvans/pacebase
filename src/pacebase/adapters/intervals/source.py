@@ -82,7 +82,8 @@ class IntervalsAdapter:
             payload = await self._fetch_json(path)
         except SourceAuthenticationError, SourceTransportError:
             return None
-        if not isinstance(payload, Mapping):
+        # Accept both list (new API) and dict (legacy) formats
+        if not isinstance(payload, (Mapping, list)):
             return None
         # Need start_time to anchor offsets. Fetch activity summary first.
         summary = await self._fetch_json(f"/activity/{external_id}")

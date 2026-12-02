@@ -21,6 +21,12 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 from typing import Any
 
+from pacebase.domain.activity_categories import (
+    ActivityCategory,
+    category_for_activity_type,
+    is_running_activity_type,
+)
+
 RACE_METHOD = "trail_readiness_v1_90d_non_calibrated"
 TRAINING_CONTEXT_METHOD = "training_readiness_v1_7d_28d_athlete_local"
 SESSION_METHOD = "session_load_v1_context_only"
@@ -47,8 +53,9 @@ _DAYS_7 = 7
 _DAYS_28 = 28
 _DAYS_90 = 90
 
-# Activity-type sentinel for running
-_RUN_TYPE = "run"
+# Activity-type sentinel for running category membership. Trail reads
+# use the classifier so trailrun (and treadmill) count as runs.
+_RUNNING_CATEGORY: ActivityCategory = "running"
 
 # Minimum qualifying-run count to produce a score
 _MIN_QUALIFYING_RUNS = 3
@@ -69,7 +76,7 @@ class LoadWindow:
 class TrainingContext:
     """7-day and 28-day athlete-local training context."""
 
-    schema_version: str = "1.1"
+    schema_version: str = "1.2"
     method: str = TRAINING_CONTEXT_METHOD
     days_7: LoadWindow
     days_28: LoadWindow
@@ -84,7 +91,7 @@ class TrainingContext:
 class TrailRaceReadinessResult:
     """Trail race readiness with score, confidence, and probability band."""
 
-    schema_version: str = "1.1"
+    schema_version: str = "1.2"
     method: str = RACE_METHOD
     suitability: str
     confidence: str
@@ -117,7 +124,7 @@ class ComparableActivity:
 class SessionLoadContextResult:
     """Context for a proposed session — weekly projection and comparables."""
 
-    schema_version: str = "1.1"
+    schema_version: str = "1.2"
     method: str = SESSION_METHOD
     activity_type: str
     proposed_distance_m: float | None
@@ -194,10 +201,11 @@ def _build_run_window(
 ) -> tuple[LoadWindow, set[str]]:
     """Aggregate run metrics in the trailing window.
 
-    ``run_count`` includes every in-window run regardless of missing
-    metrics. Distance/duration/elevation aggregate only over runs that
-    actually supplied that metric; the matching marker is added when at
-    least one in-window run omits it.
+    ``run_count`` includes every in-window running activity (run, trailrun,
+    treadmill — anything the classifier marks as running) regardless of
+    missing metrics. Distance/duration/elevation aggregate only over
+    runs that actually supplied that metric; the matching marker is
+    added when at least one in-window run omits it.
     """
     count = 0
     distance_sum: float | None = None
@@ -209,7 +217,7 @@ def _build_run_window(
     missing: set[str] = set()
 
     for activity in activities:
-        if activity.get("activity_type") != _RUN_TYPE:
+        if not is_running_activity_type(activity.get("activity_type")):
             continue
         local_date = _athlete_local_date(activity.get("start_time"), tz)
         if local_date is None:
@@ -261,9 +269,9 @@ def calculate_training_context(
 
     Windows are inclusive trailing date ranges: 7-day covers
     ``[assessment_day - 6, assessment_day]`` and 28-day covers
-    ``[assessment_day - 27, assessment_day]``. Running aggregates are
-    restricted to ``activity_type == "run"``. Non-run ``training_load``
-    is summed only inside the 28-day window.
+    ``[assessment_day - 27, assessment_day]``. Running aggregates use
+    the classifier (run, trailrun, treadmill count as runs). Non-run
+    ``training_load`` is summed only inside the 28-day window.
     """
     days_7, missing_7 = _build_run_window(activities, assessment_day, tz, _DAYS_7)
     days_28, missing_28 = _build_run_window(activities, assessment_day, tz, _DAYS_28)
@@ -271,7 +279,7 @@ def calculate_training_context(
     non_run_load_sum: float | None = None
     non_run_load_count = 0
     for activity in activities:
-        if activity.get("activity_type") == _RUN_TYPE:
+        if is_running_activity_type(activity.get("activity_type")):
             continue
         local_date = _athlete_local_date(activity.get("start_time"), tz)
         if local_date is None:
@@ -407,7 +415,7 @@ def calculate_trail_race_readiness(
     missing_markers: set[str] = set()
 
     for activity in activities:
-        if activity.get("activity_type") != _RUN_TYPE:
+        if not is_running_activity_type(activity.get("activity_type")):
             continue
         local_date = _athlete_local_date(activity.get("start_time"), tz)
         if local_date is None:
@@ -554,8 +562,12 @@ def calculate_session_load_context(
 
     training_context = calculate_training_context(activities, assessment_day=assessment_day, tz=tz)
 
+    # Weekly run projection: fire whenever the proposed session is
+    # classified as running (run, trailrun, treadmill) — comparables
+    # below still match the raw ``activity_type`` so a trailrun's
+    # comparables exclude road runs and vice versa.
     if (
-        activity_type == _RUN_TYPE
+        category_for_activity_type(activity_type) == _RUNNING_CATEGORY
         and distance_m is not None
         and planned_week_run_distance_m is not None
     ):
@@ -565,6 +577,8 @@ def calculate_session_load_context(
 
     same_type: list[tuple[date, dict[str, Any]]] = []
     for activity in activities:
+        # Comparable selection stays exact raw type: trailrun comparables
+        # exclude road runs and vice versa.
         if activity.get("activity_type") != activity_type:
             continue
         local_date = _athlete_local_date(activity.get("start_time"), tz)

@@ -24,6 +24,7 @@ from pacebase.domain.entities import (  # type: ignore[import-untyped]
     Activity,
     DailyWellness,
     RawPayload,
+    RunStreams,
     SyncCursor,
 )
 
@@ -463,3 +464,100 @@ async def test_finish_sync_run_updates_status(migrated_db: SQLiteRepository) -> 
     await migrated_db.finish_sync_run(run.id, "succeeded")  # type: ignore[attr-defined]
     run_after = await migrated_db.get_sync_run(run.id)  # type: ignore[attr-defined]
     assert run_after.status == "succeeded"  # type: ignore[union-attr]
+
+
+# ---------------------------------------------------------------------------
+# Trailrun stream retention
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_trailrun_activity_streams_stored(migrated_db: SQLiteRepository) -> None:
+    """Trailrun activities retain HR/pace streams just like road runs."""
+    trailrun = Activity(
+        source="intervals",
+        external_id="t1",
+        activity_type="trailrun",
+        start_time=datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC),
+        source_updated_at=None,
+        duration=3600,
+        distance=12000.0,
+    )
+    raw = RawPayload(
+        source="intervals",
+        entity_type="activity",
+        entity_external_id="t1",
+        fetch_time=datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC),
+        payload_json='{"id":"t1"}',
+        request_path="/",
+        request_cursor=None,
+    )
+    streams = {
+        "t1": [
+            {"type": "hr", "timestamp": datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC), "value": 140.0},
+            {
+                "type": "pace",
+                "timestamp": datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC),
+                "value": 300.0,
+            },
+        ],
+    }
+    await migrated_db.persist_page(
+        raw_payloads=[raw], activities=[trailrun], wellness=[], streams=streams, cursor=None
+    )
+    stored = await migrated_db.get_activity("t1")
+    assert stored is not None
+    assert stored.activity_type == "trailrun"
+    stream_count = await migrated_db.stream_count(stored.id)  # type: ignore[attr-defined]
+    assert stream_count == 2
+
+
+# ---------------------------------------------------------------------------
+# RunStreams input for non-running page activity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_ride_activity_runstreams_input_silently_skipped(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """persist_page receiving a RunStreams value for a ride activity skips silently.
+
+    Page activity is a ride (non-running). Streams input is a RunStreams
+    value (not a sequence). The repository must persist the ride, skip the
+    stream input, leave stream count zero, and not roll back the page.
+    """
+    ride = Activity(
+        source="intervals",
+        external_id="b1",
+        activity_type="ride",
+        start_time=datetime(2026, 8, 11, 8, 0, 0, tzinfo=UTC),
+        source_updated_at=None,
+        duration=5400,
+        distance=40000.0,
+    )
+    raw = RawPayload(
+        source="intervals",
+        entity_type="activity",
+        entity_external_id="b1",
+        fetch_time=datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC),
+        payload_json='{"id":"b1"}',
+        request_path="/",
+        request_cursor=None,
+    )
+    stream_input = RunStreams(
+        hr=[(datetime(2026, 8, 11, 8, 0, 0, tzinfo=UTC), 140.0)],
+        pace=[(datetime(2026, 8, 11, 8, 0, 0, tzinfo=UTC), 300.0)],
+    )
+    await migrated_db.persist_page(
+        raw_payloads=[raw],
+        activities=[ride],
+        wellness=[],
+        streams={"b1": stream_input},
+        cursor=None,
+    )
+    stored = await migrated_db.get_activity("b1")
+    assert stored is not None
+    assert stored.activity_type == "ride"
+    stream_count = await migrated_db.stream_count(stored.id)  # type: ignore[attr-defined]
+    assert stream_count == 0

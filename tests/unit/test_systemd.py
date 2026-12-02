@@ -127,28 +127,18 @@ def test_rendered_service_uses_absolute_paths_only(tmp_path: Path) -> None:
 
 
 def test_rendered_timer_has_correct_fields(tmp_path: Path) -> None:
-    """Timer must contain OnUnitActiveSec=30m, AccuracySec=1m, WantedBy, no Persistent."""
+    """Timer must contain OnBootSec, OnCalendar=*/30, AccuracySec=1m, WantedBy, Persistent."""
     render_units, _install, _RenderedUnits, _InstallResult = _import_systemd()
 
     uv = _make_uv_path(tmp_path)
     units = render_units(project_root=Path("/srv/pacebase"), uv_path=uv)
 
-    assert "OnUnitActiveSec=30m" in units.timer
+    assert "OnBootSec=5min" in units.timer
+    assert "OnCalendar=*:0/30" in units.timer
     assert "AccuracySec=1m" in units.timer
+    assert "Persistent=true" in units.timer
     assert "[Install]" in units.timer
     assert "WantedBy=timers.target" in units.timer
-    assert "Persistent" not in units.timer
-
-
-def test_rendered_timer_excludes_persistent_explicitly(tmp_path: Path) -> None:
-    """Timer must not contain Persistent= at all, not even Persistent=false."""
-    render_units, _install, _RenderedUnits, _InstallResult = _import_systemd()
-
-    uv = _make_uv_path(tmp_path)
-    units = render_units(project_root=Path("/srv/pacebase"), uv_path=uv)
-
-    for line in units.timer.splitlines():
-        assert "Persistent" not in line, f"Unexpected Persistent in line: {line!r}"
 
 
 def test_rendered_service_description_is_present(tmp_path: Path) -> None:

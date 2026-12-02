@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from pacebase.application.planning_service import PlanningService  # type: ignore[import-untyped]
 from pacebase.application.query_service import QueryService  # type: ignore[import-untyped]
 from pacebase.application.sync_service import SyncOutcome  # type: ignore[import-untyped]
 from pacebase.cli import main  # type: ignore[import-untyped]
@@ -208,6 +209,41 @@ def test_serve_subcommand_runs_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
 
     result = main(argv=["serve"])
     assert result == 0
+
+
+def test_serve_subcommand_passes_planning_service_to_create_server(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """serve must construct and pass a real PlanningService into create_server.
+
+    The default runtime must build a PlanningService and wire it through
+    ``create_server`` so the server exposes the full 23-tool surface. This
+    test captures the arguments ``_run_serve`` passes to ``create_server``
+    and asserts the planning service is a real (non-None) PlanningService —
+    no live FastMCP stdio, no network credentials, isolated temp DB.
+    """
+    captured: dict[str, Any] = {}
+
+    def _fake_create(query_service: Any, planning_service: Any = None) -> Any:
+        captured["planning_service"] = planning_service
+
+        class FakeServer:
+            async def run(self, **kwargs: Any) -> None:
+                pass
+
+        return FakeServer()
+
+    monkeypatch.setattr("pacebase.adapters.mcp.server.create_server", _fake_create)
+    monkeypatch.setenv("INTERVALS_API_KEY", "test-key")
+    monkeypatch.setenv("PACEBASE_DATABASE_PATH", str(tmp_path / "serve.db"))
+
+    result = main(argv=["serve"])
+
+    assert result == 0
+    planning_service = captured.get("planning_service")
+    assert planning_service is not None
+    assert isinstance(planning_service, PlanningService)
 
 
 # ---------------------------------------------------------------------------

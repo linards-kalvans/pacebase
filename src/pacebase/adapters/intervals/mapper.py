@@ -115,7 +115,7 @@ def map_activity(payload: Mapping[str, Any], *, source: str) -> Activity:
         ).astimezone(UTC)
 
     activity_type_raw = payload.get("type")
-    activity_type = activity_type_raw.lower() if isinstance(activity_type_raw, str) else "run"
+    activity_type = activity_type_raw.lower() if isinstance(activity_type_raw, str) else "unknown"
 
     return Activity(
         source=source,
@@ -132,23 +132,46 @@ def map_activity(payload: Mapping[str, Any], *, source: str) -> Activity:
         max_hr=_optional_int(payload.get("max_heartrate"), external_id=external_id),
         average_pace=None,
         average_speed=_optional_number(payload.get("average_speed"), external_id=external_id),
-        training_load=_optional_number(payload.get("training_load"), external_id=external_id),
+        training_load=_optional_number(
+            payload["icu_training_load"]
+            if "icu_training_load" in payload
+            else payload.get("training_load"),
+            external_id=external_id,
+        ),
         perceived_effort=_optional_int(payload.get("perceived_exertion"), external_id=external_id),
     )
 
 
 def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
-    """Map an Intervals wellness payload to a domain ``DailyWellness``."""
-    external_id = _external_id(payload, "wellness")
+    """Map an Intervals wellness payload to a domain ``DailyWellness``.
+
+    Handles both the legacy format (snake_case keys, ``calendar_date`` field)
+    and the current API format (camelCase keys, ``id`` as ISO date string).
+    """
+    external_id: str
+
+    # The API uses the date as the id directly (e.g. "2026-08-08")
+    id_raw = payload.get("id")
+    if isinstance(id_raw, str) and id_raw:
+        external_id = id_raw
+    else:
+        external_id = _external_id(payload, "wellness")
+
+    # The API uses ``id`` as the date; fallback to ``calendar_date`` for legacy.
     date_raw = payload.get("calendar_date")
+    if not isinstance(date_raw, str) or not date_raw:
+        # Try using the id directly if it looks like a date
+        if isinstance(id_raw, str) and len(id_raw) >= 10:
+            date_raw = id_raw[:10]  # e.g. "2026-08-08..."
     if not isinstance(date_raw, str):
         raise SourcePayloadError(
-            "missing 'calendar_date' field",
-            external_id=external_id,
+            "missing 'calendar_date' or 'id' field",
+            external_id=str(id_raw) if id_raw else None,
         )
     day = _parse_iso_date(date_raw, external_id=external_id, field="calendar_date")
 
-    sleep_dur_raw = payload.get("sleep_duration")
+    # Handle both camelCase (current API) and snake_case (legacy) keys
+    sleep_dur_raw = payload.get("sleepSecs") or payload.get("sleep_duration")
     sleep_hours: float | None
     if isinstance(sleep_dur_raw, (int, float)):
         sleep_hours = float(sleep_dur_raw) / 3600.0
@@ -160,10 +183,19 @@ def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
     return DailyWellness(
         source_updated_at=None,
         date=day,
-        resting_hr=_optional_int(payload.get("resting_hr"), external_id=external_id),
-        hrv=_optional_int(payload.get("hrv"), external_id=external_id),
+        resting_hr=_optional_int(
+            payload.get("restingHR") or payload.get("resting_hr"),
+            external_id=external_id,
+        ),
+        hrv=_optional_int(
+            payload.get("hrv") or payload.get("hrv_sdnn"),
+            external_id=external_id,
+        ),
         sleep_duration=sleep_hours,
-        sleep_score=_optional_number(payload.get("sleep_score"), external_id=external_id),
+        sleep_score=_optional_number(
+            payload.get("sleepScore") or payload.get("sleep_score"),
+            external_id=external_id,
+        ),
         stress=_optional_number(payload.get("stress"), external_id=external_id),
         readiness=_optional_number(payload.get("readiness"), external_id=external_id),
         weight=_optional_number(payload.get("weight"), external_id=external_id),
@@ -171,33 +203,98 @@ def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
     )
 
 
-def map_run_streams(payload: Mapping[str, Any], *, start_time: datetime) -> RunStreams:
+def _extract_arrays_from_new_format(
+    streams_list: list[Mapping[str, Any]],
+) -> tuple[list, list, list]:
+    """Extract time, heartrate, and velocity_smooth arrays from the new list-based format.
+
+    New Intervals.icu API returns a list like:
+    [{type: 'time', data: [0,1,2,...]}, {type: 'heartrate', data: [...]}, ...]
+    """
+    time_arr: list | None = None
+    hr_arr: list | None = None
+    vel_arr: list | None = None
+
+    for stream in streams_list:
+        if not isinstance(stream, Mapping):
+            continue
+        stype = stream.get("type")
+        data = stream.get("data")
+        if not isinstance(data, list):
+            continue
+        if stype == "time":
+            time_arr = data
+        elif stype == "heartrate":
+            hr_arr = data
+        elif stype == "velocity_smooth":
+            vel_arr = data
+
+    if time_arr is None or hr_arr is None or vel_arr is None:
+        missing = []
+        if time_arr is None:
+            missing.append("time")
+        if hr_arr is None:
+            missing.append("heartrate")
+        if vel_arr is None:
+            missing.append("velocity_smooth")
+        raise SourcePayloadError(
+            f"streams list missing required stream types: {', '.join(missing)}",
+            external_id=None,
+        )
+
+    if not (len(time_arr) == len(hr_arr) == len(vel_arr)):
+        raise SourcePayloadError(
+            f"stream arrays have mismatched lengths (time={len(time_arr)}, hr={len(hr_arr)}, vel={len(vel_arr)})",
+            external_id=None,
+        )
+
+    return time_arr, hr_arr, vel_arr
+
+
+def map_run_streams(payload: Mapping[str, Any] | list[Any], *, start_time: datetime) -> RunStreams:
     """Map an Intervals stream payload to ``RunStreams``.
+
+    Handles both the legacy dict format (``payload["streams"]`` with
+    nested ``time``/``heartrate``/``velocity_smooth`` arrays) and the
+    current list format (``[{type, data}, ...]``).
 
     ``pace`` is derived from ``velocity_smooth`` as seconds per km.
     ``hr`` is read from ``heartrate``. Times are reconstructed as
     ``start_time + offset_seconds`` from the ``time`` array.
     """
-    external_id = _external_id(payload, "activity_streams")
-    streams_obj = payload.get("streams")
-    if not isinstance(streams_obj, Mapping):
-        raise SourcePayloadError(
-            "missing 'streams' object",
-            external_id=external_id,
-        )
+    external_id: str | None = None
 
-    time_arr = streams_obj.get("time")
-    hr_arr = streams_obj.get("heartrate")
-    vel_arr = streams_obj.get("velocity_smooth")
+    # Detect format: list-based (new API) or dict-based (legacy)
+    if isinstance(payload, list):
+        # New format: list of stream objects
+        time_arr, hr_arr, vel_arr = _extract_arrays_from_new_format(payload)
+    elif isinstance(payload, Mapping):
+        # Legacy format: payload["streams"] dict with nested arrays
+        external_id = _external_id(payload, "activity_streams")
+        streams_obj = payload.get("streams")
+        if not isinstance(streams_obj, Mapping):
+            raise SourcePayloadError(
+                "missing 'streams' object",
+                external_id=external_id,
+            )
 
-    if (
-        not isinstance(time_arr, list)
-        or not isinstance(hr_arr, list)
-        or not isinstance(vel_arr, list)
-    ):
+        time_arr = streams_obj.get("time")
+        hr_arr = streams_obj.get("heartrate")
+        vel_arr = streams_obj.get("velocity_smooth")
+
+        if (
+            not isinstance(time_arr, list)
+            or not isinstance(hr_arr, list)
+            or not isinstance(vel_arr, list)
+        ):
+            raise SourcePayloadError(
+                "streams missing required 'time', 'heartrate', or 'velocity_smooth' arrays",
+                external_id=external_id,
+            )
+    else:
         raise SourcePayloadError(
-            "streams missing required 'time', 'heartrate', or 'velocity_smooth' arrays",
-            external_id=external_id,
+            f"unexpected streams payload type: {type(payload).__name__}",
+            external_id=None,
         )
 
     if not (len(time_arr) == len(hr_arr) == len(vel_arr)):

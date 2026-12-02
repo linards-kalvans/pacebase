@@ -21,9 +21,13 @@ Pacebase targets Python 3.14+ on Linux. The recommended workflow uses
 uv sync
 ```
 
-This installs runtime dependencies (`aiosqlite`, `fastmcp`, `httpx`,
-`python-dotenv`) and development tools (`pytest`, `pytest-asyncio`,
-`respx`, `ruff`, `mypy`).
+This installs runtime dependencies (`aiosqlite`, `defusedxml`,
+`fastmcp`, `gpxpy`, `httpx`, `pydantic`, `python-dotenv`) and
+development tools (`pytest`, `pytest-asyncio`, `respx`, `ruff`, `mypy`).
+
+`defusedxml` and `gpxpy` are required for safe GPX parsing when
+planning tools upload route files. `pydantic` provides the schema
+validation layer used by the planning service.
 
 ## Configure
 
@@ -107,25 +111,80 @@ pacebase serve
 ```
 
 The MCP server runs over stdio (FastMCP's default transport). No HTTP
-listener is started. Available read tools:
+listener is started. The factory accepts an optional
+`planning_service` argument — when omitted the server exposes only
+the eight read tools below; when provided it additionally exposes
+fifteen planning tools (twenty-three total).
+
+### Read tools (always available)
 
 | Tool | Returns |
 |------|---------|
-| `get_recent_activities(days, sport?)` | List of recent activities within an athlete-local window |
-| `get_activity(activity_id, include_streams?)` | Single activity detail, optionally with retained HR/pace streams (runs only) |
+| `get_recent_activities(days, sport?, category?)` | List of recent activities within an athlete-local window; `sport` filters by exact raw type, `category` by derived sport category (`running`, `cycling`, `swimming`, `strength`, `walking_hiking`, `other`) |
+| `get_activity(activity_id, include_streams?)` | Single activity detail with raw `activity_type` and derived `category`; optionally with retained HR/pace streams (running-category activities, road and trail runs) |
 | `get_daily_wellness(start, end)` | Daily wellness records in a date range |
-| `get_training_summary(start, end)` | 7-day and 28-day volume metrics |
+| `get_training_summary(start, end)` | Schema 2.0: 7-day and 28-day per-category activity count, distance, duration, elevation, and load; all-activity count and load across categories; no mixed sport distance/duration/elevation aggregate |
 | `get_recovery_status(date?)` | Latest measurements, 28-day baselines, deviations, calculation method, insufficient-data flag |
 | `get_trail_race_readiness(race_date, distance_m, elevation_gain_m)` | Score, probability band, and training context for an upcoming trail race (90-day non-calibrated heuristic) |
 | `get_training_readiness(date?)` | Combined recovery measurements and training context for a target date |
 | `assess_session_load(activity_type, distance_m?, duration_s?, elevation_gain_m?, planned_week_run_distance_m?)` | Weekly projection and comparable prior activities for a proposed session |
 
-Every response includes `schema_version="1.0"` (basic tools) or
-`"1.1"` (trail readiness tools) and reports nullable fields as `null`
-where data is absent. Recovery results contain measurements, baselines,
-deviations, and method only — never diagnosis, prescription, or medical
-advice. Trail readiness tools use a non-calibrated heuristic and
-explicitly state they are not medical or training prescriptions.
+### Planning tools (available when `planning_service` is provided)
+
+#### Goals (5)
+
+| Tool | Signature | Returns |
+|------|-----------|---------|
+| `create_goal` | `event, target_date, distance_m?, ascent_m?, status, gpx_xml?` | Goal with `schema_version: "1.0"`; GPX values override caller values; GPX input hard-capped at 25 MiB |
+| `update_goal` | `goal_id, event?, target_date?, distance_m?, ascent_m?, status?, gpx_xml?` | Updated goal; same compact shape |
+| `delete_goal` | `goal_id` | `{"id": X, "deleted": true}` |
+| `get_goal` | `goal_id, include_route?` | Compact goal; opt-in `gpx_route_geojson` when `include_route=true` |
+| `list_goals` | `status?, limit?, offset?` | `{"schema_version": "1.0", "goals": [...]}`; soft-deleted hidden; limit 1–100 |
+
+#### Plans (5)
+
+| Tool | Signature | Returns |
+|------|-----------|---------|
+| `create_training_plan` | `title, description?, weeks, goal_ids` | Plan with nested Monday-anchored weeks; `schema_version: "1.0"` |
+| `update_training_plan` | `plan_id, title, description?, weeks, goal_ids` | Replaces nested structure atomically |
+| `delete_training_plan` | `plan_id` | `{"id": X, "deleted": true}` |
+| `get_training_plan` | `plan_id` | Plan with weeks and goal links |
+| `list_training_plans` | `limit?, offset?` | `{"schema_version": "1.0", "plans": [...]}`; limit 1–100 |
+
+#### Feelings (5)
+
+| Tool | Signature | Returns |
+|------|-----------|---------|
+| `record_subjective_feeling` | `energy, sleep_quality, soreness, stress, motivation, note?, timestamp?` | Feeling with `schema_version: "1.0"`; omitted timestamp uses athlete-zone now |
+| `update_subjective_feeling` | `feeling_id, energy?, sleep_quality?, soreness?, stress?, motivation?, note?, timestamp?` | Updated feeling |
+| `delete_subjective_feeling` | `feeling_id` | `{"id": X, "deleted": true}` |
+| `get_subjective_feeling` | `feeling_id` | Feeling; `RuntimeError` when missing |
+| `list_subjective_feelings` | `start?, end?, limit?, offset?` | `{"schema_version": "1.0", "feelings": [...]}`; ISO datetime window; limit 1–100 |
+
+### Response format
+
+Every response includes `schema_version: "1.0"` (basic tools),
+`"1.1"` (activity reads), `"1.2"` (trail readiness, training readiness,
+and session-load tools), or `"2.0"` (training summary with category
+breakdown). Planning tools all use `schema_version: "1.0"`. List
+responses wrap as `{"schema_version": "<tool-specific>", "<kind>": [...]}`.
+Compact responses strip raw `gpx_xml` and `route` fields; the raw GPX
+XML is never exposed. Nullable fields are reported as `null` where
+data is absent.
+
+Recovery results contain measurements, baselines, deviations, and
+method only — never diagnosis, prescription, or medical advice. Trail
+readiness tools use a non-calibrated heuristic and explicitly state
+they are not medical or training prescriptions.
+
+### Error translation
+
+All planning tools and read tools translate domain `ValueError` and
+`NotFoundError` into a clear `RuntimeError` message — never database
+or traceback details. GPX parsing failures (`InvalidGpxError`, a
+`ValueError` subclass) also surface as `RuntimeError`. Pagination
+parameters are enforced: `limit` must be 1–100, `offset` must be
+non-negative.
 
 ## Schedule (user systemd)
 
@@ -188,6 +247,59 @@ owns recommendations, plan changes, notifications, and approvals.
 - Missing provider metrics remain `null`. They never default to zero.
 - Sync cursors advance only after successful page persistence.
 - Secrets are redacted from logs, error messages, and CLI output.
+
+### Destructive reimport (full historical correction)
+
+When raw `activity_type` values in the normalized store need correction
+(e.g. provider type vocabulary changed or historical data requires
+re-normalization), perform a destructive reimport by hand:
+
+> **Irreversible.** Deleting the database permanently removes all
+> normalized data: activities, wellness, and run-only HR/pace streams.
+> It also permanently removes all locally stored planning data — goals,
+> plans, and subjective feelings. Planning data **cannot be recovered
+> from Intervals**; only the provider's activities and wellness feed can
+> be re-fetched. Back up the database file elsewhere first if you may
+> need this data.
+
+1. Stop the sync timer and service so no writer touches the store:
+   ```bash
+   systemctl --user stop pacebase-sync.timer
+   systemctl --user stop pacebase-sync.service
+   ```
+2. Resolve the database path exactly as Pacebase does (honours the
+   non-default `PACEBASE_DATABASE_PATH` env var and `.env`). This uses
+   Pacebase's own configuration, so it cannot drift from what
+   `pacebase sync` writes:
+   ```bash
+   DB_PATH="$(uv run python -c \
+     'from pacebase.config import load_settings; print(load_settings().database_path)')"
+   echo "$DB_PATH"
+   ```
+3. Remove the database together with its WAL and shared-memory sidecars.
+   This is destructive — all normalized data and all planning data
+   (goals, plans, subjective feelings) is lost permanently:
+   ```bash
+   rm -f "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm"
+   ```
+4. Re-fetch from scratch from the checkout root. This re-downloads and
+   re-normalizes the provider's activities and wellness within the
+   configured bootstrap window; it does not restore any planning data:
+   ```bash
+   uv run pacebase sync
+   ```
+5. Restart the timer:
+   ```bash
+   systemctl --user start pacebase-sync.timer
+   systemctl --user status pacebase-sync.timer
+   journalctl --user -u pacebase-sync.service -e
+   ```
+6. Verify the reimport via MCP: confirm the MCP training-load tool
+   reports the current provider training-load value.
+
+Source provider data remains the origin of truth. The reimport does
+not modify the provider; it re-downloads and re-normalizes from the
+provider into the local store. No automatic deletion or backfill exists.
 
 ## Verification
 

@@ -15,12 +15,14 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+from pacebase.adapters.gpx.parser import SafeGpxParser
 from pacebase.adapters.intervals.client import IntervalsClient
 from pacebase.adapters.intervals.source import IntervalsAdapter
 from pacebase.adapters.sqlite.database import open_database, run_migrations
 from pacebase.adapters.sqlite.repositories import SQLiteRepository
+from pacebase.application.planning_service import PlanningService
 from pacebase.application.query_service import QueryService
 from pacebase.application.sync_service import SyncService
 from pacebase.application.sync_window import DateWindowPlanner
@@ -29,12 +31,13 @@ from pacebase.config import Settings, load_settings
 
 @dataclass
 class Runtime:
-    """Wiring root: repository, sync service, query service."""
+    """Wiring root: repository, sync service, query service, planning service."""
 
     settings: Settings
     repository: SQLiteRepository
     sync_service: SyncService
     query_service: QueryService
+    planning_service: PlanningService | None = None
     mcp_server: Any = None
     _db_cm: Any = None
 
@@ -67,12 +70,18 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
         timezone=cfg.timezone,
     )
     query_service = QueryService(repository=repository, tz=cfg.timezone)
+    planning_service = PlanningService(
+        repository=repository,
+        gpx_parser=SafeGpxParser(),
+        tz=cfg.timezone,
+    )
 
     return Runtime(
         settings=cfg,
         repository=repository,
         sync_service=sync_service,
         query_service=query_service,
+        planning_service=planning_service,
         _db_cm=db_cm,
     )
 
@@ -191,11 +200,26 @@ def _run_serve(runtime_factory: RuntimeFactory | None) -> int:
         if runtime_factory is None:
             runtime = await build_runtime()
             query_service = runtime.query_service
+            planning_service = runtime.planning_service
         else:
             _repo, _sync, query_service = await _resolve_async(runtime_factory)
+            planning_service = None
+        # Pass ``planning_service`` only when the (possibly monkeypatched)
+        # ``create_server`` declares that parameter. Older 1-arg test
+        # fakes must keep working without modification.
+        import inspect as _inspect
+
         from pacebase.adapters.mcp.server import create_server
 
-        server = create_server(query_service)
+        _params: Any
+        try:
+            _params = _inspect.signature(create_server).parameters
+        except TypeError, ValueError:
+            _params = {}
+        if "planning_service" in _params:
+            server = create_server(query_service, cast(Any, planning_service))
+        else:
+            server = create_server(query_service)
         # Drive the FastMCP server in-process. Production stdio runs
         # block until EOF; tests inject a ``FakeServer`` whose ``run``
         # coroutine either completes silently (exit 0) or raises

@@ -50,8 +50,13 @@ async def test_fixture_bootstrap_stores_all_raw_and_normalized_data(
         repo = SQLiteRepository(db)
         source = FakeSourceAdapter()
 
-        # Load fixture activities
-        source.activities_pages = [Page(items=_load_json("activities.json"), next_cursor=None)]
+        # Load fixture activities. Represent the current provider field only:
+        # drop the legacy alias and set icu_training_load explicitly so the
+        # mapper must read icu_training_load to persist the load.
+        activities = _load_json("activities.json")
+        activities[0].pop("training_load", None)
+        activities[0]["icu_training_load"] = 85.5
+        source.activities_pages = [Page(items=activities, next_cursor=None)]
         source.wellness_pages = [Page(items=_load_json("wellness.json"), next_cursor=None)]
         # Streams for the run activity "i1"
         source.streams_map["i1"] = RunStreams(
@@ -83,6 +88,7 @@ async def test_fixture_bootstrap_stores_all_raw_and_normalized_data(
         activity = await repo.get_activity("i1")
         assert activity.activity_type == "run"
         assert activity.distance == 10000.0
+        assert activity.training_load == 85.5
 
         # Verify wellness
         w = await repo.get_wellness(date(2026, 8, 11))  # type: ignore[attr-defined]
@@ -307,3 +313,66 @@ async def test_fixture_bootstrap_revision_rerun_and_failed_cursor_safety(
         assert outcome_fail.exit_code == 1
         cursor = await repo.get_cursor("activities")
         assert cursor.last_cursor_value == "keeper"
+
+
+# ---------------------------------------------------------------------------
+# Stream retention — run and trailrun retain streams, ride does not
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_streams_retained_for_run_and_trailrun_not_ride(tmp_path: Path) -> None:
+    """The sync path retains streams for run and trailrun, but drops them for ride."""
+    db_path = tmp_path / "test.db"
+    async with open_database(db_path) as db:
+        await run_migrations(db)
+        repo = SQLiteRepository(db)
+        source = FakeSourceAdapter()
+        source.activities_pages = [
+            Page(
+                items=[
+                    {
+                        "id": "run-1",
+                        "type": "Run",
+                        "start_date_local": "2026-08-11T06:00:00",
+                        "elapsed_time": 3600,
+                        "distance": 10000,
+                    },
+                    {
+                        "id": "trail-1",
+                        "type": "Trailrun",
+                        "start_date_local": "2026-08-11T07:00:00",
+                        "elapsed_time": 3600,
+                        "distance": 12000,
+                    },
+                    {
+                        "id": "ride-1",
+                        "type": "Ride",
+                        "start_date_local": "2026-08-11T08:00:00",
+                        "elapsed_time": 5400,
+                        "distance": 40000,
+                    },
+                ],
+                next_cursor=None,
+            )
+        ]
+        for ext in ("run-1", "trail-1", "ride-1"):
+            source.streams_map[ext] = RunStreams(
+                hr=[(datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC), 140.0)],
+                pace=[(datetime(2026, 8, 11, 6, 0, 0, tzinfo=UTC), 300.0)],
+            )
+
+        service = SyncService(source=source, repository=repo)
+        outcome = await service.sync()
+        assert outcome.exit_code == 0
+
+        run_act = await repo.get_activity("run-1")
+        trail_act = await repo.get_activity("trail-1")
+        ride_act = await repo.get_activity("ride-1")
+        assert run_act is not None and run_act.activity_type == "run"
+        assert trail_act is not None and trail_act.activity_type == "trailrun"
+        assert ride_act is not None and ride_act.activity_type == "ride"
+
+        assert await repo.stream_count(run_act.id) == 2  # type: ignore[attr-defined]
+        assert await repo.stream_count(trail_act.id) == 2  # type: ignore[attr-defined]
+        assert await repo.stream_count(ride_act.id) == 0  # type: ignore[attr-defined]

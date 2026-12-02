@@ -131,6 +131,22 @@ def test_map_activity_without_distance_and_duration() -> None:
     assert activity.distance is None
 
 
+def test_map_activity_missing_type_maps_to_unknown() -> None:
+    """Missing 'type' maps to the safe raw representation 'unknown', not 'run'."""
+    payload = {"id": "x-unknown", "start_date_local": "2026-08-11T06:00:00"}
+    activity = map_activity(payload, source="intervals")
+    assert activity.activity_type == "unknown"
+
+
+def test_map_activity_missing_type_derived_category_is_other() -> None:
+    """The raw 'unknown' type derives the 'other' category."""
+    from pacebase.domain.activity_categories import category_for_activity_type
+
+    payload = {"id": "x-unknown", "start_date_local": "2026-08-11T06:00:00"}
+    activity = map_activity(payload, source="intervals")
+    assert category_for_activity_type(activity.activity_type) == "other"
+
+
 # ---------------------------------------------------------------------------
 # Malformed payloads → SourcePayloadError
 # ---------------------------------------------------------------------------
@@ -312,3 +328,65 @@ def test_map_run_streams_zero_or_negative_velocity_produces_no_pace() -> None:
         f"Expected 1 pace sample from velocity [0, 4, -2], got {len(streams.pace)}"
     )
     assert abs(streams.pace[0][1] - 250.0) < 0.1
+
+
+# ---------------------------------------------------------------------------
+# icu_training_load field alias
+# ---------------------------------------------------------------------------
+
+
+def _activity_payload(**overrides: object) -> dict:
+    base: dict = {
+        "id": "tl-1",
+        "type": "Run",
+        "start_date_local": "2026-08-11T06:00:00",
+        "elapsed_time": 3600,
+        "distance": 10000,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_map_activity_maps_icu_training_load() -> None:
+    """Current provider field icu_training_load maps to training_load."""
+    activity = map_activity(_activity_payload(icu_training_load=85.5), source="intervals")
+    assert activity.training_load == 85.5
+
+
+def test_map_activity_icu_training_load_takes_precedence() -> None:
+    """When both aliases exist, icu_training_load wins over legacy training_load."""
+    activity = map_activity(
+        _activity_payload(icu_training_load=99.9, training_load=11.1),
+        source="intervals",
+    )
+    assert activity.training_load == 99.9
+
+
+def test_map_activity_icu_training_load_zero_preserved() -> None:
+    """Zero icu_training_load must be preserved, never fall back to legacy."""
+    activity = map_activity(
+        _activity_payload(icu_training_load=0, training_load=50),
+        source="intervals",
+    )
+    assert activity.training_load == 0
+
+
+def test_map_activity_icu_training_load_explicit_none_not_fallback() -> None:
+    """Explicit None icu_training_load stays None, must not fall back to legacy."""
+    activity = map_activity(
+        _activity_payload(icu_training_load=None, training_load=50),
+        source="intervals",
+    )
+    assert activity.training_load is None
+
+
+def test_map_activity_missing_both_aliases_is_none() -> None:
+    """Neither alias present → training_load stays None."""
+    activity = map_activity(_activity_payload(), source="intervals")
+    assert activity.training_load is None
+
+
+def test_map_activity_legacy_training_load_fallback() -> None:
+    """Legacy training_load still maps when icu_training_load is absent."""
+    activity = map_activity(_activity_payload(training_load=45.0), source="intervals")
+    assert activity.training_load == 45.0

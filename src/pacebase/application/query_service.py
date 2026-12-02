@@ -1,4 +1,10 @@
-"""MCP-independent read use cases for application consumers."""
+"""MCP-independent read use cases for application consumers.
+
+Category validation draws from ``pacebase.domain.activity_categories``:
+``VALID_CATEGORIES`` is a frozenset of ``CATEGORY_ORDER``, so the approved
+categories and the error message text are always consistent with the
+domain classifier.
+"""
 
 from __future__ import annotations
 
@@ -17,6 +23,7 @@ from pacebase.analytics.trail_readiness import (
     calculate_training_context,
 )
 from pacebase.analytics.volume import VolumeResult, calculate_volume
+from pacebase.domain.activity_categories import CATEGORY_ORDER
 from pacebase.domain.entities import (
     Activity,
     ActivityStream,
@@ -27,6 +34,8 @@ from pacebase.domain.errors import NotFoundError
 MAX_DAYS = 3650
 RACE_HORIZON_MIN_DAYS = 1
 RACE_HORIZON_MAX_DAYS = 62
+
+VALID_CATEGORIES: frozenset[str] = frozenset(CATEGORY_ORDER)
 
 
 class _Reader(Protocol):
@@ -49,19 +58,28 @@ class _Reader(Protocol):
 
 @dataclass(frozen=True, kw_only=True)
 class RecentActivitiesResult:
-    """Recent activities listing with period metadata."""
+    """Recent activities listing with period metadata.
 
-    schema_version: str = "1.0"
+    ``category`` echoes the requested derived category (or ``None`` when
+    the caller did not filter by category).
+    """
+
+    schema_version: str = "1.1"
     period_days: int = 0
     sport: str | None = None
+    category: str | None = None
     activities: list[Activity] = field(default_factory=list)
 
 
 @dataclass(frozen=True, kw_only=True)
 class ActivityResult:
-    """Single activity detail with optional streams."""
+    """Single activity detail with optional streams.
 
-    schema_version: str = "1.0"
+    ``activity`` carries the raw ``activity_type`` plus a derived
+    ``category`` property; the canonical projection is unchanged.
+    """
+
+    schema_version: str = "1.1"
     activity: Activity | None = None
     streams: list[ActivityStream] = field(default_factory=list)
 
@@ -80,7 +98,7 @@ class WellnessRangeResult:
 class TrainingSummaryResult:
     """Aggregated training metrics over a date range."""
 
-    schema_version: str = "1.0"
+    schema_version: str = "2.0"
     start: date | None = None
     end: date | None = None
     volume: VolumeResult | None = None
@@ -95,7 +113,7 @@ class TrainingReadinessResult:
     reports missing required data.
     """
 
-    schema_version: str = "1.1"
+    schema_version: str = "1.2"
     recovery: RecoveryResult
     training_context: TrainingContext
     insufficient_data: bool
@@ -150,10 +168,26 @@ class QueryService:
     # ------------------------------------------------------------------
 
     async def recent_activities(
-        self, *, days: int, sport: str | None = None
+        self,
+        *,
+        days: int,
+        sport: str | None = None,
+        category: str | None = None,
     ) -> RecentActivitiesResult:
+        """Return activities inside the trailing ``days`` window.
+
+        ``sport`` is an exact raw-type repository filter. ``category``
+        is a derived filter applied after the date fetch; both filters
+        combine with ``AND`` semantics. ``category`` must be one of the
+        six approved values or ``ValueError`` is raised before any
+        repository call.
+        """
         if not (1 <= days <= MAX_DAYS):
             raise ValueError(f"days must be in 1..{MAX_DAYS}, got {days}")
+        if category is not None and category not in VALID_CATEGORIES:
+            raise ValueError(
+                f"category must be one of {sorted(VALID_CATEGORIES)}, got {category!r}"
+            )
         today = self._today()
         start = today - timedelta(days=days - 1)
         start_dt = datetime.combine(start, datetime.min.time())
@@ -168,10 +202,12 @@ class QueryService:
             start_dt = start_dt.replace(tzinfo=self._tz)
         start_dt = start_dt.astimezone(UTC)
         activities = list(await self._repository.list_recent(start_dt, sport=sport))
-        activities = activities[:days]
+        if category is not None:
+            activities = [a for a in activities if a.category == category]
         return RecentActivitiesResult(
             period_days=days,
             sport=sport,
+            category=category,
             activities=list(activities),
         )
 

@@ -2,20 +2,28 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Any
 
 import aiosqlite
 
+from pacebase.domain.activity_categories import is_running_activity_type
 from pacebase.domain.entities import (
     Activity,
     ActivityStream,
     DailyWellness,
+    Goal,
+    GpxRoute,
+    PlanTarget,
+    PlanWeek,
     RawPayload,
     RunStreams,
+    SubjectiveFeeling,
     SyncCursor,
     SyncRun,
+    TrainingPlan,
 )
 
 
@@ -112,6 +120,88 @@ def _row_to_stream(row: aiosqlite.Row) -> ActivityStream:
         type=row["type"],
         timestamp=datetime.fromisoformat(row["timestamp"]),
         value=row["value"],
+    )
+
+
+def _row_to_goal(row: aiosqlite.Row) -> Goal:
+    route: GpxRoute | None = None
+    if row["gpx_xml"] is not None or row["route_geojson"] is not None:
+        geojson: dict[str, object] | None = None
+        if row["route_geojson"] is not None:
+            try:
+                parsed = json.loads(row["route_geojson"])
+                if isinstance(parsed, dict):
+                    geojson = parsed
+            except ValueError, TypeError:
+                geojson = None
+        route = GpxRoute(
+            raw_xml=row["gpx_xml"] or "",
+            distance_m=float(row["distance_m"]) if row["distance_m"] is not None else None,
+            ascent_m=float(row["ascent_m"]) if row["ascent_m"] is not None else None,
+            route_geojson=geojson,
+        )
+    return Goal(
+        id=row["id"],
+        event=row["event"],
+        target_date=date.fromisoformat(row["target_date"]) if row["target_date"] else None,
+        distance_m=row["distance_m"],
+        ascent_m=row["ascent_m"],
+        status=row["status"],
+        gpx_xml=row["gpx_xml"],
+        route=route,
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
+        deleted_at=_parse_iso_dt(row["deleted_at"]),
+    )
+
+
+def _row_to_plan_target(row: aiosqlite.Row) -> PlanTarget:
+    return PlanTarget(
+        kind=row["kind"],
+        distance_m=row["distance_m"],
+        duration_s=row["duration_s"],
+        ascent_m=row["ascent_m"],
+        description=row["description"],
+    )
+
+
+def _row_to_plan_week(row: aiosqlite.Row, targets: list[PlanTarget]) -> PlanWeek:
+    return PlanWeek(
+        week_start=date.fromisoformat(row["week_start"]) if row["week_start"] else None,
+        outline=row["outline"],
+        targets=list(targets),
+    )
+
+
+def _row_to_plan(
+    row: aiosqlite.Row,
+    *,
+    weeks: list[PlanWeek],
+    goal_ids: list[int],
+) -> TrainingPlan:
+    return TrainingPlan(
+        id=row["id"],
+        title=row["title"],
+        description=row["description"],
+        weeks=list(weeks),
+        goal_ids=list(goal_ids),
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
+    )
+
+
+def _row_to_feeling(row: aiosqlite.Row) -> SubjectiveFeeling:
+    return SubjectiveFeeling(
+        id=row["id"],
+        timestamp=_parse_iso_dt(row["timestamp"]),
+        energy=row["energy"],
+        sleep_quality=row["sleep_quality"],
+        soreness=row["soreness"],
+        stress=row["stress"],
+        motivation=row["motivation"],
+        note=row["note"],
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
     )
 
 
@@ -457,14 +547,14 @@ class SQLiteRepository:
     ) -> int | None:
         """Resolve the internal activity id needed to insert streams.
 
-        Returns ``None`` when the activity is not a run (silently skip
-        streams for non-runs, matching design). Otherwise returns the
-        integer id — letting the FK constraint raise ``IntegrityError``
-        when the activity does not exist anywhere.
+        Returns ``None`` when the activity is not a running activity
+        (silently skip streams for non-runs, matching design). Otherwise
+        returns the integer id — letting the FK constraint raise
+        ``IntegrityError`` when the activity does not exist anywhere.
         """
         page_activity = next((a for a in activities if a.external_id == external_id), None)
         if page_activity is not None:
-            if page_activity.activity_type != "run":
+            if not is_running_activity_type(page_activity.activity_type):
                 return None
             if page_activity.id is not None:
                 return page_activity.id
@@ -477,7 +567,7 @@ class SQLiteRepository:
         if row is None:
             # Will cause FK violation when streams are inserted.
             return -1
-        if row["type"] != "run":
+        if not is_running_activity_type(row["type"]):
             return None
         return int(row["id"])
 
@@ -487,14 +577,23 @@ class SQLiteRepository:
         samples: Sequence[Mapping[str, object]] | RunStreams,
         activities: Sequence[Activity],
     ) -> tuple[list[dict[str, Any]], bool] | None:
-        """Return ``(normalized_samples, is_run)`` or ``None`` if not a run.
+        """Return ``(normalized_samples, is_running)`` or ``None`` if not running.
 
-        ``is_run`` is ``False`` when the activity exists in the page and
-        is not a run — the caller skips silently. When the activity
-        does not exist anywhere, ``is_run`` is ``True`` so the FK
-        constraint can fire (caller raises ``IntegrityError``).
+        The running-category guard (via
+        ``is_running_activity_type``) is applied identically to both
+        input branches — ``RunStreams`` and plain sequences — so that
+        non-running activities (ride, strength, etc.) never produce
+        stream rows regardless of input type.
+
+        ``is_running`` is ``False`` when the activity exists in the page
+        and is not a running activity — the caller skips silently. When
+        the activity does not exist anywhere, ``is_running`` is ``True``
+        so the FK constraint can fire (caller raises ``IntegrityError``).
         """
         if isinstance(samples, RunStreams):
+            activity = next((a for a in activities if a.external_id == external_id), None)
+            if activity is not None and not is_running_activity_type(activity.activity_type):
+                return None
             output: list[dict[str, Any]] = []
             for ts, val in samples.hr:
                 output.append({"type": "hr", "timestamp": ts, "value": float(val)})
@@ -502,7 +601,7 @@ class SQLiteRepository:
                 output.append({"type": "pace", "timestamp": ts, "value": float(val)})
             return output, True
         activity = next((a for a in activities if a.external_id == external_id), None)
-        if activity is not None and activity.activity_type != "run":
+        if activity is not None and not is_running_activity_type(activity.activity_type):
             return None
         normalized: list[dict[str, Any]] = []
         for s in samples:
@@ -521,3 +620,413 @@ class SQLiteRepository:
         from pacebase.adapters.sqlite.database import run_migrations
 
         await run_migrations(self._db)
+
+    # ------------------------------------------------------------------
+    # Planning — goals, plans, feelings
+    # ------------------------------------------------------------------
+
+    async def save_goal(self, goal: Goal) -> Goal:
+        """Persist a goal, assigning ``id`` on first save."""
+        now = goal.created_at or datetime.now(tz=UTC)
+        updated_at = goal.updated_at or now
+        route_geojson_json: str | None = None
+        if goal.route is not None and goal.route.route_geojson is not None:
+            route_geojson_json = json.dumps(goal.route.route_geojson)
+        if goal.id is None:
+            cursor = await self._db.execute(
+                "INSERT INTO goals (event, target_date, distance_m, ascent_m, status, "
+                "gpx_xml, route_geojson, created_at, updated_at, deleted_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    goal.event,
+                    goal.target_date.isoformat() if goal.target_date else None,
+                    goal.distance_m,
+                    goal.ascent_m,
+                    goal.status,
+                    goal.gpx_xml,
+                    route_geojson_json,
+                    _iso(now),
+                    _iso(updated_at),
+                    _iso(goal.deleted_at),
+                ),
+            )
+            await self._db.commit()
+            assert cursor.lastrowid is not None
+            return Goal(
+                id=cursor.lastrowid,
+                event=goal.event,
+                target_date=goal.target_date,
+                distance_m=goal.distance_m,
+                ascent_m=goal.ascent_m,
+                status=goal.status,
+                gpx_xml=goal.gpx_xml,
+                route=goal.route,
+                created_at=now,
+                updated_at=updated_at,
+                deleted_at=goal.deleted_at,
+            )
+        # Update existing
+        await self._db.execute(
+            "UPDATE goals SET event = ?, target_date = ?, distance_m = ?, ascent_m = ?, "
+            "status = ?, gpx_xml = ?, route_geojson = ?, created_at = ?, updated_at = ?, "
+            "deleted_at = ? WHERE id = ?",
+            (
+                goal.event,
+                goal.target_date.isoformat() if goal.target_date else None,
+                goal.distance_m,
+                goal.ascent_m,
+                goal.status,
+                goal.gpx_xml,
+                route_geojson_json,
+                _iso(goal.created_at),
+                _iso(goal.updated_at),
+                _iso(goal.deleted_at),
+                goal.id,
+            ),
+        )
+        await self._db.commit()
+        return goal
+
+    async def get_goal(self, goal_id: int) -> Goal | None:
+        cursor = await self._db.execute("SELECT * FROM goals WHERE id = ?", (goal_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_goal(row)
+
+    async def list_goals(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[Goal]:
+        """List active goals with optional status filter and pagination."""
+        if status is not None:
+            cursor = await self._db.execute(
+                "SELECT * FROM goals WHERE deleted_at IS NULL AND status = ? "
+                "ORDER BY id LIMIT ? OFFSET ?",
+                (status, int(limit), int(offset)),
+            )
+        else:
+            cursor = await self._db.execute(
+                "SELECT * FROM goals WHERE deleted_at IS NULL ORDER BY id LIMIT ? OFFSET ?",
+                (int(limit), int(offset)),
+            )
+        rows = await cursor.fetchall()
+        return [_row_to_goal(r) for r in rows]
+
+    async def soft_delete_goal(self, goal_id: int) -> None:
+        """Mark a goal as soft-deleted. Historic plan links remain."""
+        now = _iso(datetime.now(tz=UTC))
+        await self._db.execute(
+            "UPDATE goals SET deleted_at = ?, updated_at = ? WHERE id = ?",
+            (now, now, goal_id),
+        )
+        await self._db.commit()
+
+    async def goal_is_deleted(self, goal_id: int) -> bool:
+        cursor = await self._db.execute("SELECT deleted_at FROM goals WHERE id = ?", (goal_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            return False
+        return row["deleted_at"] is not None
+
+    async def save_plan(self, plan: TrainingPlan) -> TrainingPlan:
+        """Persist a plan with nested weeks/targets and goal links atomically."""
+        now = datetime.now(tz=UTC)
+        created_at = plan.created_at or now
+        updated_at = plan.updated_at or now
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if plan.id is None:
+                cursor = await self._db.execute(
+                    "INSERT INTO plans (title, description, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        plan.title,
+                        plan.description,
+                        _iso(created_at),
+                        _iso(updated_at),
+                    ),
+                )
+                assert cursor.lastrowid is not None
+                plan_id = int(cursor.lastrowid)
+            else:
+                plan_id = int(plan.id)
+                await self._db.execute(
+                    "UPDATE plans SET title = ?, description = ?, "
+                    "created_at = ?, updated_at = ? WHERE id = ?",
+                    (
+                        plan.title,
+                        plan.description,
+                        _iso(plan.created_at or now),
+                        _iso(plan.updated_at or now),
+                        plan_id,
+                    ),
+                )
+                # Hard-replace nested structure: delete children to keep
+                # the save path a single source of truth. The FK cascade
+                # on plan_weeks removes targets automatically.
+                await self._db.execute("DELETE FROM plan_weeks WHERE plan_id = ?", (plan_id,))
+
+            weeks = list(plan.weeks)
+            for week_index, week in enumerate(weeks):
+                week_cursor = await self._db.execute(
+                    "INSERT INTO plan_weeks (plan_id, week_start, outline, position) "
+                    "VALUES (?, ?, ?, ?)",
+                    (
+                        plan_id,
+                        week.week_start.isoformat() if week.week_start else None,
+                        week.outline,
+                        week_index,
+                    ),
+                )
+                assert week_cursor.lastrowid is not None
+                week_id = int(week_cursor.lastrowid)
+                for target_index, target in enumerate(week.targets):
+                    await self._db.execute(
+                        "INSERT INTO plan_targets (week_id, kind, distance_m, "
+                        "duration_s, ascent_m, description, position) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            week_id,
+                            target.kind,
+                            target.distance_m,
+                            target.duration_s,
+                            target.ascent_m,
+                            target.description,
+                            target_index,
+                        ),
+                    )
+
+            # Always replace the goal links so save() can perform a
+            # full plan upsert with no external orchestration.
+            await self._db.execute("DELETE FROM plan_goal_links WHERE plan_id = ?", (plan_id,))
+            for goal_id in plan.goal_ids:
+                await self._db.execute(
+                    "INSERT INTO plan_goal_links (plan_id, goal_id) VALUES (?, ?)",
+                    (plan_id, int(goal_id)),
+                )
+
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+
+        saved = await self.get_plan(plan_id)
+        assert saved is not None
+        return saved
+
+    async def get_plan(self, plan_id: int) -> TrainingPlan | None:
+        cursor = await self._db.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        weeks = await self._fetch_plan_weeks(plan_id)
+        goal_ids = await self.get_plan_goal_links(plan_id)
+        return _row_to_plan(row, weeks=weeks, goal_ids=goal_ids)
+
+    async def list_plans(
+        self,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TrainingPlan]:
+        cursor = await self._db.execute(
+            "SELECT * FROM plans ORDER BY id LIMIT ? OFFSET ?",
+            (int(limit), int(offset)),
+        )
+        rows = await cursor.fetchall()
+        plans: list[TrainingPlan] = []
+        for row in rows:
+            weeks = await self._fetch_plan_weeks(int(row["id"]))
+            goal_ids = await self.get_plan_goal_links(int(row["id"]))
+            plans.append(_row_to_plan(row, weeks=weeks, goal_ids=goal_ids))
+        return plans
+
+    async def delete_plan(self, plan_id: int) -> None:
+        """Hard-delete a plan. FK cascades clean up weeks/targets/links."""
+        await self._db.execute("DELETE FROM plans WHERE id = ?", (plan_id,))
+        await self._db.commit()
+
+    async def replace_plan(
+        self,
+        *,
+        plan_id: int,
+        title: str,
+        weeks: list[PlanWeek],
+        goal_ids: list[int],
+        description: str | None = None,
+    ) -> TrainingPlan:
+        """Atomically replace a plan's nested structure under a transaction.
+
+        Failed inserts (e.g. invalid goal FK) roll back, leaving the
+        original plan intact.
+        """
+        existing = await self.get_plan(plan_id)
+        if existing is None:
+            raise ValueError(f"plan id={plan_id} not found")
+        replacement = TrainingPlan(
+            id=plan_id,
+            title=title,
+            description=description,
+            weeks=list(weeks),
+            goal_ids=list(goal_ids),
+            created_at=existing.created_at,
+            updated_at=datetime.now(tz=UTC),
+        )
+        return await self.save_plan(replacement)
+
+    async def set_plan_goal_links(self, plan_id: int, goal_ids: Sequence[int]) -> None:
+        """Replace the goal links for a plan. Failed inserts roll back.
+
+        Rejects links to soft-deleted or missing goals by raising
+        ``ValueError`` instead of relying on FK behaviour alone —
+        ``deleted_at`` is a soft-delete flag, not a missing row.
+        """
+        # Verify plan exists
+        cursor = await self._db.execute("SELECT 1 FROM plans WHERE id = ?", (plan_id,))
+        if (await cursor.fetchone()) is None:
+            raise ValueError(f"plan id={plan_id} not found")
+        # Verify goals exist and are not soft-deleted
+        for goal_id in goal_ids:
+            g_cursor = await self._db.execute(
+                "SELECT deleted_at FROM goals WHERE id = ?", (int(goal_id),)
+            )
+            g_row = await g_cursor.fetchone()
+            if g_row is None:
+                raise ValueError(f"goal id={goal_id} not found")
+            if g_row["deleted_at"] is not None:
+                raise ValueError(f"cannot link to deleted goal id={goal_id}")
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            await self._db.execute("DELETE FROM plan_goal_links WHERE plan_id = ?", (plan_id,))
+            for goal_id in goal_ids:
+                await self._db.execute(
+                    "INSERT INTO plan_goal_links (plan_id, goal_id) VALUES (?, ?)",
+                    (plan_id, int(goal_id)),
+                )
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+
+    async def get_plan_goal_links(self, plan_id: int) -> list[int]:
+        cursor = await self._db.execute(
+            "SELECT goal_id FROM plan_goal_links WHERE plan_id = ? ORDER BY goal_id",
+            (plan_id,),
+        )
+        rows = await cursor.fetchall()
+        return [int(r["goal_id"]) for r in rows]
+
+    async def _fetch_plan_weeks(self, plan_id: int) -> list[PlanWeek]:
+        cursor = await self._db.execute(
+            "SELECT * FROM plan_weeks WHERE plan_id = ? ORDER BY position, id",
+            (plan_id,),
+        )
+        week_rows = await cursor.fetchall()
+        weeks: list[PlanWeek] = []
+        for wrow in week_rows:
+            targets_cursor = await self._db.execute(
+                "SELECT * FROM plan_targets WHERE week_id = ? ORDER BY position, id",
+                (int(wrow["id"]),),
+            )
+            target_rows = await targets_cursor.fetchall()
+            targets = [_row_to_plan_target(t) for t in target_rows]
+            weeks.append(_row_to_plan_week(wrow, targets=targets))
+        return weeks
+
+    async def save_feeling(self, feeling: SubjectiveFeeling) -> SubjectiveFeeling:
+        """Persist a feeling. Assigns ``id`` on first save."""
+        now = feeling.created_at or datetime.now(tz=UTC)
+        updated_at = feeling.updated_at or now
+        if feeling.id is None:
+            cursor = await self._db.execute(
+                "INSERT INTO subjective_feelings (timestamp, energy, sleep_quality, "
+                "soreness, stress, motivation, note, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    _iso(feeling.timestamp),
+                    feeling.energy,
+                    feeling.sleep_quality,
+                    feeling.soreness,
+                    feeling.stress,
+                    feeling.motivation,
+                    feeling.note,
+                    _iso(now),
+                    _iso(updated_at),
+                ),
+            )
+            await self._db.commit()
+            assert cursor.lastrowid is not None
+            return SubjectiveFeeling(
+                id=cursor.lastrowid,
+                timestamp=feeling.timestamp,
+                energy=feeling.energy,
+                sleep_quality=feeling.sleep_quality,
+                soreness=feeling.soreness,
+                stress=feeling.stress,
+                motivation=feeling.motivation,
+                note=feeling.note,
+                created_at=now,
+                updated_at=updated_at,
+            )
+        await self._db.execute(
+            "UPDATE subjective_feelings SET timestamp = ?, energy = ?, sleep_quality = ?, "
+            "soreness = ?, stress = ?, motivation = ?, note = ?, created_at = ?, "
+            "updated_at = ? WHERE id = ?",
+            (
+                _iso(feeling.timestamp),
+                feeling.energy,
+                feeling.sleep_quality,
+                feeling.soreness,
+                feeling.stress,
+                feeling.motivation,
+                feeling.note,
+                _iso(feeling.created_at),
+                _iso(feeling.updated_at),
+                feeling.id,
+            ),
+        )
+        await self._db.commit()
+        return feeling
+
+    async def get_feeling(self, feeling_id: int) -> SubjectiveFeeling | None:
+        cursor = await self._db.execute(
+            "SELECT * FROM subjective_feelings WHERE id = ?", (feeling_id,)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_feeling(row)
+
+    async def list_feelings(
+        self,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[SubjectiveFeeling]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if start is not None:
+            clauses.append("timestamp >= ?")
+            params.append(_iso(start))
+        if end is not None:
+            clauses.append("timestamp <= ?")
+            params.append(_iso(end))
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.extend([int(limit), int(offset)])
+        cursor = await self._db.execute(
+            f"SELECT * FROM subjective_feelings {where} ORDER BY timestamp DESC, id "
+            f"LIMIT ? OFFSET ?",
+            params,
+        )
+        rows = await cursor.fetchall()
+        return [_row_to_feeling(r) for r in rows]
+
+    async def delete_feeling(self, feeling_id: int) -> None:
+        await self._db.execute("DELETE FROM subjective_feelings WHERE id = ?", (feeling_id,))
+        await self._db.commit()

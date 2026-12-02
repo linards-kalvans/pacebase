@@ -762,7 +762,107 @@ as the primary interface.
 
 Instead expose high-level capabilities.
 
-Example:
+## 9.1 Read tools (MVP, always available)
+
+The server factory ``create_server(query_service)`` registers eight
+read-only tools that serve normalized, computed data from the local
+SQLite store:
+
+| Tool | Purpose |
+|------|---------|
+| ``get_recent_activities(days, sport?)`` | Recent activities within an athlete-local window |
+| ``get_activity(activity_id, include_streams?)`` | Single activity detail, optionally with HR/pace streams (runs only) |
+| ``get_daily_wellness(start, end)`` | Daily wellness records in a date range |
+| ``get_training_summary(start, end)`` | 7-day and 28-day volume metrics |
+| ``get_recovery_status(date?)`` | Latest measurements, 28-day baselines, deviations, method |
+| ``get_trail_race_readiness(race_date, distance_m, elevation_gain_m)`` | Score, probability band, and training context for an upcoming trail race |
+| ``get_training_readiness(date?)`` | Combined recovery and training context for a target date |
+| ``assess_session_load(activity_type, distance_m?, duration_s?, elevation_gain_m?, planned_week_run_distance_m?)`` | Weekly projection and comparable prior activities |
+
+Every response includes ``schema_version`` (``"1.0"`` or ``"1.1"``
+for trail tools). Nullable fields are reported as ``null``. Recovery
+results contain measurements, baselines, deviations, and method only
+— never diagnosis, prescription, or medical advice.
+
+## 9.2 Planning tools (optional, gated by ``planning_service``)
+
+When the factory receives a ``planning_service`` argument
+(``create_server(query_service, planning_service)``), it registers
+fifteen additional planning tools organized into three groups:
+
+### Goals (5 tools)
+
+```
+create_goal(event, target_date, distance_m?, ascent_m?, status, gpx_xml?)
+update_goal(goal_id, event?, target_date?, distance_m?, ascent_m?, status?, gpx_xml?)
+delete_goal(goal_id)
+get_goal(goal_id, include_route?)
+list_goals(status?, limit?, offset?)
+```
+
+Goals represent athlete objectives (e.g. target races). The factory
+accepts optional GPX XML for route parsing (hard-capped at 25 MiB);
+parsed values override caller-supplied ``distance_m`` and ``ascent_m``.
+The raw GPX XML is never exposed in responses. ``get_goal`` with
+``include_route=true`` returns ``gpx_route_geojson`` for client
+rendering. Soft-deleted goals are hidden from ``list_goals``.
+Pagination ``limit`` is bounded to 1–100.
+
+### Plans (5 tools)
+
+```
+create_training_plan(title, description?, weeks, goal_ids)
+update_training_plan(plan_id, title, description?, weeks, goal_ids)
+delete_training_plan(plan_id)
+get_training_plan(plan_id)
+list_training_plans(limit?, offset?)
+```
+
+Plans represent intended training with a nested ``weeks`` structure.
+Each week carries a Monday-anchored ``week_start``, an ``outline``
+string, and zero or more ``targets`` (kind, distance, duration,
+ascent, description). ``update_training_plan`` replaces the entire
+nested structure atomically. Plans can be linked to goals via
+``goal_ids``. ``week_start`` is validated to be a Monday (weekday 0).
+
+### Feelings (5 tools)
+
+```
+record_subjective_feeling(energy, sleep_quality, soreness, stress, motivation, note?, timestamp?)
+update_subjective_feeling(feeling_id, energy?, sleep_quality?, soreness?, stress?, motivation?, note?, timestamp?)
+delete_subjective_feeling(feeling_id)
+get_subjective_feeling(feeling_id)
+list_subjective_feelings(start?, end?, limit?, offset?)
+```
+
+Feelings capture manual self-assessments on a 1–5 scale for energy,
+sleep quality, soreness, stress, and motivation. An optional ``note``
+free-text field and an optional ``timestamp`` (ISO-8601) are
+supported. Omitted ``timestamp`` defaults to the athlete-zone current
+time. ``list_subjective_feelings`` accepts an optional ISO-datetime
+window via ``start`` and ``end``.
+
+## 9.3 Response format
+
+All planning tools use ``schema_version: "1.0"``. List responses wrap
+as ``{"schema_version": "1.0", "<kind>": [...]}``. Compact responses
+strip raw ``gpx_xml`` and ``route`` fields.
+
+## 9.4 Error translation
+
+All tools translate domain ``ValueError`` and ``NotFoundError`` into
+a clear ``RuntimeError`` message — never database or traceback
+details. GPX parsing failures (``InvalidGpxError``, a ``ValueError``
+subclass) also surface as ``RuntimeError``.
+
+## 9.5 Architectural placement
+
+MCP is an adapter concern. It validates inputs, delegates once to its
+service, and serializes outputs. No SQL queries, no analytics
+calculations belong in MCP tools. The same service methods may be
+reused by other interfaces (REST, CLI, notebooks) without duplication.
+
+## 9.6 Example tools (reference)
 
 ```text
 get_recent_activities
@@ -806,7 +906,8 @@ analyse_running_efficiency
 analyse_training_consistency
 ```
 
-The tool responses should be structured, stable, documented, and small enough for efficient LLM consumption.
+The tool responses should be structured, stable, documented, and
+small enough for efficient LLM consumption.
 
 ---
 

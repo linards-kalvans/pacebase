@@ -10,6 +10,7 @@ from typing import Any
 from pacebase.adapters.intervals.mapper import map_activity, map_wellness
 from pacebase.application.sync_window import DateWindowPlanner, SyncDateWindow
 from pacebase.config import load_settings
+from pacebase.domain.activity_categories import is_running_activity_type
 from pacebase.domain.entities import (
     Activity,
     DailyWellness,
@@ -207,7 +208,7 @@ class SyncService:
                     if entity_type == "activity":
                         activity = map_activity(item, source="intervals")
                         valid_activities.append(activity)
-                        if activity.activity_type == "run":
+                        if is_running_activity_type(activity.activity_type):
                             streams = await self._source.run_streams(activity.external_id)
                             if streams is not None:
                                 streams_map[activity.external_id] = streams
