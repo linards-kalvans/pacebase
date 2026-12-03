@@ -22,9 +22,14 @@ from pacebase.adapters.intervals.client import IntervalsClient
 from pacebase.adapters.intervals.source import IntervalsAdapter
 from pacebase.adapters.sqlite.database import open_database, run_migrations
 from pacebase.adapters.sqlite.repositories import SQLiteRepository
+from pacebase.application.activity_feedback_service import ActivityFeedbackService
+from pacebase.application.coaching_context_service import CoachingContextService
+from pacebase.application.plan_adherence_service import PlanAdherenceService
 from pacebase.application.planning_service import PlanningService
 from pacebase.application.query_service import QueryService
+from pacebase.application.session_load_service import SessionLoadService
 from pacebase.application.sync_service import SyncService
+from pacebase.application.workout_matching_service import WorkoutMatchingService
 from pacebase.config import Settings, load_settings
 from pacebase.domain.errors import ConfigurationError
 
@@ -38,6 +43,11 @@ class Runtime:
     sync_service: SyncService
     query_service: QueryService
     planning_service: PlanningService | None = None
+    activity_feedback_service: ActivityFeedbackService | None = None
+    workout_matching_service: WorkoutMatchingService | None = None
+    plan_adherence_service: PlanAdherenceService | None = None
+    coaching_context_service: CoachingContextService | None = None
+    session_load_service: SessionLoadService | None = None
     mcp_server: Any = None
     _db_cm: Any = None
 
@@ -75,6 +85,11 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
         tz=cfg.timezone,
         progress_source=query_service,
     )
+    adherence_service = PlanAdherenceService(
+        planning_service=planning_service,
+        query_service=query_service,
+        tz=cfg.timezone,
+    )
 
     return Runtime(
         settings=cfg,
@@ -82,6 +97,24 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
         sync_service=sync_service,
         query_service=query_service,
         planning_service=planning_service,
+        activity_feedback_service=ActivityFeedbackService(repository=repository),
+        workout_matching_service=WorkoutMatchingService(
+            repository=repository,
+            planning_service=planning_service,
+            tz=cfg.timezone,
+        ),
+        plan_adherence_service=adherence_service,
+        coaching_context_service=CoachingContextService(
+            planning_service=planning_service,
+            query_service=query_service,
+            plan_adherence_service=adherence_service,
+            tz=cfg.timezone,
+        ),
+        session_load_service=SessionLoadService(
+            planning_service=planning_service,
+            query_service=query_service,
+            tz=cfg.timezone,
+        ),
         _db_cm=db_cm,
     )
 
@@ -243,9 +276,19 @@ def _run_serve(runtime_factory: RuntimeFactory | None) -> int:
             runtime = await build_runtime()
             query_service = runtime.query_service
             planning_service = runtime.planning_service
+            feedback_service = runtime.activity_feedback_service
+            matching_service = runtime.workout_matching_service
+            adherence_service = runtime.plan_adherence_service
+            coaching_service = runtime.coaching_context_service
+            session_load_service = runtime.session_load_service
         else:
             _repo, _sync, query_service = await _resolve_async(runtime_factory)
             planning_service = None
+            feedback_service = None
+            matching_service = None
+            adherence_service = None
+            coaching_service = None
+            session_load_service = None
         # Pass ``planning_service`` only when the (possibly monkeypatched)
         # ``create_server`` declares that parameter. Older 1-arg test
         # fakes must keep working without modification.
@@ -258,7 +301,21 @@ def _run_serve(runtime_factory: RuntimeFactory | None) -> int:
             _params = _inspect.signature(create_server).parameters
         except TypeError, ValueError:
             _params = {}
-        if "planning_service" in _params:
+        if "activity_feedback_service" in _params:
+            _params_kwargs: dict[str, Any] = {
+                "planning_service": planning_service,
+                "activity_feedback_service": feedback_service,
+            }
+            if "workout_matching_service" in _params:
+                _params_kwargs["workout_matching_service"] = matching_service
+            if "plan_adherence_service" in _params:
+                _params_kwargs["plan_adherence_service"] = adherence_service
+            if "coaching_context_service" in _params:
+                _params_kwargs["coaching_context_service"] = coaching_service
+            if "session_load_service" in _params:
+                _params_kwargs["session_load_service"] = session_load_service
+            server = create_server(query_service, **_params_kwargs)
+        elif "planning_service" in _params:
             server = create_server(query_service, cast(Any, planning_service))
         else:
             server = create_server(query_service)

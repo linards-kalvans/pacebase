@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from pacebase.domain.activity_categories import (
     CATEGORY_ORDER,
@@ -259,6 +260,43 @@ _GOAL_METRIC_CATEGORIES = {
 _COUNT_METRICS = frozenset({"run_session_count", "strength_session_count"})
 _MEASURABLE_GOAL_TYPES = frozenset({"volume", "consistency"})
 _PLAN_TARGET_KINDS = frozenset({"long_run", "speed", "strength"})
+_PLAN_STATUSES = frozenset({"draft", "active", "completed", "archived"})
+_WORKOUT_TYPES = frozenset(
+    {
+        "easy",
+        "recovery",
+        "long",
+        "intervals",
+        "threshold",
+        "hills",
+        "trail",
+        "race",
+        "strength",
+        "mobility",
+        "cross_training",
+        "rest",
+        "other",
+    }
+)
+_WORKOUT_PRIORITIES = frozenset({"low", "normal", "high"})
+_WORKOUT_STATUSES = frozenset({"planned", "completed", "modified", "skipped", "cancelled"})
+_LINK_METHODS = frozenset({"manual", "explicit", "suggested"})
+_COMPLETION_METHODS = frozenset({"linked_activity", "manual_untracked"})
+_INTENSITY_METHODS = frozenset(
+    {
+        "rpe",
+        "heart_rate_zone",
+        "pace_zone",
+        "power_zone",
+        "heart_rate",
+        "pace",
+        "power",
+    }
+)
+_ZONE_INTENSITY_METHODS = frozenset(
+    {"heart_rate_zone", "pace_zone", "power_zone", "heart_rate", "pace", "power"}
+)
+_RPE_SCALE_PATTERN = re.compile(r"^\s*(?P<low>\d+(?:\.\d+)?)\s*-\s*(?P<high>\d+(?:\.\d+)?)\s*$")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -424,19 +462,59 @@ class Goal:
 
 @dataclass(frozen=True, kw_only=True)
 class PlanTarget:
-    """A single prescribed session within a plan week."""
+    """A weekly target inside a plan week.
 
-    kind: str = ""
+    Legacy rows use one of the three original ``kind`` values and their
+    distance/duration/ascent measurements. Structured weekly objectives use
+    ``metric``/``unit`` and an explicit ``min_value``, ``max_value`` and/or
+    ``target_value``. The two shapes are mutually exclusive: a target is either
+    a legacy kind target or a structured objective, never ambiguous.
+    """
+
+    id: int | None = None
+    kind: str | None = None
     distance_m: float | None = None
     duration_s: int | None = None
     ascent_m: float | None = None
     description: str | None = None
+    metric: str | None = None
+    unit: str | None = None
+    min_value: float | None = None
+    max_value: float | None = None
+    target_value: float | None = None
 
     def __post_init__(self) -> None:
-        if self.kind not in _PLAN_TARGET_KINDS:
-            raise ValueError(
-                f"plan target kind must be one of {sorted(_PLAN_TARGET_KINDS)}, got {self.kind!r}"
-            )
+        if self.id is not None and (
+            isinstance(self.id, bool) or not isinstance(self.id, int) or self.id <= 0
+        ):
+            raise ValueError(f"plan target id must be a positive integer, got {self.id!r}")
+        if self.kind is not None:
+            if self.kind not in _PLAN_TARGET_KINDS:
+                raise ValueError(
+                    "plan target kind must be one of "
+                    f"{sorted(_PLAN_TARGET_KINDS)}, got {self.kind!r}"
+                )
+            if self.metric is not None:
+                raise ValueError("plan target cannot be both a legacy kind and a metric objective")
+        if self.metric is not None:
+            if self.metric not in _GOAL_METRICS:
+                raise ValueError(
+                    f"plan target metric must be one of {sorted(_GOAL_METRICS)}, "
+                    f"got {self.metric!r}"
+                )
+            if self.unit is None:
+                raise ValueError("unit is required when a plan target metric is set")
+            expected_unit = _GOAL_METRIC_UNITS[self.metric]
+            if self.unit != expected_unit:
+                raise ValueError(
+                    f"plan target metric {self.metric!r} requires unit "
+                    f"{expected_unit!r}, got {self.unit!r}"
+                )
+        elif self.unit is not None:
+            raise ValueError("plan target unit requires a metric")
+        if self.kind is None and self.metric is None:
+            raise ValueError("plan target requires a kind or a metric")
+
         if self.distance_m is not None and self.distance_m < 0:
             raise ValueError(f"distance_m must be non-negative, got {self.distance_m}")
         if self.duration_s is not None and self.duration_s <= 0:
@@ -444,14 +522,299 @@ class PlanTarget:
         if self.ascent_m is not None and self.ascent_m < 0:
             raise ValueError(f"ascent_m must be non-negative, got {self.ascent_m}")
 
+        values = {
+            "min_value": self.min_value,
+            "max_value": self.max_value,
+            "target_value": self.target_value,
+        }
+        if self.metric is None and any(v is not None for v in values.values()):
+            raise ValueError("min/max/target require a structured metric target")
+        if self.metric is not None and all(v is None for v in values.values()):
+            raise ValueError("structured plan target requires min, max or target")
+        for name, value in values.items():
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise TypeError(f"{name} must be a finite number or None")
+            if not math.isfinite(float(value)) or value < 0:
+                raise ValueError(f"{name} must be a finite non-negative number, got {value!r}")
+            if self.metric in _COUNT_METRICS and not float(value).is_integer():
+                raise ValueError(
+                    f"{name} must be a whole number for count metric {self.metric!r}, got {value!r}"
+                )
+        if (
+            self.min_value is not None
+            and self.max_value is not None
+            and self.min_value > self.max_value
+        ):
+            raise ValueError("min_value must be <= max_value")
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrainingBlock:
+    """An optional phase/purpose block within a training plan."""
+
+    id: int | None = None
+    plan_id: int | None = None
+    title: str = ""
+    phase: str | None = None
+    purpose: str | None = None
+    start_date: date | None = None
+    end_date: date | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.id is not None and (
+            isinstance(self.id, bool) or not isinstance(self.id, int) or self.id <= 0
+        ):
+            raise ValueError(f"training block id must be a positive integer, got {self.id!r}")
+        _require_text(self.title, "training block title")
+        _require_optional_text(self.phase, "training block phase")
+        _require_optional_text(self.purpose, "training block purpose")
+        _require_date(self.start_date, "training block start_date")
+        _require_date(self.end_date, "training block end_date")
+        assert self.start_date is not None and self.end_date is not None
+        if self.start_date > self.end_date:
+            raise ValueError("training block start_date must be <= end_date")
+
+
+@dataclass(frozen=True, kw_only=True)
+class PlannedWorkout:
+    """A scheduled or flexibly assigned session inside a plan week.
+
+    ``scheduled_date`` is an athlete-local calendar date. ``None`` means the
+    session is flexibly assigned to its week, and requires ``flexible=True``.
+    Missing targets stay ``None``; they are never defaulted to zero.
+    """
+
+    id: int | None = None
+    week_id: int | None = None
+    plan_id: int | None = None
+    week_start: date | None = None
+    scheduled_date: date | None = None
+    sport: str = ""
+    workout_type: str = ""
+    purpose: str | None = None
+    description: str | None = None
+    priority: str = "normal"
+    flexible: bool = False
+    status: str = "planned"
+    activity_source: str | None = None
+    external_activity_id: str | None = None
+    link_method: str | None = None
+    linked_at: datetime | None = None
+    completion_method: str | None = None
+    distance_min_m: float | None = None
+    distance_max_m: float | None = None
+    duration_min_s: int | None = None
+    duration_max_s: int | None = None
+    ascent_min_m: float | None = None
+    ascent_max_m: float | None = None
+    intensity_method: str | None = None
+    intensity_scale: str | None = None
+    intensity_unit: str | None = None
+    intensity_min: float | None = None
+    intensity_max: float | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.id is not None and (
+            isinstance(self.id, bool) or not isinstance(self.id, int) or self.id <= 0
+        ):
+            raise ValueError(f"planned workout id must be a positive integer, got {self.id!r}")
+        if self.week_id is not None and (
+            isinstance(self.week_id, bool) or not isinstance(self.week_id, int) or self.week_id <= 0
+        ):
+            raise ValueError(f"week_id must be a positive integer, got {self.week_id!r}")
+        if self.sport not in CATEGORY_ORDER:
+            raise ValueError(
+                f"workout sport must be one of {sorted(CATEGORY_ORDER)}, got {self.sport!r}"
+            )
+        if self.workout_type not in _WORKOUT_TYPES:
+            raise ValueError(
+                f"workout_type must be one of {sorted(_WORKOUT_TYPES)}, got {self.workout_type!r}"
+            )
+        if self.priority not in _WORKOUT_PRIORITIES:
+            raise ValueError(
+                f"workout priority must be one of {sorted(_WORKOUT_PRIORITIES)}, "
+                f"got {self.priority!r}"
+            )
+        if self.status not in _WORKOUT_STATUSES:
+            raise ValueError(
+                f"workout status must be one of {sorted(_WORKOUT_STATUSES)}, got {self.status!r}"
+            )
+        self._validate_activity_link()
+        if not isinstance(self.flexible, bool):
+            raise TypeError("workout flexible must be a boolean")
+        _require_optional_text(self.purpose, "workout purpose")
+        _require_optional_text(self.description, "workout description")
+        if self.scheduled_date is not None:
+            _require_date(self.scheduled_date, "workout scheduled_date")
+            if self.week_start is not None:
+                week_end = self.week_start + timedelta(days=6)
+                if not (self.week_start <= self.scheduled_date <= week_end):
+                    raise ValueError(
+                        f"scheduled_date {self.scheduled_date} must fall within its week "
+                        f"{self.week_start}..{week_end}"
+                    )
+        elif not self.flexible:
+            raise ValueError("an undated workout must be flexible")
+
+        self._validate_range("distance_min_m", "distance_max_m", integer=False)
+        self._validate_range("duration_min_s", "duration_max_s", integer=True)
+        self._validate_range("ascent_min_m", "ascent_max_m", integer=False)
+        self._validate_intensity()
+
+    def _validate_activity_link(self) -> None:
+        has_source = self.activity_source is not None
+        has_external = self.external_activity_id is not None
+        if has_source != has_external:
+            raise ValueError("activity_source and external_activity_id must be provided together")
+        if self.completion_method is not None and (
+            self.completion_method not in _COMPLETION_METHODS
+        ):
+            raise ValueError(
+                f"completion_method must be one of {sorted(_COMPLETION_METHODS)}, "
+                f"got {self.completion_method!r}"
+            )
+        if self.linked_at is not None and self.linked_at.tzinfo is None:
+            raise ValueError("workout linked_at must be timezone-aware")
+        if not has_source:
+            if self.link_method is not None or self.linked_at is not None:
+                raise ValueError(
+                    "link_method/linked_at require activity_source and external_activity_id"
+                )
+            if self.completion_method == "linked_activity":
+                raise ValueError("linked_activity completion requires a linked activity")
+            if self.completion_method == "manual_untracked" and self.status not in {
+                "completed",
+                "modified",
+            }:
+                raise ValueError(
+                    "manual_untracked completion requires completed or modified status"
+                )
+            return
+
+        _require_text(self.activity_source, "workout activity_source")
+        _require_text(self.external_activity_id, "workout external_activity_id")
+        if self.link_method is None or self.link_method not in _LINK_METHODS:
+            raise ValueError(
+                f"workout link_method must be one of {sorted(_LINK_METHODS)}, "
+                f"got {self.link_method!r}"
+            )
+        if self.linked_at is None:
+            raise ValueError("a linked workout requires linked_at")
+        if self.link_method == "suggested":
+            if self.status != "planned":
+                raise ValueError(
+                    "a suggested activity link must not change workout state; "
+                    "status must remain 'planned'"
+                )
+            if self.completion_method is not None:
+                raise ValueError("a suggested activity link must not declare a completion method")
+            return
+        if self.status not in {"completed", "modified"}:
+            raise ValueError("a linked workout must be completed or modified")
+        if self.completion_method != "linked_activity":
+            raise ValueError("a linked workout requires completion_method='linked_activity'")
+
+    def _validate_range(self, min_name: str, max_name: str, *, integer: bool) -> None:
+        low = getattr(self, min_name)
+        high = getattr(self, max_name)
+        for name, value in ((min_name, low), (max_name, high)):
+            if value is None:
+                continue
+            if integer:
+                if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                    raise ValueError(f"{name} must be a positive integer, got {value!r}")
+            else:
+                if isinstance(value, bool) or not isinstance(value, int | float):
+                    raise TypeError(f"{name} must be a finite number or None")
+                if not math.isfinite(float(value)) or value < 0:
+                    raise ValueError(f"{name} must be finite and non-negative, got {value!r}")
+        if low is not None and high is not None and low > high:
+            raise ValueError(f"{min_name} must be <= {max_name}")
+
+    def _validate_intensity(self) -> None:
+        values = (
+            self.intensity_scale,
+            self.intensity_unit,
+            self.intensity_min,
+            self.intensity_max,
+        )
+        if self.intensity_method is None:
+            if any(v is not None for v in values):
+                raise ValueError("intensity scale/unit/range require an intensity method")
+            return
+        if self.intensity_method not in _INTENSITY_METHODS:
+            raise ValueError(
+                f"intensity_method must be one of {sorted(_INTENSITY_METHODS)}, "
+                f"got {self.intensity_method!r}"
+            )
+        for name in ("intensity_min", "intensity_max"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise TypeError(f"{name} must be a finite number or None")
+            if not math.isfinite(float(value)) or value < 0:
+                raise ValueError(f"{name} must be finite and non-negative, got {value!r}")
+        if (
+            self.intensity_min is not None
+            and self.intensity_max is not None
+            and self.intensity_min > self.intensity_max
+        ):
+            raise ValueError("intensity_min must be <= intensity_max")
+        if self.intensity_min is None and self.intensity_max is None:
+            raise ValueError("intensity target requires intensity_min and/or intensity_max")
+
+        if self.intensity_method == "rpe":
+            if not self.intensity_scale:
+                raise ValueError("RPE intensity requires an explicit scale such as '0-10'")
+            match = _RPE_SCALE_PATTERN.match(self.intensity_scale)
+            if match is None:
+                raise ValueError(
+                    "RPE intensity scale must be a numeric range such as '0-10', "
+                    f"got {self.intensity_scale!r}"
+                )
+            low = float(match.group("low"))
+            high = float(match.group("high"))
+            if low > high:
+                raise ValueError("RPE scale low bound must be <= high bound")
+            for name in ("intensity_min", "intensity_max"):
+                value = getattr(self, name)
+                if value is not None and not (low <= value <= high):
+                    raise ValueError(
+                        f"{name}={value} is outside the explicit RPE scale {self.intensity_scale!r}"
+                    )
+        else:
+            assert self.intensity_method in _ZONE_INTENSITY_METHODS
+            if not self.intensity_unit and not self.intensity_scale:
+                raise ValueError(
+                    "zone intensity requires an explicit scale or unit/reference "
+                    "(for example 'Z2' or 'bpm')"
+                )
+
 
 @dataclass(frozen=True, kw_only=True)
 class PlanWeek:
-    """A single Monday-anchored week in a training plan."""
+    """A single Monday-anchored week in a training plan.
 
+    ``block_index`` is an input-only field used when a payload creates new
+    blocks in the same request. Persisted weeks carry ``block_id`` instead.
+    """
+
+    id: int | None = None
     week_start: date | None = None
+    block_id: int | None = None
+    block_index: int | None = None
+    purpose: str | None = None
     outline: str | None = None
+    recovery_week: bool | None = None
     targets: list[PlanTarget] = field(default_factory=list)
+    workouts: list[PlannedWorkout] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.week_start is None:
@@ -459,14 +822,42 @@ class PlanWeek:
         # Monday == 0 in weekday() (Mon=0, Sun=6)
         if self.week_start.weekday() != 0:
             raise ValueError(f"week_start must be a Monday, got {self.week_start.isoformat()}")
+        if self.id is not None and (
+            isinstance(self.id, bool) or not isinstance(self.id, int) or self.id <= 0
+        ):
+            raise ValueError(f"plan week id must be a positive integer, got {self.id!r}")
+        if self.block_id is not None and (
+            isinstance(self.block_id, bool)
+            or not isinstance(self.block_id, int)
+            or self.block_id <= 0
+        ):
+            raise ValueError(f"block_id must be a positive integer, got {self.block_id!r}")
+        if self.block_index is not None:
+            if isinstance(self.block_index, bool) or not isinstance(self.block_index, int):
+                raise TypeError(f"block_index must be an integer, got {self.block_index!r}")
+            if self.block_index < 0:
+                raise ValueError(f"block_index must be non-negative, got {self.block_index}")
+        if self.block_id is not None and self.block_index is not None:
+            raise ValueError("plan week cannot set both block_id and block_index")
+        _require_optional_text(self.purpose, "plan week purpose")
+        if self.recovery_week is not None and not isinstance(self.recovery_week, bool):
+            raise TypeError("recovery_week must be a boolean or None")
+        for target in self.targets:
+            if not isinstance(target, PlanTarget):
+                raise TypeError("targets must contain PlanTarget values")
+        for workout in self.workouts:
+            if not isinstance(workout, PlannedWorkout):
+                raise TypeError("workouts must contain PlannedWorkout values")
 
 
 @dataclass(frozen=True, kw_only=True)
 class TrainingPlan:
     """A multi-week training plan with optional goal links.
 
-    Plans use hard delete — there is no ``deleted_at`` field. Update
-    replaces the full nested structure (weeks, targets, links) atomically.
+    Plans use hard delete — there is no ``deleted_at`` field. Legacy plans keep
+    ``status=None`` and ``structure_version=1``. Plans created through the v2
+    planning surface use ``structure_version=2`` and an explicit lifecycle
+    status. Legacy full-replacement updates must not touch v2 plans.
     """
 
     id: int | None = None
@@ -476,8 +867,35 @@ class TrainingPlan:
     goal_ids: list[int] = field(default_factory=list)
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    status: str | None = None
+    version: int = 0
+    structure_version: int = 1
+    blocks: list[TrainingBlock] = field(default_factory=list)
+    audited: bool = False
+    current_revision: int = 0
 
     def __post_init__(self) -> None:
+        if self.status is not None and self.status not in _PLAN_STATUSES:
+            raise ValueError(
+                f"plan status must be one of {sorted(_PLAN_STATUSES)}, got {self.status!r}"
+            )
+        if isinstance(self.version, bool) or not isinstance(self.version, int):
+            raise TypeError("plan version must be an integer")
+        if self.version < 0:
+            raise ValueError("plan version must be non-negative")
+        if isinstance(self.structure_version, bool) or not isinstance(self.structure_version, int):
+            raise TypeError("plan structure_version must be an integer")
+        if self.structure_version not in {1, 2}:
+            raise ValueError(f"plan structure_version must be 1 or 2, got {self.structure_version}")
+        if not isinstance(self.audited, bool):
+            raise TypeError("plan audited must be a boolean")
+        if isinstance(self.current_revision, bool) or not isinstance(self.current_revision, int):
+            raise TypeError("plan current_revision must be an integer")
+        if self.current_revision < 0:
+            raise ValueError("plan current_revision must be non-negative")
+        for block in self.blocks:
+            if not isinstance(block, TrainingBlock):
+                raise TypeError("blocks must contain TrainingBlock values")
         seen: set[date] = set()
         for week in self.weeks:
             if week.week_start is None:
@@ -487,6 +905,63 @@ class TrainingPlan:
                     f"duplicate week_start {week.week_start.isoformat()} in training plan"
                 )
             seen.add(week.week_start)
+
+
+@dataclass(frozen=True, kw_only=True)
+class PlanRevision:
+    """An immutable audited revision of a training plan.
+
+    ``revision`` is a per-plan, monotonically increasing audit sequence number;
+    ``base_version`` and ``version`` are the plan's optimistic-concurrency
+    versions before and after the change. ``snapshot`` is the complete plan
+    state after the revision (``None`` for compact list rows) and ``diff``
+    preserves the before/after shape of every changed entity.
+    """
+
+    id: int | None = None
+    plan_id: int = 0
+    revision: int = 0
+    base_version: int = 0
+    version: int = 0
+    reason: str = ""
+    actor: str | None = None
+    source: str | None = None
+    created_at: datetime | None = None
+    idempotency_key: str | None = None
+    request_fingerprint: str | None = None
+    snapshot: dict[str, object] | None = None
+    diff: dict[str, object] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+    idempotent_replay: bool = False
+
+    def __post_init__(self) -> None:
+        if self.id is not None and (
+            isinstance(self.id, bool) or not isinstance(self.id, int) or self.id <= 0
+        ):
+            raise ValueError(f"plan revision id must be a positive integer, got {self.id!r}")
+        for name in ("plan_id", "revision"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        for name in ("base_version", "version"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(f"{name} must be a non-negative integer, got {value!r}")
+        if self.version < self.base_version:
+            raise ValueError("revision version must be >= base_version")
+        _require_text(self.reason, "plan revision reason")
+        _require_optional_text(self.actor, "plan revision actor")
+        _require_optional_text(self.source, "plan revision source")
+        if self.idempotency_key is not None:
+            _require_text(self.idempotency_key, "plan revision idempotency_key")
+        if self.created_at is not None and self.created_at.tzinfo is None:
+            raise ValueError("plan revision created_at must be timezone-aware")
+        if not isinstance(self.warnings, list) or any(
+            not isinstance(item, str) for item in self.warnings
+        ):
+            raise TypeError("plan revision warnings must be a list of strings")
+        if not isinstance(self.idempotent_replay, bool):
+            raise TypeError("plan revision idempotent_replay must be a boolean")
 
 
 @dataclass(frozen=True, kw_only=True)

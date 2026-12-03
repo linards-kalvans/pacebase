@@ -6,8 +6,9 @@ data-quality and evidence-only trail-readiness reads, and four
 calendar-history reads. When a planning service is provided, the
 factory additionally registers the 15 legacy planning tools (5 goals +
 5 plans + 5 feelings), 6 durable-athlete-state tools, 5 versioned
-typed-goal tools and 2 versioned partial-feedback tools, so the combined
-server exposes 43 tools.
+typed-goal tools, 2 versioned partial-feedback tools and 8 versioned
+v2 plan-lifecycle tools and 4 auditable-revision tools, so the combined
+server exposes 55 tools.
 
 Tool errors translate domain validation and not-found into a clear
 ``RuntimeError`` message — never database or traceback details.
@@ -16,7 +17,7 @@ Tool errors translate domain validation and not-found into a clear
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Protocol
 
 from fastmcp import FastMCP
@@ -56,9 +57,11 @@ from pacebase.domain.entities import (
     DatasetCoverage,
     DatasetSyncAttempt,
     Goal,
+    PlannedWorkout,
     PlanTarget,
     PlanWeek,
     SubjectiveFeeling,
+    TrainingBlock,
     TrainingConstraint,
     TrainingPlan,
 )
@@ -119,6 +122,18 @@ PLANNING_TOOL_NAMES: frozenset[str] = frozenset(
         "list_training_constraints",
         "update_training_constraint",
         "archive_training_constraint",
+        "create_training_plan_v2",
+        "get_training_plan_v2",
+        "list_training_plans_v2",
+        "update_training_plan_v2",
+        "activate_training_plan",
+        "archive_training_plan",
+        "get_active_training_plan",
+        "get_planned_workouts",
+        "validate_plan_revision",
+        "revise_training_plan",
+        "list_plan_revisions",
+        "get_plan_revision",
     }
 )
 
@@ -127,6 +142,12 @@ GOAL_V2_SCHEMA_VERSION = "2.0"
 GOAL_PROGRESS_SCHEMA_VERSION = "1.0"
 COACHING_CONFIG_SCHEMA_VERSION = "1.0"
 SUBJECTIVE_FEEDBACK_V2_SCHEMA_VERSION = "2.0"
+PLAN_V2_SCHEMA_VERSION = "2.0"
+PLAN_REVISION_SCHEMA_VERSION = "1.0"
+ACTIVITY_FEEDBACK_SCHEMA_VERSION = "1.0"
+WORKOUT_MATCH_SCHEMA_VERSION = "1.0"
+PLAN_ADHERENCE_SCHEMA_VERSION = "1.0"
+COACHING_CONTEXT_SCHEMA_VERSION = "1.0"
 
 
 class _PlanningServiceLike(Protocol):
@@ -219,13 +240,92 @@ class _PlanningServiceLike(Protocol):
         description: str | None,
         weeks: list[Any],
         goal_ids: Sequence[int],
+        expected_version: int | None = None,
     ) -> Any: ...
 
-    async def delete_training_plan(self, plan_id: int) -> Any: ...
+    async def delete_training_plan(
+        self, plan_id: int, *, expected_version: int | None = None
+    ) -> Any: ...
 
     async def get_training_plan(self, plan_id: int) -> Any: ...
 
     async def list_training_plans(self, *, limit: int = 50, offset: int = 0) -> Any: ...
+
+    async def create_training_plan_v2(
+        self,
+        *,
+        title: str,
+        description: str | None = None,
+        goal_ids: Sequence[int] = (),
+        blocks: Sequence[dict[str, object]] = (),
+        weeks: Sequence[dict[str, object]] = (),
+    ) -> Any: ...
+
+    async def update_training_plan_v2(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        patch: dict[str, object],
+    ) -> Any: ...
+
+    async def get_training_plan_v2(self, plan_id: int) -> Any: ...
+
+    async def list_training_plans_v2(
+        self, *, status: str | None = None, limit: int = 50, offset: int = 0
+    ) -> Any: ...
+
+    async def activate_training_plan(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        replace_active: bool = False,
+    ) -> Any: ...
+
+    async def archive_training_plan(self, plan_id: int, *, expected_version: int) -> Any: ...
+
+    async def get_active_training_plan(
+        self, *, as_of: date | None = None, include_weeks: bool = False
+    ) -> Any: ...
+
+    def local_today(self) -> date: ...
+
+    async def get_planned_workouts(
+        self,
+        *,
+        start: date,
+        end: date,
+        plan_id: int | None = None,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> Any: ...
+
+    async def validate_plan_revision(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        changes: dict[str, object] | list[dict[str, object]],
+    ) -> Any: ...
+
+    async def revise_training_plan(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        changes: dict[str, object] | list[dict[str, object]],
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any: ...
+
+    async def list_plan_revisions(
+        self, plan_id: int, *, limit: int = 50, offset: int = 0
+    ) -> Any: ...
+
+    async def get_plan_revision(self, plan_id: int, revision: int) -> Any: ...
 
     async def record_subjective_feeling(
         self,
@@ -314,6 +414,140 @@ class _PlanningServiceLike(Protocol):
         constraint_id: int,
         *,
         expected_version: int | None = None,
+    ) -> Any: ...
+
+
+class _ActivityFeedbackServiceLike(Protocol):
+    """Protocol matching ``ActivityFeedbackService`` and test fakes."""
+
+    async def record_activity_feedback(
+        self,
+        *,
+        activity_source: str | None = None,
+        external_activity_id: str | None = None,
+        planned_workout_id: int | None = None,
+        untracked: bool = False,
+        session_rpe: int | None = None,
+        perceived_difficulty: int | None = None,
+        enjoyment: int | None = None,
+        discomfort_notes: str | None = None,
+        notes: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any: ...
+
+    async def update_activity_feedback(
+        self,
+        feedback_id: int,
+        *,
+        patch: dict[str, object],
+    ) -> Any: ...
+
+    async def get_activity_feedback(self, feedback_id: int) -> Any: ...
+
+    async def list_activity_feedback(
+        self,
+        *,
+        activity_source: str | None = None,
+        external_activity_id: str | None = None,
+        planned_workout_id: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Any: ...
+
+
+class _WorkoutMatchingServiceLike(Protocol):
+    """Protocol matching ``WorkoutMatchingService`` and test fakes."""
+
+    async def find_workout_activity_matches(
+        self,
+        *,
+        start: date,
+        end: date,
+        plan_id: int | None = None,
+        limit: int = 200,
+    ) -> Any: ...
+
+    async def link_workout_activity(
+        self,
+        workout_id: int,
+        *,
+        activity_source: str,
+        external_activity_id: str,
+        expected_version: int,
+        reason: str | None = None,
+        link_method: str = "explicit",
+        status: str = "completed",
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any: ...
+
+    async def unlink_workout_activity(
+        self,
+        workout_id: int,
+        *,
+        expected_version: int,
+        reason: str | None = None,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any: ...
+
+    async def update_workout_status(
+        self,
+        workout_id: int,
+        *,
+        status: str,
+        expected_version: int,
+        reason: str | None = None,
+        untracked: bool = False,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any: ...
+
+
+class _PlanAdherenceServiceLike(Protocol):
+    """Protocol matching ``PlanAdherenceService`` and test fakes."""
+
+    async def get_plan_adherence(
+        self,
+        plan_id: int,
+        *,
+        start: date,
+        end: date,
+        revision: int | None = None,
+        as_of: date | None = None,
+    ) -> Any: ...
+
+
+class _CoachingContextServiceLike(Protocol):
+    """Protocol matching ``CoachingContextService`` and test fakes."""
+
+    async def get_coaching_context(
+        self,
+        *,
+        target_date: date | None = None,
+        scope: str = "daily",
+        goal_id: int | None = None,
+    ) -> Any: ...
+
+
+class _SessionLoadServiceLike(Protocol):
+    """Protocol matching ``SessionLoadService`` and test fakes."""
+
+    async def assess_session_load_v2(
+        self,
+        *,
+        activity_type: str | None = None,
+        distance_m: float | None = None,
+        duration_s: int | None = None,
+        elevation_gain_m: float | None = None,
+        scenario_date: date | None = None,
+        planned_workout_id: int | None = None,
+        intensity: object = None,
+        purpose: str | None = None,
+        include_remaining_planned: bool = True,
     ) -> Any: ...
 
 
@@ -918,6 +1152,250 @@ def _serialize_plan(result: Any) -> dict[str, object]:
     return payload
 
 
+def _serialize_plan_target_v2(target: PlanTarget) -> dict[str, object]:
+    return {
+        "id": target.id,
+        "kind": target.kind,
+        "distance_m": target.distance_m,
+        "duration_s": target.duration_s,
+        "ascent_m": target.ascent_m,
+        "description": target.description,
+        "metric": target.metric,
+        "unit": target.unit,
+        "min": target.min_value,
+        "max": target.max_value,
+        "target": target.target_value,
+    }
+
+
+def _serialize_workout(workout: PlannedWorkout) -> dict[str, object]:
+    intensity: dict[str, object] | None = None
+    if workout.intensity_method is not None:
+        intensity = {
+            "method": workout.intensity_method,
+            "scale": workout.intensity_scale,
+            "unit": workout.intensity_unit,
+            "min": workout.intensity_min,
+            "max": workout.intensity_max,
+        }
+    return {
+        "id": workout.id,
+        "week_id": workout.week_id,
+        "plan_id": workout.plan_id,
+        "week_start": _iso_date(workout.week_start),
+        "scheduled_date": _iso_date(workout.scheduled_date),
+        "sport": workout.sport,
+        "workout_type": workout.workout_type,
+        "purpose": workout.purpose,
+        "description": workout.description,
+        "priority": workout.priority,
+        "flexible": workout.flexible,
+        "status": workout.status,
+        "activity_source": workout.activity_source,
+        "external_activity_id": workout.external_activity_id,
+        "link_method": workout.link_method,
+        "linked_at": _iso_datetime(workout.linked_at),
+        "completion_method": workout.completion_method,
+        "distance_min_m": workout.distance_min_m,
+        "distance_max_m": workout.distance_max_m,
+        "duration_min_s": workout.duration_min_s,
+        "duration_max_s": workout.duration_max_s,
+        "ascent_min_m": workout.ascent_min_m,
+        "ascent_max_m": workout.ascent_max_m,
+        "intensity": intensity,
+        "created_at": _iso_datetime(workout.created_at),
+        "updated_at": _iso_datetime(workout.updated_at),
+    }
+
+
+def _serialize_workout_match_candidate(candidate: Any) -> dict[str, object]:
+    workout = candidate.workout
+    activity = candidate.activity
+    evidence = candidate.evidence
+    return {
+        "workout": {
+            "id": workout.id,
+            "plan_id": workout.plan_id,
+            "week_id": workout.week_id,
+            "week_start": _iso_date(workout.week_start),
+            "scheduled_date": _iso_date(workout.scheduled_date),
+            "sport": workout.sport,
+            "workout_type": workout.workout_type,
+            "status": workout.status,
+            "duration_min_s": workout.duration_min_s,
+            "duration_max_s": workout.duration_max_s,
+            "distance_min_m": workout.distance_min_m,
+            "distance_max_m": workout.distance_max_m,
+            "activity_source": workout.activity_source,
+            "external_activity_id": workout.external_activity_id,
+        },
+        "activity": {
+            "source": activity.source,
+            "external_activity_id": activity.external_id,
+            "activity_type": activity.activity_type,
+            "category": activity.category,
+            "start_time": _iso_datetime(activity.start_time),
+            "local_date": _iso_date(evidence.activity_local_date),
+            "duration_s": activity.duration,
+            "distance_m": activity.distance,
+            "elevation_gain_m": activity.elevation_gain,
+        },
+        "evidence": {
+            "same_local_day": evidence.same_local_day,
+            "local_date_delta_days": evidence.local_date_delta_days,
+            "within_assigned_week": evidence.within_assigned_week,
+            "category_match": evidence.category_match,
+            "duration_within_target": evidence.duration_within_target,
+            "duration_delta_s": evidence.duration_delta_s,
+            "distance_within_target": evidence.distance_within_target,
+            "distance_delta_m": evidence.distance_delta_m,
+            "activity_linked_workout_id": evidence.activity_linked_workout_id,
+            "activity_linked_plan_id": evidence.activity_linked_plan_id,
+            "available_for_link": evidence.available_for_link,
+            "codes": list(evidence.evidence),
+        },
+    }
+
+
+def _serialize_workout_transition(result: Any) -> dict[str, object]:
+    return {
+        "schema_version": WORKOUT_MATCH_SCHEMA_VERSION,
+        "plan_id": result.plan.id,
+        "plan_version": result.plan.version,
+        "workout": _serialize_workout(result.workout),
+        "revision": _serialize_plan_revision(result.revision, include_snapshot=False),
+        "diff": result.revision.diff,
+        "warnings": list(result.warnings),
+        "idempotent_replay": result.idempotent_replay,
+    }
+
+
+def _serialize_plan_adherence(result: Any) -> dict[str, object]:
+    payload = dict(result.payload)
+    return {"schema_version": PLAN_ADHERENCE_SCHEMA_VERSION, **payload}
+
+
+def _serialize_plan_block(block: TrainingBlock) -> dict[str, object]:
+    return {
+        "id": block.id,
+        "title": block.title,
+        "phase": block.phase,
+        "purpose": block.purpose,
+        "start_date": _iso_date(block.start_date),
+        "end_date": _iso_date(block.end_date),
+        "created_at": _iso_datetime(block.created_at),
+        "updated_at": _iso_datetime(block.updated_at),
+    }
+
+
+def _serialize_plan_week_v2(week: PlanWeek) -> dict[str, object]:
+    return {
+        "id": week.id,
+        "week_start": _iso_date(week.week_start),
+        "block_id": week.block_id,
+        "purpose": week.purpose,
+        "outline": week.outline,
+        "recovery_week": week.recovery_week,
+        "targets": [_serialize_plan_target_v2(target) for target in week.targets],
+        "workouts": [_serialize_workout(workout) for workout in week.workouts],
+    }
+
+
+def _serialize_plan_v2(plan: TrainingPlan, *, weeks_limit: int | None = None) -> dict[str, object]:
+    weeks = plan.weeks if weeks_limit is None else plan.weeks[:weeks_limit]
+    return {
+        "schema_version": PLAN_V2_SCHEMA_VERSION,
+        "id": plan.id,
+        "title": plan.title,
+        "description": plan.description,
+        "status": plan.status,
+        "version": plan.version,
+        "structure_version": plan.structure_version,
+        "audited": plan.audited,
+        "current_revision": plan.current_revision,
+        "blocks": [_serialize_plan_block(block) for block in plan.blocks],
+        "weeks": [_serialize_plan_week_v2(week) for week in weeks],
+        "goal_ids": list(plan.goal_ids),
+        "created_at": _iso_datetime(plan.created_at),
+        "updated_at": _iso_datetime(plan.updated_at),
+    }
+
+
+def _serialize_plan_summary_v2(plan: TrainingPlan) -> dict[str, object]:
+    return {
+        "schema_version": PLAN_V2_SCHEMA_VERSION,
+        "id": plan.id,
+        "title": plan.title,
+        "description": plan.description,
+        "status": plan.status,
+        "version": plan.version,
+        "structure_version": plan.structure_version,
+        "audited": plan.audited,
+        "current_revision": plan.current_revision,
+        "block_count": len(plan.blocks),
+        "week_count": len(plan.weeks),
+        "workout_count": sum(len(week.workouts) for week in plan.weeks),
+        "created_at": _iso_datetime(plan.created_at),
+        "updated_at": _iso_datetime(plan.updated_at),
+    }
+
+
+def _plan_v2_warnings(plan: TrainingPlan) -> list[str]:
+    warnings: list[str] = []
+    if not plan.weeks:
+        warnings.append("plan_has_no_weeks")
+    if plan.status is None:
+        warnings.append("legacy_plan_has_no_lifecycle_status")
+    return warnings
+
+
+def _serialize_plan_revision(revision: Any, *, include_snapshot: bool) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "schema_version": PLAN_REVISION_SCHEMA_VERSION,
+        "id": revision.id,
+        "plan_id": revision.plan_id,
+        "revision": revision.revision,
+        "base_version": revision.base_version,
+        "version": revision.version,
+        "reason": revision.reason,
+        "actor": revision.actor,
+        "source": revision.source,
+        "created_at": _iso_datetime(revision.created_at),
+        "idempotency_key": revision.idempotency_key,
+        "diff": revision.diff,
+        "warnings": list(revision.warnings),
+    }
+    if include_snapshot:
+        payload["snapshot"] = revision.snapshot
+    return payload
+
+
+def _serialize_plan_revision_validation(result: Any) -> dict[str, object]:
+    return {
+        "schema_version": PLAN_REVISION_SCHEMA_VERSION,
+        "plan_id": result.plan_id,
+        "expected_version": result.expected_version,
+        "current_version": result.current_version,
+        "valid": result.valid,
+        "errors": list(result.errors),
+        "warnings": list(result.warnings),
+        "operations": list(result.operations),
+        "diff": result.diff,
+        "proposed_version": (result.current_version + 1 if result.valid else None),
+    }
+
+
+def _serialize_plan_revision_result(result: Any) -> dict[str, object]:
+    return {
+        "schema_version": PLAN_REVISION_SCHEMA_VERSION,
+        "plan": _serialize_plan_v2(result.plan),
+        "revision": _serialize_plan_revision(result.revision, include_snapshot=False),
+        "diff": result.revision.diff,
+        "warnings": list(result.warnings),
+        "idempotent_replay": result.idempotent_replay,
+    }
+
+
 def _serialize_feeling(
     result: Any,
     *,
@@ -941,6 +1419,30 @@ def _serialize_feeling(
         payload["timestamp"] = ts.isoformat()
     payload["schema_version"] = schema_version
     return payload
+
+
+def _serialize_activity_feedback(result: Any) -> dict[str, object]:
+    """Serialize a feedback read model without merging provider exertion."""
+    feedback = result.feedback
+    return {
+        "schema_version": ACTIVITY_FEEDBACK_SCHEMA_VERSION,
+        "id": feedback.id,
+        "activity_source": feedback.activity_source,
+        "external_activity_id": feedback.external_activity_id,
+        "planned_workout_id": feedback.planned_workout_id,
+        "planned_workout_found": result.planned_workout_found,
+        "recorded_activity_found": result.recorded_activity_found,
+        "untracked": feedback.is_untracked,
+        "session_rpe": feedback.session_rpe,
+        "rpe_scale": "0-10",
+        "perceived_difficulty": feedback.perceived_difficulty,
+        "enjoyment": feedback.enjoyment,
+        "discomfort_notes": feedback.discomfort_notes,
+        "provider_perceived_effort": result.provider_perceived_effort,
+        "notes": feedback.notes,
+        "created_at": _iso_datetime(feedback.created_at),
+        "updated_at": _iso_datetime(feedback.updated_at),
+    }
 
 
 def _serialize_zone(zone: Any) -> dict[str, object]:
@@ -1849,30 +2351,46 @@ def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLik
         description: str | None,
         weeks: list[dict[str, object]],
         goal_ids: list[int],
+        expected_version: int | None = None,
     ) -> dict[str, object]:
-        """Replace a plan's nested structure. Missing plan or soft-deleted goal → error."""
+        """Replace a legacy plan's nested structure. Missing plan → error.
+
+        ``expected_version`` is optional for legacy compatibility but guards
+        against concurrent writes when supplied.
+        """
         try:
             plan_weeks = _coerce_plan_weeks(weeks)
         except (KeyError, ValueError, NotFoundError) as exc:
             raise _server_error(str(exc)) from exc
+        kwargs: dict[str, object] = {
+            "plan_id": plan_id,
+            "title": title,
+            "description": description,
+            "weeks": plan_weeks,
+            "goal_ids": goal_ids,
+        }
+        if expected_version is not None:
+            kwargs["expected_version"] = expected_version
         try:
-            result = await planning_service.update_training_plan(
-                plan_id,
-                title=title,
-                description=description,
-                weeks=plan_weeks,
-                goal_ids=goal_ids,
-            )
-        except (ValueError, NotFoundError) as exc:
+            result = await planning_service.update_training_plan(**kwargs)  # type: ignore[arg-type]
+        except (ValueError, NotFoundError, ConflictError) as exc:
             raise _server_error(str(exc)) from exc
         return _serialize_plan(result)
 
     @mcp.tool
-    async def delete_training_plan(plan_id: int) -> dict[str, object]:
-        """Hard-delete a training plan. Returns ``{"id": X, "deleted": True}``."""
+    async def delete_training_plan(
+        plan_id: int,
+        expected_version: int | None = None,
+    ) -> dict[str, object]:
+        """Hard-delete a legacy plan. Optional ``expected_version`` guards races."""
         try:
-            await planning_service.delete_training_plan(plan_id)
-        except (ValueError, NotFoundError) as exc:
+            if expected_version is None:
+                await planning_service.delete_training_plan(plan_id)
+            else:
+                await planning_service.delete_training_plan(
+                    plan_id, expected_version=expected_version
+                )
+        except (ValueError, NotFoundError, ConflictError) as exc:
             raise _server_error(str(exc)) from exc
         return {"id": plan_id, "deleted": True}
 
@@ -1904,6 +2422,303 @@ def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLik
             return _wrap_list("plans", items)
         items = [_serialize_plan(p) for p in result]
         return _wrap_list("plans", items)
+
+    @mcp.tool
+    async def create_training_plan_v2(
+        title: str,
+        description: str | None = None,
+        goal_ids: list[int] | None = None,
+        blocks: list[dict[str, object]] | None = None,
+        weeks: list[dict[str, object]] | None = None,
+    ) -> dict[str, object]:
+        """Create a draft plan with blocks, structured weeks and planned workouts.
+
+        Creation and activation are separate. Multiple workouts per day and
+        flexible/undated weekly workouts are supported. The response includes
+        stable ids, ``version`` and warnings. Missing targets stay null.
+        """
+        try:
+            plan = await planning_service.create_training_plan_v2(
+                title=title,
+                description=description,
+                goal_ids=goal_ids or [],
+                blocks=blocks or [],
+                weeks=weeks or [],
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        payload = _serialize_plan_v2(plan)
+        payload["warnings"] = _plan_v2_warnings(plan)
+        return payload
+
+    @mcp.tool
+    async def get_training_plan_v2(plan_id: int) -> dict[str, object]:
+        """Fetch a plan with its v2 blocks, weeks, objectives and workouts."""
+        try:
+            plan = await planning_service.get_training_plan_v2(plan_id)
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        payload = _serialize_plan_v2(plan)
+        payload["warnings"] = _plan_v2_warnings(plan)
+        return payload
+
+    @mcp.tool
+    async def list_training_plans_v2(
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, object]:
+        """List plan summaries with optional lifecycle filter. Limit 1..100."""
+        try:
+            _validate_pagination(limit, offset)
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        try:
+            plans = await planning_service.list_training_plans_v2(
+                status=status, limit=limit, offset=offset
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": PLAN_V2_SCHEMA_VERSION,
+            "plans": [_serialize_plan_summary_v2(plan) for plan in plans],
+        }
+
+    @mcp.tool
+    async def update_training_plan_v2(
+        plan_id: int,
+        expected_version: int,
+        patch: dict[str, object],
+    ) -> dict[str, object]:
+        """Update a plan with optimistic concurrency.
+
+        Omitted patch keys keep their current value; an explicit null clears an
+        optional field. Stable ids supplied on blocks/weeks/targets/workouts are
+        preserved. Lifecycle status is changed only by activate/archive.
+        """
+        try:
+            plan = await planning_service.update_training_plan_v2(
+                plan_id, expected_version=expected_version, patch=patch
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        payload = _serialize_plan_v2(plan)
+        payload["warnings"] = _plan_v2_warnings(plan)
+        return payload
+
+    @mcp.tool
+    async def activate_training_plan(
+        plan_id: int,
+        expected_version: int,
+        replace_active: bool = False,
+    ) -> dict[str, object]:
+        """Activate a plan atomically.
+
+        If another plan is already active the call fails unless
+        ``replace_active`` is true, in which case the existing active plan is
+        archived in the same transaction. At most one plan is active.
+        """
+        try:
+            plan = await planning_service.activate_training_plan(
+                plan_id,
+                expected_version=expected_version,
+                replace_active=replace_active,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        payload = _serialize_plan_v2(plan)
+        payload["warnings"] = _plan_v2_warnings(plan)
+        return payload
+
+    @mcp.tool
+    async def archive_training_plan(plan_id: int, expected_version: int) -> dict[str, object]:
+        """Archive a plan and preserve its structure and history."""
+        try:
+            plan = await planning_service.archive_training_plan(
+                plan_id, expected_version=expected_version
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        payload = _serialize_plan_v2(plan)
+        payload["warnings"] = _plan_v2_warnings(plan)
+        return payload
+
+    @mcp.tool
+    async def get_active_training_plan(
+        as_of: str | None = None,
+        include_weeks: bool = False,
+        week_limit: int = 12,
+    ) -> dict[str, object]:
+        """Return the active primary plan, or an explicit null when absent.
+
+        ``as_of`` defaults to the athlete-local current date. Phase 2A does not
+        store activation history, so a non-current ``as_of`` returns an explicit
+        null with ``historical_activation_unknown`` instead of misrepresenting
+        the past. ``include_weeks`` returns at most ``week_limit`` weeks
+        (1..52) and warns when the detail is truncated.
+        """
+        if not (1 <= week_limit <= 52):
+            raise _server_error(f"week_limit must be 1..52, got {week_limit}")
+        parsed_as_of = _optional_iso_date_param(as_of, "as_of")
+        local_today = getattr(planning_service, "local_today", None)
+        today = local_today() if callable(local_today) else datetime.now(UTC).date()
+        effective_as_of = parsed_as_of or today
+        if parsed_as_of is not None and parsed_as_of != today:
+            return {
+                "schema_version": PLAN_V2_SCHEMA_VERSION,
+                "as_of": _iso_date(effective_as_of),
+                "plan": None,
+                "warnings": ["historical_activation_unknown"],
+            }
+        try:
+            plan = await planning_service.get_active_training_plan(
+                as_of=effective_as_of, include_weeks=include_weeks
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        if plan is None:
+            return {
+                "schema_version": PLAN_V2_SCHEMA_VERSION,
+                "as_of": _iso_date(effective_as_of),
+                "plan": None,
+                "warnings": ["no_active_plan"],
+            }
+        serialized = (
+            _serialize_plan_v2(plan, weeks_limit=week_limit)
+            if include_weeks
+            else _serialize_plan_summary_v2(plan)
+        )
+        warnings = _plan_v2_warnings(plan)
+        if include_weeks and len(plan.weeks) > week_limit:
+            warnings.append("active_plan_weeks_truncated")
+        return {
+            "schema_version": PLAN_V2_SCHEMA_VERSION,
+            "as_of": _iso_date(effective_as_of),
+            "plan": serialized,
+            "warnings": warnings,
+        }
+
+    @mcp.tool
+    async def get_planned_workouts(
+        start: str,
+        end: str,
+        plan_id: int | None = None,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> dict[str, object]:
+        """Return planned workouts in an athlete-local date range.
+
+        Dated workouts fall inside the range. Undated flexible workouts are
+        returned when their assigned week overlaps the range and carry
+        ``scheduled_date: null`` plus their ``week_start``.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        try:
+            workouts = await planning_service.get_planned_workouts(
+                start=start_date,
+                end=end_date,
+                plan_id=plan_id,
+                status=status,
+                limit=limit,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": PLAN_V2_SCHEMA_VERSION,
+            "start": _iso_date(start_date),
+            "end": _iso_date(end_date),
+            "workouts": [_serialize_workout(workout) for workout in workouts],
+        }
+
+    @mcp.tool
+    async def validate_plan_revision(
+        plan_id: int,
+        expected_version: int,
+        changes: dict[str, object] | list[dict[str, object]],
+    ) -> dict[str, object]:
+        """Dry-run a plan revision. Never persists or bumps the plan version.
+
+        Returns the proposed before/after diff plus validation errors and
+        advisory warnings. A stale ``expected_version`` is reported in
+        ``errors`` with ``valid: false``.
+        """
+        try:
+            result = await planning_service.validate_plan_revision(
+                plan_id,
+                expected_version=expected_version,
+                changes=changes,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_plan_revision_validation(result)
+
+    @mcp.tool
+    async def revise_training_plan(
+        plan_id: int,
+        expected_version: int,
+        changes: dict[str, object] | list[dict[str, object]],
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Atomically apply an audited plan revision.
+
+        Stale versions and invalid changes never partially mutate the plan.
+        Reusing ``idempotency_key`` with the same payload returns the original
+        revision; conflicting reuse is rejected.
+        """
+        try:
+            result = await planning_service.revise_training_plan(
+                plan_id,
+                expected_version=expected_version,
+                changes=changes,
+                reason=reason,
+                actor=actor,
+                source=source,
+                idempotency_key=idempotency_key,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_plan_revision_result(result)
+
+    @mcp.tool
+    async def list_plan_revisions(
+        plan_id: int,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, object]:
+        """List compact plan revision metadata, newest first. Limit 1..100."""
+        try:
+            _validate_pagination(limit, offset)
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        try:
+            revisions = await planning_service.list_plan_revisions(
+                plan_id, limit=limit, offset=offset
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": PLAN_REVISION_SCHEMA_VERSION,
+            "plan_id": plan_id,
+            "revisions": [
+                _serialize_plan_revision(revision, include_snapshot=False) for revision in revisions
+            ],
+        }
+
+    @mcp.tool
+    async def get_plan_revision(
+        plan_id: int,
+        revision: int,
+    ) -> dict[str, object]:
+        """Return one historical revision including its complete snapshot."""
+        try:
+            result = await planning_service.get_plan_revision(plan_id, revision)
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_plan_revision(result, include_snapshot=True)
 
     @mcp.tool
     async def record_subjective_feeling(
@@ -2190,21 +3005,420 @@ def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLik
         return _serialize_training_constraint(result)
 
 
+def _register_activity_feedback_tools(
+    mcp: FastMCP, feedback_service: _ActivityFeedbackServiceLike
+) -> None:
+    """Register additive locally authored activity feedback tools."""
+
+    @mcp.tool
+    async def record_activity_feedback(
+        activity_source: str | None = None,
+        external_activity_id: str | None = None,
+        planned_workout_id: int | None = None,
+        untracked: bool = False,
+        session_rpe: int | None = None,
+        perceived_difficulty: int | None = None,
+        enjoyment: int | None = None,
+        discomfort_notes: str | None = None,
+        notes: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Record local activity feedback.
+
+        Provide the stable activity identity (``activity_source`` plus
+        ``external_activity_id``) for a recorded activity, or ``untracked=True``
+        with ``planned_workout_id`` for a planned workout that has no
+        recording. ``session_rpe`` is a 0..10 local rating;
+        ``perceived_difficulty`` and ``enjoyment`` are 1..5 scales;
+        ``discomfort_notes`` and ``notes`` are free text. Any single
+        observation or non-blank note is enough; notes-only is allowed.
+        Provider-reported exertion is reported separately and is never
+        overwritten. Reusing an ``idempotency_key`` with the same request
+        returns the original row; a different request is a conflict.
+        """
+        try:
+            result = await feedback_service.record_activity_feedback(
+                activity_source=activity_source,
+                external_activity_id=external_activity_id,
+                planned_workout_id=planned_workout_id,
+                untracked=untracked,
+                session_rpe=session_rpe,
+                perceived_difficulty=perceived_difficulty,
+                enjoyment=enjoyment,
+                discomfort_notes=discomfort_notes,
+                notes=notes,
+                idempotency_key=idempotency_key,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_activity_feedback(result)
+
+    @mcp.tool
+    async def update_activity_feedback(
+        feedback_id: int,
+        patch: dict[str, object],
+    ) -> dict[str, object]:
+        """Correct feedback with explicit null clears.
+
+        Omitted keys keep their value. A present null clears ``session_rpe``,
+        ``perceived_difficulty``, ``enjoyment``, ``discomfort_notes``,
+        ``notes`` or ``planned_workout_id``; the result must still contain a
+        rating or non-blank note. The stable activity identity cannot change.
+        The planned-workout link may be changed to an existing workout even
+        when the previous linked workout was deleted elsewhere; an unchanged
+        dangling link does not block correction.
+        """
+        try:
+            result = await feedback_service.update_activity_feedback(feedback_id, patch=patch)
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_activity_feedback(result)
+
+    @mcp.tool
+    async def get_activity_feedback(feedback_id: int) -> dict[str, object]:
+        """Return one feedback record with link evidence.
+
+        ``recorded_activity_found`` and ``planned_workout_found`` are false
+        when the referenced row is absent; feedback itself is not deleted.
+        """
+        try:
+            result = await feedback_service.get_activity_feedback(feedback_id)
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_activity_feedback(result)
+
+    @mcp.tool
+    async def list_activity_feedback(
+        activity_source: str | None = None,
+        external_activity_id: str | None = None,
+        planned_workout_id: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, object]:
+        """List feedback newest first with bounded pagination filters."""
+        _validate_pagination(limit, offset)
+        try:
+            result = await feedback_service.list_activity_feedback(
+                activity_source=activity_source,
+                external_activity_id=external_activity_id,
+                planned_workout_id=planned_workout_id,
+                limit=limit,
+                offset=offset,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": ACTIVITY_FEEDBACK_SCHEMA_VERSION,
+            "feedback": [_serialize_activity_feedback(item) for item in result],
+        }
+
+
+def _register_workout_matching_tools(
+    mcp: FastMCP, matching_service: _WorkoutMatchingServiceLike
+) -> None:
+    """Register evidence-only matching and explicit audited link tools."""
+
+    @mcp.tool
+    async def find_workout_activity_matches(
+        start: str,
+        end: str,
+        plan_id: int | None = None,
+        limit: int = 200,
+    ) -> dict[str, object]:
+        """Return deterministic activity candidates with objective evidence.
+
+        No candidate is linked automatically and no probability or score is
+        returned. ``available_for_link`` is false when the activity is already
+        linked to a workout.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        try:
+            result = await matching_service.find_workout_activity_matches(
+                start=start_date,
+                end=end_date,
+                plan_id=plan_id,
+                limit=limit,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": WORKOUT_MATCH_SCHEMA_VERSION,
+            "start": _iso_date(result.start),
+            "end": _iso_date(result.end),
+            "candidates": [
+                _serialize_workout_match_candidate(candidate) for candidate in result.candidates
+            ],
+            "truncated": result.truncated,
+            "activity_truncated": result.activity_truncated,
+            "warnings": list(result.warnings),
+        }
+
+    @mcp.tool
+    async def link_workout_activity(
+        workout_id: int,
+        activity_source: str,
+        external_activity_id: str,
+        expected_version: int,
+        reason: str | None = None,
+        link_method: str = "explicit",
+        status: str = "completed",
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Explicitly link a recorded activity and auditedly update the workout.
+
+        The stable ``(activity_source, external_activity_id)`` identity is used,
+        so reimports preserve the link. A workout can link at most one activity
+        and an activity can belong to at most one workout globally. Only
+        ``explicit`` or ``manual`` links may mark the workout completed;
+        ``suggested`` links must remain planned.
+        """
+        try:
+            result = await matching_service.link_workout_activity(
+                workout_id,
+                activity_source=activity_source,
+                external_activity_id=external_activity_id,
+                expected_version=expected_version,
+                reason=reason,
+                link_method=link_method,
+                status=status,
+                actor=actor,
+                source=source,
+                idempotency_key=idempotency_key,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_workout_transition(result)
+
+    @mcp.tool
+    async def unlink_workout_activity(
+        workout_id: int,
+        expected_version: int,
+        reason: str | None = None,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Explicitly clear an activity link and return the workout to planned."""
+        try:
+            result = await matching_service.unlink_workout_activity(
+                workout_id,
+                expected_version=expected_version,
+                reason=reason,
+                actor=actor,
+                source=source,
+                idempotency_key=idempotency_key,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_workout_transition(result)
+
+    @mcp.tool
+    async def update_workout_status(
+        workout_id: int,
+        status: str,
+        expected_version: int,
+        reason: str | None = None,
+        untracked: bool = False,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Explicitly set a workout status.
+
+        ``completed`` or ``modified`` without a linked activity requires
+        ``untracked=True`` for an explicit manual completion, which is how
+        strength or other unrecorded sessions are represented.
+        """
+        try:
+            result = await matching_service.update_workout_status(
+                workout_id,
+                status=status,
+                expected_version=expected_version,
+                reason=reason,
+                untracked=untracked,
+                actor=actor,
+                source=source,
+                idempotency_key=idempotency_key,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_workout_transition(result)
+
+
+def _register_plan_adherence_tools(
+    mcp: FastMCP, adherence_service: _PlanAdherenceServiceLike
+) -> None:
+    """Register the bounded deterministic plan-adherence read tool."""
+
+    @mcp.tool
+    async def get_plan_adherence(
+        plan_id: int,
+        start: str,
+        end: str,
+        revision: int | None = None,
+        as_of: str | None = None,
+    ) -> dict[str, object]:
+        """Return planned-versus-actual evidence for an inclusive local-date window.
+
+        ``revision`` selects an immutable plan snapshot as the current
+        comparison basis; the earliest available revision remains the
+        original-plan baseline. Without ``revision`` the live plan is current.
+        Future sessions and today's unresolved sessions are pending, not
+        missed. A due session without a recording is unknown, separate from an
+        explicit skipped status. Manual untracked completions (for example
+        strength work) are distinct from recorded activities. Planned and
+        actual totals retain SI units and sport categories. No diagnosis,
+        injury risk, advice or prescription is returned.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        parsed_as_of = _optional_iso_date_param(as_of, "as_of")
+        try:
+            result = await adherence_service.get_plan_adherence(
+                plan_id,
+                start=start_date,
+                end=end_date,
+                revision=revision,
+                as_of=parsed_as_of,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_plan_adherence(result)
+
+
+def _register_coaching_context_tools(
+    mcp: FastMCP, coaching_context_service: _CoachingContextServiceLike
+) -> None:
+    """Register one bounded deterministic aggregated-context read tool."""
+
+    @mcp.tool
+    async def get_coaching_context(
+        target_date: str | None = None,
+        scope: str = "daily",
+        goal_id: int | None = None,
+    ) -> dict[str, object]:
+        """Return one compact coaching snapshot for a bounded scope.
+
+        ``scope`` is one of ``daily``, ``weekly``, ``season`` or ``race``.
+        Dates are athlete-local calendar dates; ``target_date`` defaults to the
+        current local date. Historical dates are accepted only as far as
+        current stored plan state and current plan structure allow, which the
+        response states through limitation codes. Payloads exclude raw streams,
+        GPX XML, unbounded activity lists and full nested plans; detailed
+        drill-down stays in the dedicated read tools. Missing athlete profile,
+        plan, recovery, feedback or adherence sections return null/empty with
+        warning and missing codes instead of failing the whole call. The tool
+        returns evidence only: no advice, diagnosis, injury risk or
+        prescription and no autonomous write.
+        """
+        parsed_target_date = _optional_iso_date_param(target_date, "target_date")
+        try:
+            result = await coaching_context_service.get_coaching_context(
+                target_date=parsed_target_date,
+                scope=scope,
+                goal_id=goal_id,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return result.payload
+
+
+def _register_session_load_tools(
+    mcp: FastMCP, session_load_service: _SessionLoadServiceLike
+) -> None:
+    """Register the additive versioned session-load projection tool."""
+
+    @mcp.tool
+    async def assess_session_load_v2(
+        activity_type: str | None = None,
+        distance_m: float | None = None,
+        duration_s: int | None = None,
+        elevation_gain_m: float | None = None,
+        scenario_date: str | None = None,
+        planned_workout_id: int | None = None,
+        intensity: dict[str, object] | None = None,
+        purpose: str | None = None,
+        include_remaining_planned: bool = True,
+    ) -> dict[str, object]:
+        """Return actual, proposed and optional remaining planned week evidence.
+
+        ``assess_session_load`` remains unchanged; this additive tool adds an
+        explicit ``scenario_date`` (defaults to the athlete-local current date),
+        optional structured intensity/purpose and a planned workout ID.
+
+        The response separates the actual calendar week through the scenario
+        date, actual plus the proposed session, and an optional projection of
+        remaining planned sessions from the active plan. Actual and planned
+        totals retain a normalized sport-category breakdown so mixed sports are
+        not merged into one comparable figure. A completed or otherwise linked
+        planned workout whose recorded activity is already in the actual week is
+        not counted again. Same-day unlinked rows, and undated flexible rows that
+        could represent the same proposal or a recorded same-week session, are
+        reported as ambiguous and excluded from the projection instead of being
+        treated as a match.
+        Planned targets use the ``min_max_midpoint`` method. Training load
+        remains unknown when no load model applies; distance alone is never
+        converted into physiological load, and no injury score, risk prediction,
+        advice or prescription is returned. Historical scenario dates do not
+        reconstruct historical plan state and report that limitation.
+        """
+        parsed_scenario = _optional_iso_date_param(scenario_date, "scenario_date")
+        try:
+            result = await session_load_service.assess_session_load_v2(
+                activity_type=activity_type,
+                distance_m=distance_m,
+                duration_s=duration_s,
+                elevation_gain_m=elevation_gain_m,
+                scenario_date=parsed_scenario,
+                planned_workout_id=planned_workout_id,
+                intensity=intensity,
+                purpose=purpose,
+                include_remaining_planned=include_remaining_planned,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return dict(result.payload)
+
+
 def create_server(
     query_service: QueryService,
     planning_service: _PlanningServiceLike | None = None,
+    activity_feedback_service: _ActivityFeedbackServiceLike | None = None,
+    workout_matching_service: _WorkoutMatchingServiceLike | None = None,
+    plan_adherence_service: _PlanAdherenceServiceLike | None = None,
+    coaching_context_service: _CoachingContextServiceLike | None = None,
+    session_load_service: _SessionLoadServiceLike | None = None,
 ) -> PacebaseServer:
     """Create and configure the FastMCP server.
 
     Registers the fifteen read tools. When ``planning_service`` is
     provided, additionally registers the legacy planning, versioned typed-goal
-    and athlete-state tools. Each tool
-    validates inputs and delegates once to its service. Tool errors
-    translate domain validation/not-found into clear messages
-    without database or traceback details.
+    and athlete-state tools. When ``activity_feedback_service`` is provided,
+    registers the additive activity feedback tools. When
+    ``workout_matching_service`` is provided, registers deterministic matching
+    and explicit activity-link tools. When ``coaching_context_service`` is
+    provided, registers the bounded aggregated-context read tool. When
+    ``session_load_service`` is provided, registers the additive versioned
+    ``assess_session_load_v2`` projection tool without changing the legacy
+    ``assess_session_load`` read. Each tool validates inputs and delegates once
+    to its service. Tool errors translate domain validation/not-found into clear
+    messages without database or traceback details.
     """
     mcp = FastMCP("pacebase")
     _register_query_tools(mcp, query_service)
     if planning_service is not None:
         _register_planning_tools(mcp, planning_service)
+    if activity_feedback_service is not None:
+        _register_activity_feedback_tools(mcp, activity_feedback_service)
+    if workout_matching_service is not None:
+        _register_workout_matching_tools(mcp, workout_matching_service)
+    if plan_adherence_service is not None:
+        _register_plan_adherence_tools(mcp, plan_adherence_service)
+    if coaching_context_service is not None:
+        _register_coaching_context_tools(mcp, coaching_context_service)
+    if session_load_service is not None:
+        _register_session_load_tools(mcp, session_load_service)
     return PacebaseServer(mcp)

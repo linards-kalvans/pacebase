@@ -77,7 +77,7 @@ async def test_v6_upgrades_populated_v2_preserving_feelings(db_path) -> None:
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 6
+        assert version_row[0] == 10
         assert await _rows(db, "SELECT * FROM subjective_feelings ORDER BY id") == before
         assert await _rows(db, "PRAGMA foreign_key_check") == []
 

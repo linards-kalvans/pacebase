@@ -770,9 +770,11 @@ Instead expose high-level capabilities.
 
 ## 9.1 Read tools (MVP, always available)
 
-The server factory ``create_server(query_service, planning_service=None)`` registers fifteen
-read-only tools that serve normalized, computed data from the local
-SQLite store:
+The server factory ``create_server(query_service, planning_service=None,
+activity_feedback_service=None, workout_matching_service=None,
+plan_adherence_service=None, coaching_context_service=None,
+session_load_service=None)`` registers fifteen always-available read tools
+that serve normalized, computed data from the local SQLite store:
 
 | Tool | Purpose |
 |------|---------|
@@ -805,10 +807,14 @@ for the legacy aggregate flag, units, and SQLite snapshot procedure.
 
 When the factory receives a ``planning_service`` argument
 (``create_server(query_service, planning_service)``), it registers
-28 additional planning/state tools, for 43 total. These include the legacy
-goals, plans and feelings below, five typed-goal/progress tools, two profile
-tools and four constraint tools. See the [contract reference](coaching-v2-phase-1-contracts.md)
-for exact defaults, validation, examples and migration details.
+40 additional planning/state tools, for 55 total. These include the legacy
+goals, plans and feelings below, typed goals, profile, constraints, plan
+lifecycle and revisions. The CLI supplies all optional services: four feedback
+tools, four matching/link tools, and one each for adherence, context and
+session load, yielding 66 tools. See the
+[Phase 1](coaching-v2-phase-1-contracts.md),
+[Phase 2](coaching-v2-phase-2-contracts.md), and
+[Phase 2c](coaching-v2-phase-2c-contracts.md) references for actual contracts.
 
 ### Goals (5 tools)
 

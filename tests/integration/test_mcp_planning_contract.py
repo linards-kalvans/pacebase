@@ -2,7 +2,7 @@
 
 Architecture: all tools are registered in the existing
 ``adapters/mcp/server.py`` via ``create_server(query_service, planning_service)``.
-Combined server exposes 43 tools (8 original reads + 7 additive reads +
+Combined server exposes 55 tools (8 original reads + 7 additive reads +
 15 legacy planning tools + 5 versioned typed-goal tools + 6
 durable-athlete-state tools + 2 versioned partial-feedback tools).
 
@@ -16,7 +16,7 @@ Approved model:
 - SubjectiveFeeling: timestamp, scores 1..5, optional note. Hard delete.
 
 Covers:
-- Combined 43 tool names (8 original + 7 additive + 15 legacy planning + 5 typed goals + 6 profile + 2 partial feedback)
+- Combined 55 tool names (8 original + 7 additive + 15 legacy planning + 5 typed goals + 6 profile + 2 partial feedback)
 - Each planning/profile tool exposes both inputSchema and outputSchema
 - Behavior-level success invocations for all 15 tools (create/update/delete/get/list)
 - Delete responses are exactly ``{"id": X, "deleted": True}``
@@ -394,7 +394,25 @@ NEW_PARTIAL_FEEDBACK_TWO = {
     "update_subjective_feeling_v2",
 }
 
-COMBINED_43 = (
+NEW_PLAN_V2_EIGHT = {
+    "create_training_plan_v2",
+    "get_training_plan_v2",
+    "list_training_plans_v2",
+    "update_training_plan_v2",
+    "activate_training_plan",
+    "archive_training_plan",
+    "get_active_training_plan",
+    "get_planned_workouts",
+}
+
+NEW_PLAN_REVISION_FOUR = {
+    "validate_plan_revision",
+    "revise_training_plan",
+    "list_plan_revisions",
+    "get_plan_revision",
+}
+
+COMBINED_55 = (
     ORIGINAL_EIGHT
     | NEW_FIFTEEN
     | NEW_QUALITY_THREE
@@ -402,6 +420,8 @@ COMBINED_43 = (
     | NEW_GOAL_V2_FIVE
     | NEW_COACHING_SIX
     | NEW_PARTIAL_FEEDBACK_TWO
+    | NEW_PLAN_V2_EIGHT
+    | NEW_PLAN_REVISION_FOUR
 )
 
 
@@ -446,12 +466,12 @@ async def _invoke_tool(server: Any, tool_name: str, **kwargs: Any) -> dict[str, 
 
 
 @pytest.mark.asyncio
-async def test_combined_server_registers_all_43_tools() -> None:
+async def test_combined_server_registers_all_55_tools() -> None:
     """Combined server registers all 43 current tools."""
     server = _make_server()
     tools = await server.list_tools()
     names = {t.name for t in tools}
-    assert names == COMBINED_43, f"Expected {sorted(COMBINED_43)}, got {sorted(names)}"
+    assert names == COMBINED_55, f"Expected {sorted(COMBINED_55)}, got {sorted(names)}"
 
 
 @pytest.mark.asyncio
@@ -460,7 +480,14 @@ async def test_each_new_tool_has_input_and_output_schema() -> None:
     server = _make_server()
     tools = await server.list_tools()
     by_name = {t.name: t for t in tools}
-    for name in NEW_FIFTEEN | NEW_GOAL_V2_FIVE | NEW_COACHING_SIX | NEW_PARTIAL_FEEDBACK_TWO:
+    for name in (
+        NEW_FIFTEEN
+        | NEW_GOAL_V2_FIVE
+        | NEW_COACHING_SIX
+        | NEW_PARTIAL_FEEDBACK_TWO
+        | NEW_PLAN_V2_EIGHT
+        | NEW_PLAN_REVISION_FOUR
+    ):
         tool = by_name.get(name)
         assert tool is not None, f"Tool {name} missing"
         assert tool.inputSchema is not None, f"Tool {name} has no inputSchema"

@@ -1,0 +1,193 @@
+"""Offline FastMCP contracts for deterministic matching and explicit links."""
+
+from __future__ import annotations
+
+from datetime import UTC
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from pacebase.adapters.mcp.server import create_server  # type: ignore[import-untyped]
+from pacebase.adapters.sqlite.repositories import SQLiteRepository  # type: ignore[import-untyped]
+from pacebase.application.activity_feedback_service import (  # type: ignore[import-untyped]
+    ActivityFeedbackService,
+)
+from pacebase.application.planning_service import PlanningService  # type: ignore[import-untyped]
+from pacebase.application.query_service import QueryService  # type: ignore[import-untyped]
+from pacebase.application.workout_matching_service import (  # type: ignore[import-untyped]
+    WorkoutMatchingService,
+)
+
+UTC_ZONE = ZoneInfo("UTC")
+
+
+class _NoGpxParser:
+    def parse(self, raw_xml: str) -> object:
+        raise AssertionError("GPX parsing is not used by matching tests")
+
+
+def _make_server(repository: SQLiteRepository) -> tuple[Any, PlanningService]:
+    query_service = QueryService(repository=repository, tz=UTC)
+    planning = PlanningService(
+        repository=repository,
+        gpx_parser=_NoGpxParser(),
+        tz=UTC_ZONE,
+    )
+    feedback = ActivityFeedbackService(repository=repository)
+    matching = WorkoutMatchingService(
+        repository=repository,
+        planning_service=planning,
+        tz=UTC_ZONE,
+    )
+    return create_server(query_service, planning, feedback, matching), planning
+
+
+async def _tool(server: Any, name: str) -> Any:
+    for tool in await server._inner.list_tools():
+        if tool.name == name:
+            return tool
+    raise AssertionError(f"tool {name!r} not registered")
+
+
+async def _invoke(server: Any, name: str, **kwargs: Any) -> dict[str, Any]:
+    tool = await _tool(server, name)
+    result = await tool.run(kwargs)
+    assert result.structured_content is not None
+    return result.structured_content
+
+
+async def _seed(planning: PlanningService, repository: SQLiteRepository) -> Any:
+    plan = await planning.create_training_plan_v2(
+        title="MCP link plan",
+        weeks=[
+            {
+                "week_start": "2026-12-07",
+                "workouts": [
+                    {
+                        "scheduled_date": "2026-12-08",
+                        "sport": "running",
+                        "workout_type": "easy",
+                        "duration_min_s": 2400,
+                        "duration_max_s": 3000,
+                    },
+                    {
+                        "scheduled_date": "2026-12-10",
+                        "sport": "strength",
+                        "workout_type": "strength",
+                    },
+                ],
+            }
+        ],
+    )
+    await repository._db.execute(
+        "INSERT INTO activities (id, source, external_id, type, start_time, "
+        "duration, distance) VALUES "
+        "(1, 'intervals', 'run-1', 'Run', '2026-12-08T06:00:00+00:00', "
+        "2700, 10000.0)"
+    )
+    await repository._db.commit()
+    return plan
+
+
+@pytest.mark.asyncio
+async def test_matching_tools_are_registered(migrated_db: SQLiteRepository) -> None:
+    server, _ = _make_server(migrated_db)
+    names = {tool.name for tool in await server.list_tools()}
+    assert {
+        "find_workout_activity_matches",
+        "link_workout_activity",
+        "unlink_workout_activity",
+        "update_workout_status",
+    } <= names
+
+
+@pytest.mark.asyncio
+async def test_find_match_link_unlink_roundtrip_over_mcp(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning = _make_server(migrated_db)
+    plan = await _seed(planning, migrated_db)
+    workout_id = plan.weeks[0].workouts[0].id
+    assert workout_id is not None
+
+    found = await _invoke(
+        server,
+        "find_workout_activity_matches",
+        start="2026-12-07",
+        end="2026-12-13",
+        limit=10,
+    )
+    assert found["schema_version"] == "1.0"
+    assert found["truncated"] is False
+    candidate = found["candidates"][0]
+    assert candidate["workout"]["id"] == workout_id
+    assert candidate["activity"]["external_activity_id"] == "run-1"
+    assert candidate["evidence"]["same_local_day"] is True
+    assert candidate["evidence"]["category_match"] is True
+    assert candidate["evidence"]["available_for_link"] is True
+    assert "probability" not in str(found).lower()
+    assert "score" not in str(found).lower()
+
+    linked = await _invoke(
+        server,
+        "link_workout_activity",
+        workout_id=workout_id,
+        activity_source="intervals",
+        external_activity_id="run-1",
+        expected_version=0,
+        reason="confirmed by athlete",
+    )
+    assert linked["schema_version"] == "1.0"
+    assert linked["plan_version"] == 1
+    assert linked["workout"]["status"] == "completed"
+    assert linked["workout"]["activity_source"] == "intervals"
+    assert linked["workout"]["external_activity_id"] == "run-1"
+    assert linked["workout"]["completion_method"] == "linked_activity"
+    assert linked["revision"]["revision"] == 2
+    assert linked["diff"]["summary"]["workout"]["activity_link"] == 1
+
+    unlinked = await _invoke(
+        server,
+        "unlink_workout_activity",
+        workout_id=workout_id,
+        expected_version=1,
+        reason="wrong activity",
+    )
+    assert unlinked["workout"]["status"] == "planned"
+    assert unlinked["workout"]["external_activity_id"] is None
+    assert unlinked["revision"]["revision"] == 3
+
+
+@pytest.mark.asyncio
+async def test_manual_untracked_completion_over_mcp(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning = _make_server(migrated_db)
+    plan = await _seed(planning, migrated_db)
+    running_id = plan.weeks[0].workouts[0].id
+    strength_id = plan.weeks[0].workouts[1].id
+    assert running_id is not None and strength_id is not None
+
+    completed = await _invoke(
+        server,
+        "update_workout_status",
+        workout_id=strength_id,
+        status="completed",
+        expected_version=0,
+        untracked=True,
+        reason="gym, no watch",
+    )
+    assert completed["workout"]["status"] == "completed"
+    assert completed["workout"]["completion_method"] == "manual_untracked"
+    assert completed["workout"]["external_activity_id"] is None
+
+    tool = await _tool(server, "update_workout_status")
+    with pytest.raises(RuntimeError, match="requires untracked=True"):
+        await tool.run(
+            {
+                "workout_id": running_id,
+                "status": "completed",
+                "expected_version": 1,
+            }
+        )

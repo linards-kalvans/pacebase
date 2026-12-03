@@ -10,8 +10,10 @@ Pacebase pulls training and wellness data from Intervals.icu, persists
 immutable raw payloads with provenance, normalizes them into indexed
 SQLite tables, computes deterministic recovery and volume analytics at
 read time, and serves fitness-domain reads and local state writes over
-FastMCP stdio. The normal CLI runtime registers 43 tools: 15 always-available
-reads and 28 tools gated by the planning service.
+FastMCP stdio. The normal CLI runtime registers 66 tools: 15 always-available
+reads, 40 tools gated by the planning service, 4 activity feedback tools, and
+4 deterministic workout matching and explicit link tools, plus one each for
+adherence, coaching context, and versioned session-load projection.
 
 ## Install
 
@@ -112,11 +114,27 @@ pacebase serve
 ```
 
 The MCP server runs over stdio (FastMCP's default transport). No HTTP
-listener is started. The factory accepts an optional
-`planning_service` argument — when omitted the server exposes only
-the fifteen read tools below; when provided it additionally exposes
-the planning, typed-goal, athlete-state and partial-feedback tools
-(forty-three total).
+listener is started. The factory accepts optional `planning_service`,
+`activity_feedback_service`, `workout_matching_service`,
+`plan_adherence_service`, `coaching_context_service`, and
+`session_load_service` arguments — when omitted the server exposes only the
+fifteen read tools below; the CLI runtime supplies all six, for 66 tools in
+total. The planning
+service gates the planning, typed-goal, athlete-state, partial-feedback,
+lifecycle, and revision tools (forty). The activity feedback service adds the
+four local feedback tools described below; the matching service adds
+deterministic match suggestions and explicit activity-link tools.
+The remaining services each register one read tool:
+`get_plan_adherence`, `get_coaching_context`, and `assess_session_load_v2`.
+See the [Phase 2 contracts](docs/coaching-v2-phase-2-contracts.md) for plan
+lifecycle, revisions, matching and feedback, and the
+[Phase 2c contracts](docs/coaching-v2-phase-2c-contracts.md) for context,
+adherence and session-load projections, including examples and limitations.
+Weekly context includes today's workouts, upcoming key sessions and capped
+weekly targets. Adherence distinguishes observed values from exact weekly
+target actuals when provider coverage or manual completion history is
+uncertain. Session-load projections report ambiguous flexible-workout overlap
+instead of inferring activity matches.
 
 ### Read tools (always available)
 
@@ -197,6 +215,31 @@ the v2 tool, omitted ratings appear as `null`.
 
 Typed goal, progress, profile and constraint tools are listed with exact
 arguments and examples in the [contract reference](docs/coaching-v2-phase-1-contracts.md).
+
+#### Activity feedback (4, when `activity_feedback_service` is provided)
+
+| Tool | Signature | Returns |
+|------|-----------|---------|
+| `record_activity_feedback` | `activity_source?, external_activity_id?, planned_workout_id?, untracked?, session_rpe?, perceived_difficulty?, enjoyment?, discomfort_notes?, notes?, idempotency_key?` | Local feedback with `schema_version: "1.0"`; requires a stable activity identity or `untracked=True` plus a planned workout; at least one observation is required |
+| `update_activity_feedback` | `feedback_id, patch` | Explicit-null clear patch; omitted keys keep their value; identity and untracked mode are immutable |
+| `get_activity_feedback` | `feedback_id` | One record plus `recorded_activity_found`, `planned_workout_found` and `provider_perceived_effort` |
+| `list_activity_feedback` | `activity_source?, external_activity_id?, planned_workout_id?, limit?, offset?` | `{"schema_version": "1.0", "feedback": [...]}` newest first; limit 1–100 |
+
+Feedback is local and independent of provider data. `session_rpe` is a
+0–10 integer, `perceived_difficulty` and `enjoyment` are 1–5 integers,
+and `discomfort_notes`/`notes` are free text. The imported activity's
+`perceived_effort` is reported separately as `provider_perceived_effort`
+and is never overwritten by a local RPE. Feedback is keyed by
+`(activity_source, external_activity_id)`, so reimports do not detach it,
+and a record whose activity or planned workout is missing is still
+readable with the matching `*_found` flag set to `false`. At most one
+feedback record exists per recorded activity and per untracked planned
+workout. The planned-workout link is mutable but must reference an
+existing workout when changed; an unchanged link to a deleted workout
+does not block corrections. `record_activity_feedback` supports an
+optional idempotency key: the same key and request return the original
+row, a different request is a conflict. There is no feedback delete
+tool; clear fields with `update_activity_feedback`.
 
 ### Response format
 
@@ -351,11 +394,11 @@ code (0 clean, 1 provider failure, 2 partial or invalid range). A new source-onl
 bootstrap cannot reconstruct local goals, GPX, plans, profile or feelings.
 Logical coaching-only export/import is not implemented.
 
-Runtime startup automatically migrates SQLite through schema v6. Take a
+Runtime startup automatically migrates SQLite through schema v10. Take a
 validated snapshot before upgrading; rollback means stopping writers and
 restoring a verified pre-upgrade backup with the previous application version,
 not running a downgrade migration. Changes after the snapshot are not retained.
-See the [migration and restore notes](docs/coaching-v2-phase-1-contracts.md#migrations-and-rollback).
+See the [Phase 2 migration notes](docs/coaching-v2-phase-2-contracts.md#retention-migration-and-compatibility).
 
 ## Verification
 

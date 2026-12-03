@@ -26,7 +26,7 @@ async def open_database(path: Path) -> AsyncIterator[aiosqlite.Connection]:
         await db.close()
 
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 10
 
 Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
 
@@ -65,6 +65,10 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
     from pacebase.adapters.sqlite.schema_v4 import apply_v4_schema
     from pacebase.adapters.sqlite.schema_v5 import apply_v5_schema
     from pacebase.adapters.sqlite.schema_v6 import apply_v6_schema
+    from pacebase.adapters.sqlite.schema_v7 import apply_v7_schema
+    from pacebase.adapters.sqlite.schema_v8 import apply_v8_schema
+    from pacebase.adapters.sqlite.schema_v9 import apply_v9_schema
+    from pacebase.adapters.sqlite.schema_v10 import apply_v10_schema
 
     cursor = await db.execute("PRAGMA user_version")
     row = await cursor.fetchone()
@@ -77,6 +81,10 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
         (4, apply_v4_schema),
         (5, apply_v5_schema),
         (6, apply_v6_schema),
+        (7, apply_v7_schema),
+        (8, apply_v8_schema),
+        (9, apply_v9_schema),
+        (10, apply_v10_schema),
     )
     for version, apply in migrations:
         if current < version:

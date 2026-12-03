@@ -246,6 +246,43 @@ def test_serve_subcommand_passes_planning_service_to_create_server(
     assert isinstance(planning_service, PlanningService)
 
 
+def test_serve_subcommand_passes_coaching_context_service_to_create_server(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """serve must wire a real CoachingContextService into create_server."""
+    from pacebase.application.coaching_context_service import CoachingContextService
+
+    captured: dict[str, Any] = {}
+
+    def _fake_create(
+        query_service: Any,
+        planning_service: Any = None,
+        activity_feedback_service: Any = None,
+        workout_matching_service: Any = None,
+        plan_adherence_service: Any = None,
+        coaching_context_service: Any = None,
+    ) -> Any:
+        captured["coaching_context_service"] = coaching_context_service
+
+        class FakeServer:
+            async def run(self, **kwargs: Any) -> None:
+                pass
+
+        return FakeServer()
+
+    monkeypatch.setattr("pacebase.adapters.mcp.server.create_server", _fake_create)
+    monkeypatch.setenv("INTERVALS_API_KEY", "test-key")
+    monkeypatch.setenv("PACEBASE_DATABASE_PATH", str(tmp_path / "serve-context.db"))
+
+    result = main(argv=["serve"])
+
+    assert result == 0
+    coaching_context_service = captured.get("coaching_context_service")
+    assert coaching_context_service is not None
+    assert isinstance(coaching_context_service, CoachingContextService)
+
+
 # ---------------------------------------------------------------------------
 # Invalid arguments
 # ---------------------------------------------------------------------------

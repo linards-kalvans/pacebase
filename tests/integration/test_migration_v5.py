@@ -24,6 +24,12 @@ _LEGACY_GOAL_COLUMNS = (
     "route_geojson, created_at, updated_at, deleted_at"
 )
 
+_LEGACY_PLAN_COLUMNS = "id, title, description, created_at, updated_at"
+_LEGACY_WEEK_COLUMNS = "id, plan_id, week_start, outline, position"
+_LEGACY_TARGET_COLUMNS = (
+    "id, week_id, kind, distance_m, duration_s, ascent_m, description, position"
+)
+
 
 async def _insert_legacy_rows(db: aiosqlite.Connection) -> None:
     await db.execute(
@@ -99,9 +105,11 @@ async def _rows(db: aiosqlite.Connection, sql: str) -> list[dict[str, Any]]:
 async def _snapshot(db: aiosqlite.Connection) -> dict[str, list[dict[str, Any]]]:
     return {
         "goals": await _rows(db, f"SELECT {_LEGACY_GOAL_COLUMNS} FROM goals ORDER BY id"),
-        "plans": await _rows(db, "SELECT * FROM plans ORDER BY id"),
-        "weeks": await _rows(db, "SELECT * FROM plan_weeks ORDER BY id"),
-        "targets": await _rows(db, "SELECT * FROM plan_targets ORDER BY id"),
+        "plans": await _rows(db, f"SELECT {_LEGACY_PLAN_COLUMNS} FROM plans ORDER BY id"),
+        "weeks": await _rows(db, f"SELECT {_LEGACY_WEEK_COLUMNS} FROM plan_weeks ORDER BY id"),
+        "targets": await _rows(
+            db, f"SELECT {_LEGACY_TARGET_COLUMNS} FROM plan_targets ORDER BY id"
+        ),
         "links": await _rows(db, "SELECT * FROM plan_goal_links ORDER BY plan_id, goal_id"),
         "feelings": await _rows(db, "SELECT * FROM subjective_feelings ORDER BY id"),
     }
@@ -118,7 +126,7 @@ async def test_v5_upgrades_populated_v2_preserving_legacy_goals(db_path) -> None
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 6
+        assert version_row[0] == 10
         assert await _snapshot(db) == before
         assert await _rows(db, "PRAGMA foreign_key_check") == []
 
@@ -195,7 +203,7 @@ async def test_v5_upgrades_populated_v4_preserving_profile_and_constraints(db_pa
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 6
+        assert version_row[0] == 10
         assert await _snapshot(db) == before
         assert await _rows(db, "SELECT * FROM athlete_profile") == before_profile
         assert await _rows(db, "SELECT * FROM training_constraints") == before_constraints

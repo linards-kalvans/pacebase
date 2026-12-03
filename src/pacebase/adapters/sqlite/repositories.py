@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import aiosqlite
 
 from pacebase.domain.activity_categories import is_running_activity_type
+from pacebase.domain.activity_feedback import ActivityFeedback, ActivityFeedbackView
 from pacebase.domain.entities import (
     Activity,
     ActivityStream,
@@ -22,6 +26,8 @@ from pacebase.domain.entities import (
     Goal,
     GpxRoute,
     HrvReference,
+    PlannedWorkout,
+    PlanRevision,
     PlanTarget,
     PlanWeek,
     RawPayload,
@@ -29,11 +35,17 @@ from pacebase.domain.entities import (
     SubjectiveFeeling,
     SyncCursor,
     SyncRun,
+    TrainingBlock,
     TrainingConstraint,
     TrainingPlan,
     TrainingZone,
 )
 from pacebase.domain.errors import ConflictError, NotFoundError
+from pacebase.domain.plan_revisions import (
+    plan_creation_diff,
+    plan_diff,
+    plan_snapshot,
+)
 
 
 def _iso(value: datetime | date | None) -> str | None:
@@ -195,19 +207,83 @@ def _row_to_goal(row: aiosqlite.Row) -> Goal:
 
 def _row_to_plan_target(row: aiosqlite.Row) -> PlanTarget:
     return PlanTarget(
+        id=row["id"],
         kind=row["kind"],
         distance_m=row["distance_m"],
         duration_s=row["duration_s"],
         ascent_m=row["ascent_m"],
         description=row["description"],
+        metric=row["metric"],
+        unit=row["unit"],
+        min_value=row["min_value"],
+        max_value=row["max_value"],
+        target_value=row["target_value"],
     )
 
 
-def _row_to_plan_week(row: aiosqlite.Row, targets: list[PlanTarget]) -> PlanWeek:
+def _row_to_training_block(row: aiosqlite.Row) -> TrainingBlock:
+    return TrainingBlock(
+        id=row["id"],
+        plan_id=row["plan_id"],
+        title=row["title"],
+        phase=row["phase"],
+        purpose=row["purpose"],
+        start_date=_parse_iso_date(row["start_date"]),
+        end_date=_parse_iso_date(row["end_date"]),
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
+    )
+
+
+def _row_to_planned_workout(row: aiosqlite.Row) -> PlannedWorkout:
+    return PlannedWorkout(
+        id=row["id"],
+        week_id=row["week_id"],
+        scheduled_date=_parse_iso_date(row["scheduled_date"]),
+        sport=row["sport"],
+        workout_type=row["workout_type"],
+        purpose=row["purpose"],
+        description=row["description"],
+        priority=row["priority"],
+        flexible=bool(row["flexible"]),
+        status=row["status"],
+        activity_source=row["activity_source"],
+        external_activity_id=row["external_activity_id"],
+        link_method=row["link_method"],
+        linked_at=_parse_iso_dt(row["linked_at"]),
+        completion_method=row["completion_method"],
+        distance_min_m=row["distance_min_m"],
+        distance_max_m=row["distance_max_m"],
+        duration_min_s=row["duration_min_s"],
+        duration_max_s=row["duration_max_s"],
+        ascent_min_m=row["ascent_min_m"],
+        ascent_max_m=row["ascent_max_m"],
+        intensity_method=row["intensity_method"],
+        intensity_scale=row["intensity_scale"],
+        intensity_unit=row["intensity_unit"],
+        intensity_min=row["intensity_min"],
+        intensity_max=row["intensity_max"],
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
+    )
+
+
+def _row_to_plan_week(
+    row: aiosqlite.Row,
+    *,
+    targets: list[PlanTarget],
+    workouts: list[PlannedWorkout],
+) -> PlanWeek:
+    recovery_raw = row["recovery_week"]
     return PlanWeek(
+        id=row["id"],
         week_start=date.fromisoformat(row["week_start"]) if row["week_start"] else None,
+        block_id=row["block_id"],
+        purpose=row["purpose"],
         outline=row["outline"],
+        recovery_week=None if recovery_raw is None else bool(recovery_raw),
         targets=list(targets),
+        workouts=list(workouts),
     )
 
 
@@ -216,6 +292,7 @@ def _row_to_plan(
     *,
     weeks: list[PlanWeek],
     goal_ids: list[int],
+    blocks: list[TrainingBlock] | None = None,
 ) -> TrainingPlan:
     return TrainingPlan(
         id=row["id"],
@@ -225,6 +302,35 @@ def _row_to_plan(
         goal_ids=list(goal_ids),
         created_at=_parse_iso_dt(row["created_at"]),
         updated_at=_parse_iso_dt(row["updated_at"]),
+        status=row["status"],
+        version=row["version"],
+        structure_version=row["structure_version"],
+        blocks=list(blocks or []),
+        audited=bool(row["audited"]),
+        current_revision=int(row["current_revision"]),
+    )
+
+
+def _row_to_plan_revision(
+    row: aiosqlite.Row,
+    *,
+    include_snapshot: bool,
+) -> PlanRevision:
+    return PlanRevision(
+        id=row["id"],
+        plan_id=row["plan_id"],
+        revision=row["revision"],
+        base_version=row["base_version"],
+        version=row["version"],
+        reason=row["reason"],
+        actor=row["actor"],
+        source=row["source"],
+        created_at=_parse_iso_dt(row["created_at"]),
+        idempotency_key=row["idempotency_key"],
+        request_fingerprint=row["request_fingerprint"],
+        snapshot=(json.loads(row["snapshot_json"]) if include_snapshot else None),
+        diff=json.loads(row["diff_json"]),
+        warnings=list(json.loads(row["warnings_json"])),
     )
 
 
@@ -240,6 +346,29 @@ def _row_to_feeling(row: aiosqlite.Row) -> SubjectiveFeeling:
         note=row["note"],
         created_at=_parse_iso_dt(row["created_at"]),
         updated_at=_parse_iso_dt(row["updated_at"]),
+    )
+
+
+def _row_to_activity_feedback_view(row: aiosqlite.Row) -> ActivityFeedbackView:
+    feedback = ActivityFeedback(
+        id=row["id"],
+        activity_source=row["activity_source"],
+        external_activity_id=row["external_activity_id"],
+        planned_workout_id=row["planned_workout_id"],
+        is_untracked=bool(row["is_untracked"]),
+        session_rpe=row["session_rpe"],
+        perceived_difficulty=row["perceived_difficulty"],
+        enjoyment=row["enjoyment"],
+        discomfort_notes=row["discomfort_notes"],
+        notes=row["notes"],
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
+    )
+    return ActivityFeedbackView(
+        feedback=feedback,
+        provider_perceived_effort=row["provider_perceived_effort"],
+        recorded_activity_found=row["recorded_activity_id"] is not None,
+        planned_workout_found=bool(row["planned_workout_found"]),
     )
 
 
@@ -348,6 +477,10 @@ class SQLiteRepository:
     def __init__(self, db: aiosqlite.Connection) -> None:
         self._db = db
         self._db.row_factory = aiosqlite.Row
+        # SQLite allows one write transaction per connection. Serialize
+        # revision applies so concurrent writers wait instead of colliding on
+        # "cannot start a transaction within a transaction".
+        self._revision_write_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------
     # Read methods
@@ -370,6 +503,17 @@ class SQLiteRepository:
             return None
         return _row_to_activity(row)
 
+    async def get_activity_by_source(self, source: str, external_id: str) -> Activity | None:
+        """Return one activity by its stable provider identity."""
+        cursor = await self._db.execute(
+            "SELECT * FROM activities WHERE source = ? AND external_id = ?",
+            (source, external_id),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_activity(row)
+
     async def list_range(self, start: datetime, end: datetime) -> Sequence[Activity]:
         cursor = await self._db.execute(
             "SELECT * FROM activities WHERE start_time >= ? AND start_time <= ? "
@@ -378,6 +522,30 @@ class SQLiteRepository:
         )
         rows = await cursor.fetchall()
         return [_row_to_activity(r) for r in rows]
+
+    async def list_range_bounded(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        limit: int,
+    ) -> tuple[Sequence[Activity], bool]:
+        """Return at most ``limit`` activities and whether more rows exist.
+
+        Ordering is deterministic so a truncated candidate window returns the
+        same rows on every call. One extra row is read to detect truncation but
+        is not returned.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
+        cursor = await self._db.execute(
+            "SELECT * FROM activities WHERE start_time >= ? AND start_time <= ? "
+            "ORDER BY start_time DESC, source, external_id LIMIT ?",
+            (_iso(start), _iso(end), limit + 1),
+        )
+        rows = list(await cursor.fetchall())
+        truncated = len(rows) > limit
+        return ([_row_to_activity(r) for r in rows[:limit]], truncated)
 
     async def list_recent(self, since: datetime, sport: str | None = None) -> Sequence[Activity]:
         if sport is None:
@@ -1053,14 +1221,28 @@ class SQLiteRepository:
             return False
         return row["deleted_at"] is not None
 
-    async def save_plan(self, plan: TrainingPlan) -> TrainingPlan:
-        """Persist a plan with nested weeks/targets and goal links atomically."""
+    async def save_plan(
+        self,
+        plan: TrainingPlan,
+        *,
+        expected_version: int | None = None,
+    ) -> TrainingPlan:
+        """Persist a legacy plan with nested weeks/targets and goal links.
+
+        This full-replacement path is retained for untouched legacy plans. It
+        rejects plans written through the v2 structure so a legacy update can
+        never silently destroy blocks, objectives or planned workouts. The
+        version and lifecycle status are re-read inside the write transaction;
+        an optional ``expected_version`` rejects stale legacy writes.
+        """
         now = datetime.now(tz=UTC)
         created_at = plan.created_at or now
         updated_at = plan.updated_at or now
         await self._db.execute("BEGIN IMMEDIATE")
         try:
             if plan.id is None:
+                if expected_version is not None:
+                    raise ValueError("expected_version is only valid for an existing plan")
                 cursor = await self._db.execute(
                     "INSERT INTO plans (title, description, created_at, updated_at) "
                     "VALUES (?, ?, ?, ?)",
@@ -1075,17 +1257,49 @@ class SQLiteRepository:
                 plan_id = int(cursor.lastrowid)
             else:
                 plan_id = int(plan.id)
-                await self._db.execute(
+                guard = await self._db.execute(
+                    "SELECT structure_version, version, status, audited FROM plans WHERE id = ?",
+                    (plan_id,),
+                )
+                guard_row = await guard.fetchone()
+                if guard_row is None:
+                    raise ValueError(f"plan id={plan_id} not found")
+                if int(guard_row["structure_version"]) >= 2:
+                    raise ValueError(
+                        f"plan id={plan_id} uses the v2 structure; use update_training_plan_v2 "
+                        "or archive_training_plan instead of the legacy full replacement"
+                    )
+                if int(guard_row["audited"]) == 1:
+                    raise ValueError(
+                        f"plan id={plan_id} is audited; use revise_training_plan so the "
+                        "legacy full replacement cannot bypass revision history"
+                    )
+                if guard_row["status"] in {"completed", "archived"}:
+                    raise ValueError(
+                        f"plan id={plan_id} is {guard_row['status']}; "
+                        "completed or archived plans cannot be edited"
+                    )
+                current_version = int(guard_row["version"])
+                if expected_version is not None and int(expected_version) != current_version:
+                    raise ConflictError(
+                        f"plan id={plan_id} version {expected_version} is stale; "
+                        f"current version is {current_version}"
+                    )
+                update_cursor = await self._db.execute(
                     "UPDATE plans SET title = ?, description = ?, "
-                    "created_at = ?, updated_at = ? WHERE id = ?",
+                    "created_at = ?, updated_at = ?, version = version + 1 "
+                    "WHERE id = ? AND version = ?",
                     (
                         plan.title,
                         plan.description,
                         _iso(plan.created_at or now),
                         _iso(plan.updated_at or now),
                         plan_id,
+                        current_version,
                     ),
                 )
+                if update_cursor.rowcount == 0:
+                    raise ConflictError(f"plan id={plan_id} changed during the legacy update")
                 # Hard-replace nested structure: delete children to keep
                 # the save path a single source of truth. The FK cascade
                 # on plan_weeks removes targets automatically.
@@ -1106,20 +1320,7 @@ class SQLiteRepository:
                 assert week_cursor.lastrowid is not None
                 week_id = int(week_cursor.lastrowid)
                 for target_index, target in enumerate(week.targets):
-                    await self._db.execute(
-                        "INSERT INTO plan_targets (week_id, kind, distance_m, "
-                        "duration_s, ascent_m, description, position) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            week_id,
-                            target.kind,
-                            target.distance_m,
-                            target.duration_s,
-                            target.ascent_m,
-                            target.description,
-                            target_index,
-                        ),
-                    )
+                    await self._insert_plan_target(week_id, target, target_index)
 
             # Always replace the goal links so save() can perform a
             # full plan upsert with no external orchestration.
@@ -1146,30 +1347,89 @@ class SQLiteRepository:
             return None
         weeks = await self._fetch_plan_weeks(plan_id)
         goal_ids = await self.get_plan_goal_links(plan_id)
-        return _row_to_plan(row, weeks=weeks, goal_ids=goal_ids)
+        blocks = await self._fetch_plan_blocks(plan_id)
+        return _row_to_plan(row, weeks=weeks, goal_ids=goal_ids, blocks=blocks)
 
     async def list_plans(
         self,
         *,
         limit: int = 50,
         offset: int = 0,
+        status: str | None = None,
     ) -> list[TrainingPlan]:
-        cursor = await self._db.execute(
-            "SELECT * FROM plans ORDER BY id LIMIT ? OFFSET ?",
-            (int(limit), int(offset)),
-        )
+        if status is None:
+            cursor = await self._db.execute(
+                "SELECT * FROM plans ORDER BY id LIMIT ? OFFSET ?",
+                (int(limit), int(offset)),
+            )
+        else:
+            cursor = await self._db.execute(
+                "SELECT * FROM plans WHERE status = ? ORDER BY id LIMIT ? OFFSET ?",
+                (status, int(limit), int(offset)),
+            )
         rows = await cursor.fetchall()
         plans: list[TrainingPlan] = []
         for row in rows:
-            weeks = await self._fetch_plan_weeks(int(row["id"]))
-            goal_ids = await self.get_plan_goal_links(int(row["id"]))
-            plans.append(_row_to_plan(row, weeks=weeks, goal_ids=goal_ids))
+            plan_id = int(row["id"])
+            weeks = await self._fetch_plan_weeks(plan_id)
+            goal_ids = await self.get_plan_goal_links(plan_id)
+            blocks = await self._fetch_plan_blocks(plan_id)
+            plans.append(_row_to_plan(row, weeks=weeks, goal_ids=goal_ids, blocks=blocks))
         return plans
 
-    async def delete_plan(self, plan_id: int) -> None:
-        """Hard-delete a plan. FK cascades clean up weeks/targets/links."""
-        await self._db.execute("DELETE FROM plans WHERE id = ?", (plan_id,))
-        await self._db.commit()
+    async def delete_plan(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int | None = None,
+    ) -> None:
+        """Hard-delete a legacy plan atomically. FK cascades clean up children.
+
+        Plans written through the v2 structure are rejected: callers must use
+        ``archive_training_plan`` so history is preserved. The version and
+        status are re-read inside the delete transaction so a concurrent v2
+        update or lifecycle change cannot be silently erased.
+        """
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await self._db.execute(
+                "SELECT structure_version, version, status, audited FROM plans WHERE id = ?",
+                (plan_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                await self._db.commit()
+                return
+            if int(row["structure_version"]) >= 2:
+                raise ValueError(
+                    f"plan id={plan_id} uses the v2 structure; archive it instead of deleting"
+                )
+            if int(row["audited"]) == 1:
+                raise ValueError(
+                    f"plan id={plan_id} is audited; delete is blocked so audit history "
+                    "cannot be bypassed"
+                )
+            if row["status"] in {"completed", "archived"}:
+                raise ValueError(
+                    f"plan id={plan_id} is {row['status']}; completed or archived plans "
+                    "cannot be deleted"
+                )
+            current_version = int(row["version"])
+            if expected_version is not None and int(expected_version) != current_version:
+                raise ConflictError(
+                    f"plan id={plan_id} version {expected_version} is stale; "
+                    f"current version is {current_version}"
+                )
+            delete_cursor = await self._db.execute(
+                "DELETE FROM plans WHERE id = ? AND version = ?",
+                (plan_id, current_version),
+            )
+            if delete_cursor.rowcount == 0:
+                raise ConflictError(f"plan id={plan_id} changed during the legacy delete")
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
 
     async def replace_plan(
         self,
@@ -1180,7 +1440,7 @@ class SQLiteRepository:
         goal_ids: list[int],
         description: str | None = None,
     ) -> TrainingPlan:
-        """Atomically replace a plan's nested structure under a transaction.
+        """Atomically replace a legacy plan's nested structure under a transaction.
 
         Failed inserts (e.g. invalid goal FK) roll back, leaving the
         original plan intact.
@@ -1199,29 +1459,992 @@ class SQLiteRepository:
         )
         return await self.save_plan(replacement)
 
+    # ------------------------------------------------------------------
+    # Versioned v2 plan structure and lifecycle
+    # ------------------------------------------------------------------
+
+    async def create_plan_v2(self, plan: TrainingPlan) -> TrainingPlan:
+        """Create a v2 plan with blocks, weeks, objectives and workouts atomically."""
+        now = datetime.now(tz=UTC)
+        created_at = plan.created_at or now
+        updated_at = plan.updated_at or now
+        status = plan.status or "draft"
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await self._db.execute(
+                "INSERT INTO plans "
+                "(title, description, status, version, structure_version, "
+                "audited, current_revision, created_at, updated_at) "
+                "VALUES (?, ?, ?, 0, 2, 1, 0, ?, ?)",
+                (plan.title, plan.description, status, _iso(created_at), _iso(updated_at)),
+            )
+            assert cursor.lastrowid is not None
+            plan_id = int(cursor.lastrowid)
+            block_ids: list[int] = []
+            for block_index, block in enumerate(plan.blocks):
+                block_cursor = await self._db.execute(
+                    "INSERT INTO plan_blocks "
+                    "(plan_id, title, phase, purpose, start_date, end_date, position, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        plan_id,
+                        block.title,
+                        block.phase,
+                        block.purpose,
+                        _iso(block.start_date),
+                        _iso(block.end_date),
+                        block_index,
+                        _iso(created_at),
+                        _iso(updated_at),
+                    ),
+                )
+                assert block_cursor.lastrowid is not None
+                block_ids.append(int(block_cursor.lastrowid))
+
+            for week_index, week in enumerate(plan.weeks):
+                if week.block_id is not None:
+                    raise ValueError(
+                        "use block_index to link a block when creating a new plan; "
+                        "block_id refers to an existing plan block"
+                    )
+                block_id = self._resolve_block_id(week, block_ids)
+                week_id = await self._insert_plan_week(
+                    plan_id, week, week_index, block_id, created_at, updated_at
+                )
+                for target_index, target in enumerate(week.targets):
+                    await self._insert_plan_target(week_id, target, target_index)
+                for workout_index, workout in enumerate(week.workouts):
+                    await self._insert_planned_workout(
+                        week_id, workout, workout_index, created_at, updated_at
+                    )
+
+            for goal_id in plan.goal_ids:
+                await self._db.execute(
+                    "INSERT INTO plan_goal_links (plan_id, goal_id) VALUES (?, ?)",
+                    (plan_id, int(goal_id)),
+                )
+            await self._db.execute("UPDATE plans SET current_revision = 1 WHERE id = ?", (plan_id,))
+            created_plan = await self.get_plan(plan_id)
+            assert created_plan is not None
+            snapshot = plan_snapshot(created_plan)
+            diff = plan_creation_diff(snapshot)
+            await self._db.execute(
+                "INSERT INTO plan_revisions "
+                "(plan_id, revision, base_version, version, reason, actor, source, "
+                "created_at, idempotency_key, request_fingerprint, snapshot_json, "
+                "diff_json, warnings_json) "
+                "VALUES (?, 1, 0, 0, ?, ?, ?, ?, NULL, NULL, ?, ?, '[]')",
+                (
+                    plan_id,
+                    "plan created",
+                    "system:create_training_plan_v2",
+                    "planning_service",
+                    _iso(updated_at),
+                    json.dumps(snapshot, sort_keys=True, separators=(",", ":")),
+                    json.dumps(diff, sort_keys=True, separators=(",", ":")),
+                ),
+            )
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+
+        saved = await self.get_plan(plan_id)
+        assert saved is not None
+        return saved
+
+    async def _replace_v2_structure_locked(
+        self,
+        plan: TrainingPlan,
+        *,
+        expected_version: int,
+        updated_at: datetime,
+    ) -> None:
+        """Replace a v2 plan structure while the caller owns the transaction."""
+        assert plan.id is not None
+        plan_id = int(plan.id)
+        row_cursor = await self._db.execute(
+            "SELECT version, status FROM plans WHERE id = ?", (plan_id,)
+        )
+        row = await row_cursor.fetchone()
+        if row is None:
+            raise ValueError(f"plan id={plan_id} not found")
+        if row["status"] in {"completed", "archived"}:
+            raise ValueError(
+                f"plan id={plan_id} is {row['status']}; completed or archived plans "
+                "cannot be edited"
+            )
+        if int(row["version"]) != int(expected_version):
+            raise ConflictError(
+                f"plan id={plan_id} version {expected_version} is stale; "
+                f"current version is {int(row['version'])}"
+            )
+        await self._db.execute(
+            "UPDATE plans SET title = ?, description = ?, structure_version = 2, "
+            "version = version + 1, updated_at = ? WHERE id = ? AND version = ?",
+            (
+                plan.title,
+                plan.description,
+                _iso(updated_at),
+                plan_id,
+                int(expected_version),
+            ),
+        )
+
+        existing_block_ids = await self._existing_ids(
+            "SELECT id FROM plan_blocks WHERE plan_id = ?", plan_id
+        )
+        kept_block_ids: set[int] = set()
+        block_ids_by_index: list[int] = []
+        for block_index, block in enumerate(plan.blocks):
+            if block.id is not None:
+                if int(block.id) not in existing_block_ids:
+                    raise ValueError(
+                        f"training block id={block.id} does not belong to plan id={plan_id}"
+                    )
+                await self._db.execute(
+                    "UPDATE plan_blocks SET title = ?, phase = ?, purpose = ?, "
+                    "start_date = ?, end_date = ?, position = ?, updated_at = ? "
+                    "WHERE id = ? AND plan_id = ?",
+                    (
+                        block.title,
+                        block.phase,
+                        block.purpose,
+                        _iso(block.start_date),
+                        _iso(block.end_date),
+                        block_index,
+                        _iso(updated_at),
+                        int(block.id),
+                        plan_id,
+                    ),
+                )
+                block_id = int(block.id)
+            else:
+                block_cursor = await self._db.execute(
+                    "INSERT INTO plan_blocks "
+                    "(plan_id, title, phase, purpose, start_date, end_date, position, "
+                    "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        plan_id,
+                        block.title,
+                        block.phase,
+                        block.purpose,
+                        _iso(block.start_date),
+                        _iso(block.end_date),
+                        block_index,
+                        _iso(updated_at),
+                        _iso(updated_at),
+                    ),
+                )
+                assert block_cursor.lastrowid is not None
+                block_id = int(block_cursor.lastrowid)
+            kept_block_ids.add(block_id)
+            block_ids_by_index.append(block_id)
+
+        existing_week_ids = await self._existing_ids(
+            "SELECT id FROM plan_weeks WHERE plan_id = ?", plan_id
+        )
+        workout_rows = await (
+            await self._db.execute(
+                "SELECT w.id FROM planned_workouts w "
+                "JOIN plan_weeks pw ON w.week_id = pw.id WHERE pw.plan_id = ?",
+                (plan_id,),
+            )
+        ).fetchall()
+        existing_workout_ids = {int(row["id"]) for row in workout_rows}
+        kept_workout_ids: set[int] = set()
+        kept_week_ids: set[int] = set()
+        for week_index, week in enumerate(plan.weeks):
+            week_block_id = self._resolve_block_id(week, block_ids_by_index)
+            if week_block_id is not None and week_block_id not in kept_block_ids:
+                raise ValueError(
+                    f"plan week references block id={week_block_id} that is not part of the update"
+                )
+            if week.id is not None:
+                if int(week.id) not in existing_week_ids:
+                    raise ValueError(f"plan week id={week.id} does not belong to plan id={plan_id}")
+                await self._db.execute(
+                    "UPDATE plan_weeks SET week_start = ?, outline = ?, position = ?, "
+                    "block_id = ?, purpose = ?, recovery_week = ? "
+                    "WHERE id = ? AND plan_id = ?",
+                    (
+                        _iso(week.week_start),
+                        week.outline,
+                        week_index,
+                        week_block_id,
+                        week.purpose,
+                        None if week.recovery_week is None else int(week.recovery_week),
+                        int(week.id),
+                        plan_id,
+                    ),
+                )
+                week_id = int(week.id)
+            else:
+                week_id = await self._insert_plan_week(
+                    plan_id, week, week_index, week_block_id, updated_at, updated_at
+                )
+            kept_week_ids.add(week_id)
+
+            existing_target_ids = await self._existing_ids(
+                "SELECT id FROM plan_targets WHERE week_id = ?", week_id
+            )
+            kept_target_ids: set[int] = set()
+            for target_index, target in enumerate(week.targets):
+                if target.id is not None:
+                    if int(target.id) not in existing_target_ids:
+                        raise ValueError(
+                            f"plan target id={target.id} does not belong to week id={week_id}"
+                        )
+                    await self._update_plan_target(target, target_index)
+                    kept_target_ids.add(int(target.id))
+                else:
+                    target_id = await self._insert_plan_target(week_id, target, target_index)
+                    kept_target_ids.add(target_id)
+            await self._delete_missing("plan_targets", "week_id", week_id, kept_target_ids)
+
+            for workout_index, workout in enumerate(week.workouts):
+                if workout.id is not None:
+                    if int(workout.id) not in existing_workout_ids:
+                        raise ValueError(
+                            f"planned workout id={workout.id} does not belong to plan id={plan_id}"
+                        )
+                    await self._update_planned_workout(
+                        workout,
+                        workout_index,
+                        updated_at,
+                        week_id=week_id,
+                    )
+                    kept_workout_ids.add(int(workout.id))
+                else:
+                    workout_id = await self._insert_planned_workout(
+                        week_id, workout, workout_index, updated_at, updated_at
+                    )
+                    kept_workout_ids.add(workout_id)
+
+        await self._delete_missing("plan_weeks", "plan_id", plan_id, kept_week_ids)
+        await self._delete_plan_workouts_except(plan_id, kept_workout_ids)
+        await self._delete_missing("plan_blocks", "plan_id", plan_id, kept_block_ids)
+
+        await self._db.execute("DELETE FROM plan_goal_links WHERE plan_id = ?", (plan_id,))
+        for goal_id in plan.goal_ids:
+            await self._db.execute(
+                "INSERT INTO plan_goal_links (plan_id, goal_id) VALUES (?, ?)",
+                (plan_id, int(goal_id)),
+            )
+
+    async def update_plan_v2(
+        self,
+        plan: TrainingPlan,
+        *,
+        expected_version: int,
+    ) -> TrainingPlan:
+        """Replace a non-audited plan structure with optimistic concurrency.
+
+        Audited plans must use ``apply_plan_revision`` so a direct mutation
+        cannot bypass immutable revision history. The service routes all v2
+        updates through the revision path.
+        """
+        assert plan.id is not None
+        plan_id = int(plan.id)
+        now = datetime.now(tz=UTC)
+        updated_at = plan.updated_at or now
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            guard = await self._db.execute("SELECT audited FROM plans WHERE id = ?", (plan_id,))
+            guard_row = await guard.fetchone()
+            if guard_row is not None and int(guard_row["audited"]) == 1:
+                raise ValueError(
+                    f"plan id={plan_id} is audited; use apply_plan_revision so the "
+                    "direct v2 update cannot bypass revision history"
+                )
+            await self._replace_v2_structure_locked(
+                plan, expected_version=expected_version, updated_at=updated_at
+            )
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+
+        saved = await self.get_plan(plan_id)
+        assert saved is not None
+        return saved
+
+    async def apply_plan_revision(
+        self,
+        plan: TrainingPlan,
+        *,
+        expected_version: int,
+        reason: str,
+        actor: str | None,
+        source: str | None,
+        idempotency_key: str | None,
+        request_fingerprint: str,
+        changes: object,
+        warnings: Sequence[str] = (),
+    ) -> PlanRevision:
+        """Serialize revision writes on this connection.
+
+        Concurrent link/revision requests would otherwise each attempt
+        ``BEGIN IMMEDIATE`` on the same SQLite connection. The lock makes the
+        second writer wait, then observe the first writer's committed state and
+        fail as a normal stale/conflict error instead of a raw operational
+        error.
+        """
+        async with self._revision_write_lock:
+            return await self._apply_plan_revision_locked(
+                plan,
+                expected_version=expected_version,
+                reason=reason,
+                actor=actor,
+                source=source,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+                changes=changes,
+                warnings=warnings,
+            )
+
+    async def _apply_plan_revision_locked(
+        self,
+        plan: TrainingPlan,
+        *,
+        expected_version: int,
+        reason: str,
+        actor: str | None,
+        source: str | None,
+        idempotency_key: str | None,
+        request_fingerprint: str,
+        changes: object,
+        warnings: Sequence[str] = (),
+    ) -> PlanRevision:
+        """Atomically apply an immutable plan revision.
+
+        The plan version and the revision row commit together. A stale
+        ``expected_version`` aborts without any partial mutation. Reusing an
+        idempotency key with the same fingerprint returns the original revision;
+        reusing it with a different fingerprint raises ``ConflictError``.
+        """
+        assert plan.id is not None
+        plan_id = int(plan.id)
+        now = datetime.now(tz=UTC)
+        updated_at = now
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if idempotency_key is not None:
+                existing_cursor = await self._db.execute(
+                    "SELECT * FROM plan_revisions WHERE plan_id = ? AND idempotency_key = ?",
+                    (plan_id, idempotency_key),
+                )
+                existing = await existing_cursor.fetchone()
+                if existing is not None:
+                    if existing["request_fingerprint"] != request_fingerprint:
+                        raise ConflictError(
+                            f"idempotency key {idempotency_key!r} was already used for "
+                            "plan id=" + str(plan_id) + " with a different payload"
+                        )
+                    await self._db.commit()
+                    return replace(
+                        _row_to_plan_revision(existing, include_snapshot=True),
+                        idempotent_replay=True,
+                    )
+
+            row_cursor = await self._db.execute(
+                "SELECT current_revision, status, version FROM plans WHERE id = ?",
+                (plan_id,),
+            )
+            row = await row_cursor.fetchone()
+            if row is None:
+                raise ValueError(f"plan id={plan_id} not found")
+            before = await self.get_plan(plan_id)
+            assert before is not None
+            await self._replace_v2_structure_locked(
+                plan, expected_version=expected_version, updated_at=updated_at
+            )
+            revision_number = int(row["current_revision"]) + 1
+            await self._db.execute(
+                "UPDATE plans SET audited = 1, current_revision = ? WHERE id = ?",
+                (revision_number, plan_id),
+            )
+            applied = await self.get_plan(plan_id)
+            assert applied is not None
+            before_snapshot = plan_snapshot(before)
+            after_snapshot = plan_snapshot(applied)
+            diff = plan_diff(before_snapshot, after_snapshot, operations=changes)
+            insert_cursor = await self._db.execute(
+                "INSERT INTO plan_revisions "
+                "(plan_id, revision, base_version, version, reason, actor, source, "
+                "created_at, idempotency_key, request_fingerprint, snapshot_json, "
+                "diff_json, warnings_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    plan_id,
+                    revision_number,
+                    int(expected_version),
+                    int(expected_version) + 1,
+                    reason,
+                    actor,
+                    source,
+                    _iso(now),
+                    idempotency_key,
+                    request_fingerprint,
+                    json.dumps(after_snapshot, sort_keys=True, separators=(",", ":")),
+                    json.dumps(diff, sort_keys=True, separators=(",", ":")),
+                    json.dumps(list(warnings), separators=(",", ":")),
+                ),
+            )
+            assert insert_cursor.lastrowid is not None
+            revision_id = int(insert_cursor.lastrowid)
+            await self._db.commit()
+        except sqlite3.IntegrityError as exc:
+            await self._db.rollback()
+            raise ConflictError("plan revision conflicts with existing data") from exc
+        except Exception:
+            await self._db.rollback()
+            raise
+
+        revision_cursor = await self._db.execute(
+            "SELECT * FROM plan_revisions WHERE id = ?", (revision_id,)
+        )
+        revision_row = await revision_cursor.fetchone()
+        assert revision_row is not None
+        return _row_to_plan_revision(revision_row, include_snapshot=True)
+
+    async def get_plan_revision(self, plan_id: int, revision: int) -> PlanRevision | None:
+        cursor = await self._db.execute(
+            "SELECT * FROM plan_revisions WHERE plan_id = ? AND revision = ?",
+            (int(plan_id), int(revision)),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_plan_revision(row, include_snapshot=True)
+
+    async def get_plan_revision_by_idempotency_key(
+        self, plan_id: int, idempotency_key: str
+    ) -> PlanRevision | None:
+        cursor = await self._db.execute(
+            "SELECT * FROM plan_revisions WHERE plan_id = ? AND idempotency_key = ?",
+            (int(plan_id), idempotency_key),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_plan_revision(row, include_snapshot=True)
+
+    async def list_plan_revisions(
+        self,
+        plan_id: int,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[PlanRevision]:
+        cursor = await self._db.execute(
+            "SELECT * FROM plan_revisions WHERE plan_id = ? "
+            "ORDER BY revision DESC LIMIT ? OFFSET ?",
+            (int(plan_id), int(limit), int(offset)),
+        )
+        rows = await cursor.fetchall()
+        return [_row_to_plan_revision(row, include_snapshot=False) for row in rows]
+
+    async def _record_lifecycle_revision_locked(
+        self,
+        before: TrainingPlan,
+        after: TrainingPlan,
+        *,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        """Record an audited lifecycle change inside the caller's transaction."""
+        if not before.audited:
+            return
+        revision_number = before.current_revision + 1
+        await self._db.execute(
+            "UPDATE plans SET audited = 1, current_revision = ? WHERE id = ?",
+            (revision_number, int(before.id or 0)),
+        )
+        after = replace(after, current_revision=revision_number)
+        before_snapshot = plan_snapshot(before)
+        after_snapshot = plan_snapshot(after)
+        diff = plan_diff(
+            before_snapshot,
+            after_snapshot,
+            operations=[{"op": "set_status", "status": after.status}],
+        )
+        await self._db.execute(
+            "INSERT INTO plan_revisions "
+            "(plan_id, revision, base_version, version, reason, actor, source, "
+            "created_at, idempotency_key, request_fingerprint, snapshot_json, "
+            "diff_json, warnings_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, '[]')",
+            (
+                int(before.id or 0),
+                revision_number,
+                before.version,
+                after.version,
+                reason,
+                "system:set_plan_status",
+                "planning_service",
+                _iso(now),
+                json.dumps(after_snapshot, sort_keys=True, separators=(",", ":")),
+                json.dumps(diff, sort_keys=True, separators=(",", ":")),
+            ),
+        )
+
+    async def set_plan_status(
+        self,
+        plan_id: int,
+        status: str,
+        *,
+        expected_version: int,
+        replace_active: bool = False,
+    ) -> TrainingPlan:
+        """Atomically change lifecycle status and audit audited plans."""
+        now = datetime.now(tz=UTC)
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await self._db.execute(
+                "SELECT version, status FROM plans WHERE id = ?", (plan_id,)
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise ValueError(f"plan id={plan_id} not found")
+            if int(row["version"]) != int(expected_version):
+                raise ConflictError(
+                    f"plan id={plan_id} version {expected_version} is stale; "
+                    f"current version is {int(row['version'])}"
+                )
+            before_target = await self.get_plan(plan_id)
+            assert before_target is not None
+            if status == "active":
+                active_cursor = await self._db.execute(
+                    "SELECT id FROM plans WHERE status = 'active' AND id <> ?", (plan_id,)
+                )
+                active_row = await active_cursor.fetchone()
+                if active_row is not None:
+                    if not replace_active:
+                        raise ConflictError(
+                            f"plan id={int(active_row['id'])} is already active; "
+                            "archive it first or pass replace_active=true"
+                        )
+                    other_id = int(active_row["id"])
+                    before_other = await self.get_plan(other_id)
+                    assert before_other is not None
+                    await self._db.execute(
+                        "UPDATE plans SET status = 'archived', version = version + 1, "
+                        "updated_at = ? WHERE id = ?",
+                        (_iso(now), other_id),
+                    )
+                    after_other = await self.get_plan(other_id)
+                    assert after_other is not None
+                    await self._record_lifecycle_revision_locked(
+                        before_other,
+                        after_other,
+                        reason="plan archived by activation replacement",
+                        now=now,
+                    )
+            await self._db.execute(
+                "UPDATE plans SET status = ?, version = version + 1, updated_at = ? "
+                "WHERE id = ? AND version = ?",
+                (status, _iso(now), plan_id, int(expected_version)),
+            )
+            after_target = await self.get_plan(plan_id)
+            assert after_target is not None
+            await self._record_lifecycle_revision_locked(
+                before_target,
+                after_target,
+                reason=f"plan status changed to {status}",
+                now=now,
+            )
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+
+        saved = await self.get_plan(plan_id)
+        assert saved is not None
+        return saved
+
+    async def get_active_plan(self) -> TrainingPlan | None:
+        cursor = await self._db.execute("SELECT * FROM plans WHERE status = 'active' LIMIT 1")
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        plan_id = int(row["id"])
+        weeks = await self._fetch_plan_weeks(plan_id)
+        goal_ids = await self.get_plan_goal_links(plan_id)
+        blocks = await self._fetch_plan_blocks(plan_id)
+        return _row_to_plan(row, weeks=weeks, goal_ids=goal_ids, blocks=blocks)
+
+    async def list_planned_workouts(
+        self,
+        *,
+        start: date,
+        end: date,
+        plan_id: int | None = None,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> list[PlannedWorkout]:
+        """Return dated workouts in range plus flexible items in overlapping weeks."""
+        sql = [
+            "SELECT w.*, pw.week_start AS week_start, pw.plan_id AS plan_id",
+            "FROM planned_workouts w",
+            "JOIN plan_weeks pw ON w.week_id = pw.id",
+            "WHERE (",
+            "(w.scheduled_date IS NOT NULL AND w.scheduled_date BETWEEN ? AND ?)",
+            "OR (w.scheduled_date IS NULL AND pw.week_start <= ?",
+            "AND date(pw.week_start, '+6 days') >= ?)",
+            ")",
+        ]
+        params: list[Any] = [
+            _iso(start),
+            _iso(end),
+            _iso(end),
+            _iso(start),
+        ]
+        if plan_id is not None:
+            sql.append("AND pw.plan_id = ?")
+            params.append(int(plan_id))
+        if status is not None:
+            sql.append("AND w.status = ?")
+            params.append(status)
+        sql.append("ORDER BY COALESCE(w.scheduled_date, pw.week_start), pw.week_start, w.position")
+        sql.append("LIMIT ?")
+        params.append(int(limit))
+        cursor = await self._db.execute(" ".join(sql), tuple(params))
+        rows = await cursor.fetchall()
+        workouts: list[PlannedWorkout] = []
+        for row in rows:
+            workout = _row_to_planned_workout(row)
+            workouts.append(
+                replace(
+                    workout,
+                    plan_id=int(row["plan_id"]),
+                    week_start=_parse_iso_date(row["week_start"]),
+                )
+            )
+        return workouts
+
+    async def get_planned_workout(self, workout_id: int) -> PlannedWorkout | None:
+        """Return one planned workout with its parent plan and week metadata."""
+        cursor = await self._db.execute(
+            "SELECT w.*, pw.week_start AS week_start, pw.plan_id AS plan_id "
+            "FROM planned_workouts w "
+            "JOIN plan_weeks pw ON w.week_id = pw.id "
+            "WHERE w.id = ?",
+            (int(workout_id),),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return replace(
+            _row_to_planned_workout(row),
+            plan_id=int(row["plan_id"]),
+            week_start=_parse_iso_date(row["week_start"]),
+        )
+
+    async def find_workout_for_activity(
+        self, activity_source: str, external_activity_id: str
+    ) -> PlannedWorkout | None:
+        """Return the workout linked to a stable activity identity, if any."""
+        cursor = await self._db.execute(
+            "SELECT w.*, pw.week_start AS week_start, pw.plan_id AS plan_id "
+            "FROM planned_workouts w "
+            "JOIN plan_weeks pw ON w.week_id = pw.id "
+            "WHERE w.activity_source = ? AND w.external_activity_id = ?",
+            (activity_source, external_activity_id),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return replace(
+            _row_to_planned_workout(row),
+            plan_id=int(row["plan_id"]),
+            week_start=_parse_iso_date(row["week_start"]),
+        )
+
+    async def find_workouts_for_activities(
+        self, identities: Sequence[tuple[str, str]]
+    ) -> dict[tuple[str, str], PlannedWorkout]:
+        """Return links for many stable activity identities in one query.
+
+        Callers chunk the identities to keep SQL parameters bounded.
+        """
+        if not identities:
+            return {}
+        clauses = " OR ".join(
+            "(w.activity_source = ? AND w.external_activity_id = ?)" for _ in identities
+        )
+        params = [value for identity in identities for value in identity]
+        cursor = await self._db.execute(
+            "SELECT w.*, pw.week_start AS week_start, pw.plan_id AS plan_id "
+            "FROM planned_workouts w "
+            "JOIN plan_weeks pw ON w.week_id = pw.id "
+            f"WHERE {clauses}",
+            params,
+        )
+        rows = await cursor.fetchall()
+        linked: dict[tuple[str, str], PlannedWorkout] = {}
+        for row in rows:
+            identity = (row["activity_source"], row["external_activity_id"])
+            if identity not in linked:
+                linked[identity] = replace(
+                    _row_to_planned_workout(row),
+                    plan_id=int(row["plan_id"]),
+                    week_start=_parse_iso_date(row["week_start"]),
+                )
+        return linked
+
+    def _resolve_block_id(self, week: PlanWeek, block_ids: Sequence[int]) -> int | None:
+        if week.block_id is not None:
+            return int(week.block_id)
+        if week.block_index is None:
+            return None
+        if week.block_index >= len(block_ids):
+            raise ValueError(f"plan week block_index={week.block_index} is outside the block list")
+        return int(block_ids[week.block_index])
+
+    async def _insert_plan_week(
+        self,
+        plan_id: int,
+        week: PlanWeek,
+        position: int,
+        block_id: int | None,
+        created_at: datetime,
+        updated_at: datetime,
+    ) -> int:
+        cursor = await self._db.execute(
+            "INSERT INTO plan_weeks "
+            "(plan_id, week_start, outline, position, block_id, purpose, recovery_week) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                plan_id,
+                _iso(week.week_start),
+                week.outline,
+                position,
+                block_id,
+                week.purpose,
+                None if week.recovery_week is None else int(week.recovery_week),
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+    async def _insert_plan_target(self, week_id: int, target: PlanTarget, position: int) -> int:
+        cursor = await self._db.execute(
+            "INSERT INTO plan_targets "
+            "(week_id, kind, distance_m, duration_s, ascent_m, description, metric, unit, "
+            "min_value, max_value, target_value, position) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                week_id,
+                target.kind,
+                target.distance_m,
+                target.duration_s,
+                target.ascent_m,
+                target.description,
+                target.metric,
+                target.unit,
+                target.min_value,
+                target.max_value,
+                target.target_value,
+                position,
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+    async def _update_plan_target(self, target: PlanTarget, position: int) -> None:
+        assert target.id is not None
+        await self._db.execute(
+            "UPDATE plan_targets SET kind = ?, distance_m = ?, duration_s = ?, "
+            "ascent_m = ?, description = ?, metric = ?, unit = ?, min_value = ?, "
+            "max_value = ?, target_value = ?, position = ? WHERE id = ?",
+            (
+                target.kind,
+                target.distance_m,
+                target.duration_s,
+                target.ascent_m,
+                target.description,
+                target.metric,
+                target.unit,
+                target.min_value,
+                target.max_value,
+                target.target_value,
+                position,
+                int(target.id),
+            ),
+        )
+
+    async def _insert_planned_workout(
+        self,
+        week_id: int,
+        workout: PlannedWorkout,
+        position: int,
+        created_at: datetime,
+        updated_at: datetime,
+    ) -> int:
+        cursor = await self._db.execute(
+            "INSERT INTO planned_workouts "
+            "(week_id, scheduled_date, sport, workout_type, purpose, description, priority, "
+            "flexible, status, distance_min_m, distance_max_m, duration_min_s, "
+            "duration_max_s, ascent_min_m, ascent_max_m, intensity_method, intensity_scale, "
+            "intensity_unit, intensity_min, intensity_max, position, created_at, updated_at, "
+            "activity_source, external_activity_id, link_method, linked_at, "
+            "completion_method) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "?, ?, ?, ?, ?)",
+            self._planned_workout_values(workout, week_id, position, created_at, updated_at),
+        )
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+    async def _update_planned_workout(
+        self,
+        workout: PlannedWorkout,
+        position: int,
+        updated_at: datetime,
+        *,
+        week_id: int,
+    ) -> None:
+        assert workout.id is not None
+        values = self._planned_workout_values(
+            workout,
+            int(week_id),
+            position,
+            workout.created_at or updated_at,
+            updated_at,
+        )
+        await self._db.execute(
+            "UPDATE planned_workouts SET week_id = ?, scheduled_date = ?, sport = ?, "
+            "workout_type = ?, purpose = ?, description = ?, priority = ?, flexible = ?, "
+            "status = ?, distance_min_m = ?, distance_max_m = ?, duration_min_s = ?, "
+            "duration_max_s = ?, ascent_min_m = ?, ascent_max_m = ?, intensity_method = ?, "
+            "intensity_scale = ?, intensity_unit = ?, intensity_min = ?, intensity_max = ?, "
+            "position = ?, updated_at = ?, activity_source = ?, external_activity_id = ?, "
+            "link_method = ?, linked_at = ?, completion_method = ? WHERE id = ?",
+            (
+                values[0],
+                values[1],
+                *values[2:21],
+                values[22],
+                values[23],
+                values[24],
+                values[25],
+                values[26],
+                values[27],
+                int(workout.id),
+            ),
+        )
+
+    @staticmethod
+    def _planned_workout_values(
+        workout: PlannedWorkout,
+        week_id: int,
+        position: int,
+        created_at: datetime,
+        updated_at: datetime,
+    ) -> tuple[Any, ...]:
+        return (
+            week_id,
+            _iso(workout.scheduled_date),
+            workout.sport,
+            workout.workout_type,
+            workout.purpose,
+            workout.description,
+            workout.priority,
+            int(workout.flexible),
+            workout.status,
+            workout.distance_min_m,
+            workout.distance_max_m,
+            workout.duration_min_s,
+            workout.duration_max_s,
+            workout.ascent_min_m,
+            workout.ascent_max_m,
+            workout.intensity_method,
+            workout.intensity_scale,
+            workout.intensity_unit,
+            workout.intensity_min,
+            workout.intensity_max,
+            position,
+            _iso(created_at),
+            _iso(updated_at),
+            workout.activity_source,
+            workout.external_activity_id,
+            workout.link_method,
+            _iso(workout.linked_at),
+            workout.completion_method,
+        )
+
+    async def _delete_plan_workouts_except(self, plan_id: int, kept_ids: set[int]) -> None:
+        if kept_ids:
+            placeholders = ", ".join("?" for _ in kept_ids)
+            await self._db.execute(
+                "DELETE FROM planned_workouts WHERE id IN ("
+                "SELECT w.id FROM planned_workouts w "
+                "JOIN plan_weeks pw ON w.week_id = pw.id "
+                f"WHERE pw.plan_id = ? AND w.id NOT IN ({placeholders}))",
+                (plan_id, *sorted(kept_ids)),
+            )
+        else:
+            await self._db.execute(
+                "DELETE FROM planned_workouts WHERE id IN ("
+                "SELECT w.id FROM planned_workouts w "
+                "JOIN plan_weeks pw ON w.week_id = pw.id WHERE pw.plan_id = ?)",
+                (plan_id,),
+            )
+
+    async def _existing_ids(self, sql: str, value: int) -> set[int]:
+        cursor = await self._db.execute(sql, (value,))
+        rows = await cursor.fetchall()
+        return {int(row["id"]) for row in rows}
+
+    async def _delete_missing(
+        self, table: str, parent_column: str, parent_id: int, kept_ids: set[int]
+    ) -> None:
+        if kept_ids:
+            placeholders = ", ".join("?" for _ in kept_ids)
+            params: list[Any] = [parent_id, *sorted(kept_ids)]
+            await self._db.execute(
+                f"DELETE FROM {table} WHERE {parent_column} = ? AND id NOT IN ({placeholders})",
+                tuple(params),
+            )
+        else:
+            await self._db.execute(f"DELETE FROM {table} WHERE {parent_column} = ?", (parent_id,))
+
+    async def _fetch_plan_blocks(self, plan_id: int) -> list[TrainingBlock]:
+        cursor = await self._db.execute(
+            "SELECT * FROM plan_blocks WHERE plan_id = ? ORDER BY position, id", (plan_id,)
+        )
+        rows = await cursor.fetchall()
+        return [_row_to_training_block(row) for row in rows]
+
     async def set_plan_goal_links(self, plan_id: int, goal_ids: Sequence[int]) -> None:
         """Replace the goal links for a plan. Failed inserts roll back.
 
         Rejects links to soft-deleted or missing goals by raising
         ``ValueError`` instead of relying on FK behaviour alone —
-        ``deleted_at`` is a soft-delete flag, not a missing row.
+        ``deleted_at`` is a soft-delete flag, not a missing row. The audited
+        guard is re-read inside the write transaction so a concurrent audit
+        cannot race a direct link replacement.
         """
-        # Verify plan exists
-        cursor = await self._db.execute("SELECT 1 FROM plans WHERE id = ?", (plan_id,))
-        if (await cursor.fetchone()) is None:
-            raise ValueError(f"plan id={plan_id} not found")
-        # Verify goals exist and are not soft-deleted
-        for goal_id in goal_ids:
-            g_cursor = await self._db.execute(
-                "SELECT deleted_at FROM goals WHERE id = ?", (int(goal_id),)
-            )
-            g_row = await g_cursor.fetchone()
-            if g_row is None:
-                raise ValueError(f"goal id={goal_id} not found")
-            if g_row["deleted_at"] is not None:
-                raise ValueError(f"cannot link to deleted goal id={goal_id}")
         await self._db.execute("BEGIN IMMEDIATE")
         try:
+            cursor = await self._db.execute("SELECT audited FROM plans WHERE id = ?", (plan_id,))
+            plan_row = await cursor.fetchone()
+            if plan_row is None:
+                raise ValueError(f"plan id={plan_id} not found")
+            if int(plan_row["audited"]) == 1:
+                raise ValueError(
+                    f"plan id={plan_id} is audited; change goal links through "
+                    "revise_training_plan so revision history is preserved"
+                )
+            for goal_id in goal_ids:
+                g_cursor = await self._db.execute(
+                    "SELECT deleted_at FROM goals WHERE id = ?", (int(goal_id),)
+                )
+                g_row = await g_cursor.fetchone()
+                if g_row is None:
+                    raise ValueError(f"goal id={goal_id} not found")
+                if g_row["deleted_at"] is not None:
+                    raise ValueError(f"cannot link to deleted goal id={goal_id}")
             await self._db.execute("DELETE FROM plan_goal_links WHERE plan_id = ?", (plan_id,))
             for goal_id in goal_ids:
                 await self._db.execute(
@@ -1249,13 +2472,20 @@ class SQLiteRepository:
         week_rows = await cursor.fetchall()
         weeks: list[PlanWeek] = []
         for wrow in week_rows:
+            week_id = int(wrow["id"])
             targets_cursor = await self._db.execute(
                 "SELECT * FROM plan_targets WHERE week_id = ? ORDER BY position, id",
-                (int(wrow["id"]),),
+                (week_id,),
             )
             target_rows = await targets_cursor.fetchall()
             targets = [_row_to_plan_target(t) for t in target_rows]
-            weeks.append(_row_to_plan_week(wrow, targets=targets))
+            workouts_cursor = await self._db.execute(
+                "SELECT * FROM planned_workouts WHERE week_id = ? ORDER BY position, id",
+                (week_id,),
+            )
+            workout_rows = await workouts_cursor.fetchall()
+            workouts = [_row_to_planned_workout(w) for w in workout_rows]
+            weeks.append(_row_to_plan_week(wrow, targets=targets, workouts=workouts))
         return weeks
 
     async def save_feeling(
@@ -1434,6 +2664,268 @@ class SQLiteRepository:
     async def delete_feeling(self, feeling_id: int) -> None:
         await self._db.execute("DELETE FROM subjective_feelings WHERE id = ?", (feeling_id,))
         await self._db.commit()
+
+    # ------------------------------------------------------------------
+    # Locally authored activity feedback
+    # ------------------------------------------------------------------
+
+    _ACTIVITY_FEEDBACK_SELECT = (
+        "SELECT f.*, "
+        "a.id AS recorded_activity_id, "
+        "a.perceived_effort AS provider_perceived_effort, "
+        "EXISTS(SELECT 1 FROM planned_workouts w WHERE w.id = f.planned_workout_id) "
+        "AS planned_workout_found "
+        "FROM activity_feedback f "
+        "LEFT JOIN activities a "
+        "ON a.source = f.activity_source "
+        "AND a.external_id = f.external_activity_id"
+    )
+
+    async def save_activity_feedback(
+        self,
+        feedback: ActivityFeedback,
+        *,
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
+    ) -> ActivityFeedbackView:
+        """Persist feedback and return it with link evidence.
+
+        Creation validates the optional planned workout and rejects a second
+        feedback record for the same stable activity identity. Corrections
+        only validate the planned workout when the link actually changes, so a
+        record whose linked workout was deleted remains correctable and
+        readable with ``planned_workout_found=false``.
+
+        Supplying an idempotency key makes the write transactional: the same
+        key and canonical fingerprint returns the original row, a different
+        fingerprint is a ``ConflictError``. Validation, uniqueness checks, the
+        write and the ledger entry all happen in one ``BEGIN IMMEDIATE``
+        transaction so a failure leaves no partial state; SQLite integrity
+        failures are surfaced as ``ConflictError`` rather than raw errors.
+        """
+        if idempotency_key is not None:
+            if feedback.id is not None:
+                raise ValueError("idempotency keys apply only to new feedback")
+            if not request_fingerprint:
+                raise ValueError("request_fingerprint is required with an idempotency key")
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if feedback.id is None and idempotency_key is not None:
+                replay = await self._activity_feedback_replay(
+                    idempotency_key, request_fingerprint or ""
+                )
+                if replay is not None:
+                    await self._db.commit()
+                    return replay
+            now = feedback.created_at or datetime.now(tz=UTC)
+            updated_at = feedback.updated_at or now
+            try:
+                if feedback.id is None:
+                    await self._require_planned_workout(feedback.planned_workout_id)
+                    await self._reject_duplicate_feedback(feedback)
+                    feedback_id = await self._insert_activity_feedback(
+                        feedback, created_at=now, updated_at=updated_at
+                    )
+                    if idempotency_key is not None:
+                        await self._db.execute(
+                            "INSERT INTO activity_feedback_idempotency ("
+                            "idempotency_key, request_fingerprint, feedback_id, "
+                            "created_at"
+                            ") VALUES (?, ?, ?, ?)",
+                            (
+                                idempotency_key,
+                                request_fingerprint,
+                                feedback_id,
+                                _iso(now),
+                            ),
+                        )
+                else:
+                    previous = await self._activity_feedback_anchor(feedback.id)
+                    if (
+                        previous["activity_source"] != feedback.activity_source
+                        or previous["external_activity_id"] != feedback.external_activity_id
+                        or bool(previous["is_untracked"]) != feedback.is_untracked
+                    ):
+                        raise ValueError(
+                            "activity feedback identity and untracked mode are immutable"
+                        )
+                    if feedback.planned_workout_id != previous["planned_workout_id"]:
+                        await self._require_planned_workout(feedback.planned_workout_id)
+                    if feedback.is_untracked:
+                        await self._reject_duplicate_feedback(feedback, exclude_id=feedback.id)
+                    await self._update_activity_feedback(feedback, updated_at=updated_at)
+                    feedback_id = feedback.id
+            except sqlite3.IntegrityError as exc:
+                raise ConflictError("activity feedback conflicts with existing data") from exc
+            view = await self._get_activity_feedback_view(feedback_id)
+            if view is None:
+                raise NotFoundError(f"activity feedback {feedback_id} not found")
+            await self._db.commit()
+            return view
+        except Exception:
+            await self._db.rollback()
+            raise
+
+    async def _activity_feedback_replay(
+        self, idempotency_key: str, request_fingerprint: str
+    ) -> ActivityFeedbackView | None:
+        cursor = await self._db.execute(
+            "SELECT request_fingerprint, feedback_id "
+            "FROM activity_feedback_idempotency WHERE idempotency_key = ?",
+            (idempotency_key,),
+        )
+        existing = await cursor.fetchone()
+        if existing is None:
+            return None
+        if str(existing["request_fingerprint"]) != request_fingerprint:
+            raise ConflictError("idempotency key was already used for a different request")
+        stored = await self._get_activity_feedback_view(int(existing["feedback_id"]))
+        if stored is None:
+            raise ConflictError("idempotency key refers to feedback that no longer exists")
+        return stored
+
+    async def _require_planned_workout(self, workout_id: int | None) -> None:
+        if workout_id is None:
+            return
+        cursor = await self._db.execute(
+            "SELECT 1 FROM planned_workouts WHERE id = ?", (workout_id,)
+        )
+        if await cursor.fetchone() is None:
+            raise NotFoundError(f"planned workout {workout_id} not found")
+
+    async def _activity_feedback_anchor(self, feedback_id: int) -> aiosqlite.Row:
+        cursor = await self._db.execute(
+            "SELECT activity_source, external_activity_id, planned_workout_id, "
+            "is_untracked FROM activity_feedback WHERE id = ?",
+            (feedback_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise NotFoundError(f"activity feedback {feedback_id} not found")
+        return row
+
+    async def _reject_duplicate_feedback(
+        self, feedback: ActivityFeedback, *, exclude_id: int | None = None
+    ) -> None:
+        if feedback.is_untracked:
+            cursor = await self._db.execute(
+                "SELECT 1 FROM activity_feedback "
+                "WHERE is_untracked = 1 AND planned_workout_id = ? "
+                "AND (? IS NULL OR id != ?)",
+                (feedback.planned_workout_id, exclude_id, exclude_id),
+            )
+            message = (
+                "feedback already exists for this untracked planned workout; "
+                "use update_activity_feedback"
+            )
+        else:
+            cursor = await self._db.execute(
+                "SELECT 1 FROM activity_feedback "
+                "WHERE activity_source = ? AND external_activity_id = ? "
+                "AND (? IS NULL OR id != ?)",
+                (
+                    feedback.activity_source,
+                    feedback.external_activity_id,
+                    exclude_id,
+                    exclude_id,
+                ),
+            )
+            message = "feedback already exists for this activity; use update_activity_feedback"
+        if await cursor.fetchone() is not None:
+            raise ConflictError(message)
+
+    async def _insert_activity_feedback(
+        self,
+        feedback: ActivityFeedback,
+        *,
+        created_at: datetime,
+        updated_at: datetime,
+    ) -> int:
+        cursor = await self._db.execute(
+            "INSERT INTO activity_feedback ("
+            "activity_source, external_activity_id, planned_workout_id, is_untracked, "
+            "session_rpe, perceived_difficulty, enjoyment, discomfort_notes, notes, "
+            "created_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                feedback.activity_source,
+                feedback.external_activity_id,
+                feedback.planned_workout_id,
+                int(feedback.is_untracked),
+                feedback.session_rpe,
+                feedback.perceived_difficulty,
+                feedback.enjoyment,
+                feedback.discomfort_notes,
+                feedback.notes,
+                _iso(created_at),
+                _iso(updated_at),
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+    async def _update_activity_feedback(
+        self, feedback: ActivityFeedback, *, updated_at: datetime
+    ) -> None:
+        cursor = await self._db.execute(
+            "UPDATE activity_feedback SET planned_workout_id = ?, session_rpe = ?, "
+            "perceived_difficulty = ?, enjoyment = ?, discomfort_notes = ?, "
+            "notes = ?, updated_at = ? WHERE id = ?",
+            (
+                feedback.planned_workout_id,
+                feedback.session_rpe,
+                feedback.perceived_difficulty,
+                feedback.enjoyment,
+                feedback.discomfort_notes,
+                feedback.notes,
+                _iso(updated_at),
+                feedback.id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            raise NotFoundError(f"activity feedback {feedback.id} not found")
+
+    async def _get_activity_feedback_view(self, feedback_id: int) -> ActivityFeedbackView | None:
+        cursor = await self._db.execute(
+            f"{self._ACTIVITY_FEEDBACK_SELECT} WHERE f.id = ?", (feedback_id,)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_activity_feedback_view(row)
+
+    async def get_activity_feedback(self, feedback_id: int) -> ActivityFeedbackView | None:
+        return await self._get_activity_feedback_view(feedback_id)
+
+    async def list_activity_feedback(
+        self,
+        *,
+        activity_source: str | None = None,
+        external_activity_id: str | None = None,
+        planned_workout_id: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[ActivityFeedbackView]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if activity_source is not None:
+            clauses.append("f.activity_source = ?")
+            params.append(activity_source)
+        if external_activity_id is not None:
+            clauses.append("f.external_activity_id = ?")
+            params.append(external_activity_id)
+        if planned_workout_id is not None:
+            clauses.append("f.planned_workout_id = ?")
+            params.append(planned_workout_id)
+        where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+        params.extend([int(limit), int(offset)])
+        cursor = await self._db.execute(
+            f"{self._ACTIVITY_FEEDBACK_SELECT} {where} "
+            "ORDER BY f.created_at DESC, f.id DESC LIMIT ? OFFSET ?",
+            params,
+        )
+        rows = await cursor.fetchall()
+        return [_row_to_activity_feedback_view(row) for row in rows]
 
     # ------------------------------------------------------------------
     # Athlete profile and temporary constraints

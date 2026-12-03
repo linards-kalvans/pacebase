@@ -19,8 +19,8 @@ import hashlib
 import inspect
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
-from datetime import UTC, date, datetime
+from dataclasses import asdict, dataclass, is_dataclass, replace
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -29,6 +29,7 @@ from pacebase.analytics.goals import (
     build_goal_progress,
     plan_goal_progress,
 )
+from pacebase.domain.activity_categories import CATEGORY_ORDER, category_for_activity_type
 from pacebase.domain.entities import (
     AthleteProfile,
     AvailabilityWindow,
@@ -36,13 +37,22 @@ from pacebase.domain.entities import (
     Goal,
     GpxRoute,
     HrvReference,
+    PlannedWorkout,
+    PlanRevision,
+    PlanTarget,
     PlanWeek,
     SubjectiveFeeling,
+    TrainingBlock,
     TrainingConstraint,
     TrainingPlan,
     TrainingZone,
 )
-from pacebase.domain.errors import NotFoundError
+from pacebase.domain.errors import ConflictError, NotFoundError
+from pacebase.domain.plan_revisions import (
+    plan_diff,
+    plan_from_snapshot,
+    plan_snapshot,
+)
 
 
 def _repo_kwargs(func: Any, **kwargs: Any) -> dict[str, Any]:
@@ -89,15 +99,69 @@ class _PlanningRepository(Protocol):
     async def get_plan_goal_links(self, plan_id: int) -> list[int]: ...
 
     # Plans
-    async def save_plan(self, plan: TrainingPlan) -> TrainingPlan: ...
+    async def save_plan(
+        self, plan: TrainingPlan, *, expected_version: int | None = None
+    ) -> TrainingPlan: ...
     async def get_plan(self, plan_id: int) -> TrainingPlan | None: ...
     async def list_plans(
         self,
         *,
         limit: int = 50,
         offset: int = 0,
+        status: str | None = None,
     ) -> list[TrainingPlan]: ...
-    async def delete_plan(self, plan_id: int) -> None: ...
+    async def delete_plan(self, plan_id: int, *, expected_version: int | None = None) -> None: ...
+    async def create_plan_v2(self, plan: TrainingPlan) -> TrainingPlan: ...
+    async def update_plan_v2(
+        self, plan: TrainingPlan, *, expected_version: int
+    ) -> TrainingPlan: ...
+    async def set_plan_status(
+        self,
+        plan_id: int,
+        status: str,
+        *,
+        expected_version: int,
+        replace_active: bool = False,
+    ) -> TrainingPlan: ...
+    async def get_active_plan(self) -> TrainingPlan | None: ...
+    async def list_planned_workouts(
+        self,
+        *,
+        start: date,
+        end: date,
+        plan_id: int | None = None,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> list[PlannedWorkout]: ...
+    async def get_planned_workout(self, workout_id: int) -> PlannedWorkout | None: ...
+    async def find_workout_for_activity(
+        self, activity_source: str, external_activity_id: str
+    ) -> PlannedWorkout | None: ...
+    async def get_activity_by_source(self, source: str, external_id: str) -> Any | None: ...
+    async def apply_plan_revision(
+        self,
+        plan: TrainingPlan,
+        *,
+        expected_version: int,
+        reason: str,
+        actor: str | None,
+        source: str | None,
+        idempotency_key: str | None,
+        request_fingerprint: str,
+        changes: object,
+        warnings: Sequence[str] = (),
+    ) -> PlanRevision: ...
+    async def get_plan_revision(self, plan_id: int, revision: int) -> PlanRevision | None: ...
+    async def get_plan_revision_by_idempotency_key(
+        self, plan_id: int, idempotency_key: str
+    ) -> PlanRevision | None: ...
+    async def list_plan_revisions(
+        self,
+        plan_id: int,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[PlanRevision]: ...
     async def replace_plan(
         self,
         *,
@@ -259,6 +323,1286 @@ _CONSTRAINT_PATCH_KEYS = frozenset({"constraint_type", "scope", "notes", "start_
 _FEELING_RATING_FIELDS = ("energy", "sleep_quality", "soreness", "stress", "motivation")
 _FEELING_PATCH_KEYS = frozenset({*_FEELING_RATING_FIELDS, "note", "timestamp"})
 
+# Phase 2A v2 plan structure input surface.
+_PLAN_V2_PATCH_KEYS = frozenset({"title", "description", "goal_ids", "blocks", "weeks"})
+_PLAN_BLOCK_KEYS = frozenset({"id", "title", "phase", "purpose", "start_date", "end_date"})
+_PLAN_WEEK_V2_KEYS = frozenset(
+    {
+        "id",
+        "week_start",
+        "block_id",
+        "block_index",
+        "purpose",
+        "outline",
+        "recovery_week",
+        "targets",
+        "workouts",
+    }
+)
+_PLAN_TARGET_V2_KEYS = frozenset(
+    {
+        "id",
+        "kind",
+        "distance_m",
+        "duration_s",
+        "ascent_m",
+        "description",
+        "metric",
+        "unit",
+        "min",
+        "max",
+        "target",
+    }
+)
+_PLAN_WORKOUT_KEYS = frozenset(
+    {
+        "id",
+        "scheduled_date",
+        "sport",
+        "workout_type",
+        "purpose",
+        "description",
+        "priority",
+        "flexible",
+        "status",
+        "distance_min_m",
+        "distance_max_m",
+        "duration_min_s",
+        "duration_max_s",
+        "ascent_min_m",
+        "ascent_max_m",
+        "intensity",
+    }
+)
+_PLAN_INTENSITY_KEYS = frozenset({"method", "scale", "unit", "min", "max"})
+_ACTIVITY_LINK_KEYS = frozenset(
+    {
+        "activity_source",
+        "external_activity_id",
+        "link_method",
+        "linked_at",
+        "completion_method",
+    }
+)
+_PLAN_WORKOUT_STATE_KEYS = _PLAN_WORKOUT_KEYS | _ACTIVITY_LINK_KEYS
+_LINK_METHODS = frozenset({"manual", "explicit", "suggested"})
+_COMPLETION_METHODS = frozenset({"linked_activity", "manual_untracked"})
+_PLAN_STATUSES = frozenset({"draft", "active", "completed", "archived"})
+_PLAN_STATUS_TRANSITIONS: dict[str | None, frozenset[str]] = {
+    None: frozenset({"draft", "active", "archived"}),
+    "draft": frozenset({"active", "archived"}),
+    "active": frozenset({"completed", "archived"}),
+    "completed": frozenset({"archived"}),
+    "archived": frozenset(),
+}
+_WORKOUT_STATUSES = frozenset({"planned", "completed", "modified", "skipped", "cancelled"})
+
+_MAX_PLAN_TITLE_LENGTH = 200
+_MAX_PLAN_TEXT_LENGTH = 4000
+_MAX_PLAN_WEEKS = 104
+_MAX_PLAN_BLOCKS = 52
+_MAX_WEEK_TARGETS = 50
+_MAX_WEEK_WORKOUTS = 50
+_MAX_PLANNED_WORKOUT_WINDOW_DAYS = 366
+_MAX_PLANNED_WORKOUTS = 1000
+_MAX_PLAN_REVISION_PAGE = 100
+
+_REVISION_OP_ALIASES = {
+    "update_plan": "update_plan",
+    "replace_structure": "replace_structure",
+    "reschedule_workout": "reschedule_workout",
+    "reschedule": "reschedule_workout",
+    "move_workout": "reschedule_workout",
+    "replace_workout": "replace_workout",
+    "update_workout": "update_workout",
+    "patch_workout": "update_workout",
+    "correct_completed_workout": "correct_completed_workout",
+    "correct_workout": "correct_completed_workout",
+    "insert_workout": "insert_workout",
+    "add_workout": "insert_workout",
+    "cancel_workout": "cancel_workout",
+    "delete_workout": "delete_workout",
+    "remove_workout": "delete_workout",
+    "update_week": "update_week",
+    "patch_week": "update_week",
+    "insert_week": "insert_week",
+    "delete_week": "delete_week",
+    "update_target": "update_target",
+    "patch_target": "update_target",
+    "insert_target": "insert_target",
+    "delete_target": "delete_target",
+    "link_workout_activity": "link_workout_activity",
+    "link_activity": "link_workout_activity",
+    "unlink_workout_activity": "unlink_workout_activity",
+    "unlink_activity": "unlink_workout_activity",
+    "update_workout_status": "update_workout_status",
+    "set_workout_status": "update_workout_status",
+}
+_REVISION_DIRECT_PLAN_KEYS = frozenset({"title", "description", "goal_ids", "blocks", "weeks"})
+_REVISION_OP_KEYS: dict[str, frozenset[str]] = {
+    "update_plan": frozenset({"op", "title", "description", "goal_ids"}),
+    "replace_structure": frozenset({"op", "blocks", "weeks"}),
+    "reschedule_workout": frozenset({"op", "workout_id", "id", "scheduled_date", "week_id"}),
+    "replace_workout": frozenset({"op", "workout_id", "workout"}) | _PLAN_WORKOUT_KEYS,
+    "update_workout": frozenset({"op", "workout_id", "patch"}) | _PLAN_WORKOUT_KEYS,
+    "correct_completed_workout": frozenset({"op", "workout_id", "patch"}) | _PLAN_WORKOUT_KEYS,
+    "insert_workout": frozenset({"op", "week_id", "position", "workout"}) | _PLAN_WORKOUT_KEYS,
+    "cancel_workout": frozenset({"op", "workout_id", "id"}),
+    "delete_workout": frozenset({"op", "workout_id", "id"}),
+    "update_week": frozenset({"op", "week_id", "patch"}) | _PLAN_WEEK_V2_KEYS,
+    "insert_week": frozenset({"op", "week"}) | _PLAN_WEEK_V2_KEYS,
+    "delete_week": frozenset({"op", "week_id", "id"}),
+    "update_target": frozenset({"op", "target_id", "patch"}) | _PLAN_TARGET_V2_KEYS,
+    "insert_target": frozenset({"op", "week_id", "target"}) | _PLAN_TARGET_V2_KEYS,
+    "delete_target": frozenset({"op", "target_id", "id"}),
+    "link_workout_activity": frozenset(
+        {
+            "op",
+            "workout_id",
+            "id",
+            "activity_source",
+            "external_activity_id",
+            "link_method",
+            "status",
+        }
+    ),
+    "unlink_workout_activity": frozenset({"op", "workout_id", "id"}),
+    "update_workout_status": frozenset({"op", "workout_id", "id", "status", "untracked"}),
+}
+
+
+def _bounded_text(
+    value: object, field_name: str, *, max_length: int = _MAX_PLAN_TEXT_LENGTH
+) -> str:
+    text = _patch_text(value, field_name)
+    if len(text) > max_length:
+        raise ValueError(f"{field_name} must be at most {max_length} characters")
+    return text
+
+
+def _bounded_optional_text(
+    value: object, field_name: str, *, max_length: int = _MAX_PLAN_TEXT_LENGTH
+) -> str | None:
+    if value is None:
+        return None
+    return _bounded_text(value, field_name, max_length=max_length)
+
+
+def _optional_output_text(value: object, field_name: str) -> str | None:
+    if value is None:
+        return None
+    return _bounded_text(value, field_name, max_length=200)
+
+
+def _optional_positive_int(value: object, field_name: str) -> int | None:
+    if value is None:
+        return None
+    return _patch_positive_int(value, field_name)
+
+
+def _optional_non_negative_int(value: object, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{field_name} must be a non-negative integer, got {value!r}")
+    return value
+
+
+def _optional_number(value: object, field_name: str) -> float | None:
+    if value is None:
+        return None
+    return _patch_number(value, field_name)
+
+
+def _optional_positive_duration(value: object, field_name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{field_name} must be a positive integer, got {value!r}")
+    return value
+
+
+def _normalise_sport(value: object) -> str:
+    sport = _patch_text(value, "workout sport")
+    if sport in CATEGORY_ORDER:
+        return sport
+    category = category_for_activity_type(sport)
+    if category == "other" and sport.strip().lower() != "other":
+        raise ValueError(
+            f"workout sport must be one of {sorted(CATEGORY_ORDER)} or a recognised "
+            f"activity type, got {sport!r}"
+        )
+    return category
+
+
+def _coerce_intensity(value: object) -> dict[str, Any]:
+    if value is None:
+        return {}
+    item = _patch_mapping(value, "intensity", _PLAN_INTENSITY_KEYS)
+    return {
+        "intensity_method": _bounded_optional_text(item.get("method"), "intensity method"),
+        "intensity_scale": _bounded_optional_text(item.get("scale"), "intensity scale"),
+        "intensity_unit": _bounded_optional_text(item.get("unit"), "intensity unit"),
+        "intensity_min": _optional_number(item.get("min"), "intensity min"),
+        "intensity_max": _optional_number(item.get("max"), "intensity max"),
+    }
+
+
+def _coerce_plan_target_v2(value: object) -> PlanTarget:
+    item = _patch_mapping(value, "plan target", _PLAN_TARGET_V2_KEYS)
+    kind = _bounded_optional_text(item.get("kind"), "plan target kind")
+    metric = _bounded_optional_text(item.get("metric"), "plan target metric")
+    unit = _bounded_optional_text(item.get("unit"), "plan target unit")
+    return PlanTarget(
+        id=_optional_positive_int(item.get("id"), "plan target id"),
+        kind=kind,
+        distance_m=_optional_number(item.get("distance_m"), "distance_m"),
+        duration_s=_optional_positive_duration(item.get("duration_s"), "duration_s"),
+        ascent_m=_optional_number(item.get("ascent_m"), "ascent_m"),
+        description=_bounded_optional_text(item.get("description"), "target description"),
+        metric=metric,
+        unit=unit,
+        min_value=_optional_number(item.get("min"), "target min"),
+        max_value=_optional_number(item.get("max"), "target max"),
+        target_value=_optional_number(item.get("target"), "target value"),
+    )
+
+
+def _coerce_planned_workout_v2(value: object) -> PlannedWorkout:
+    item = _patch_mapping(value, "planned workout", _PLAN_WORKOUT_STATE_KEYS)
+    intensity = _coerce_intensity(item.get("intensity"))
+    priority = item.get("priority")
+    status = item.get("status")
+    flexible = item.get("flexible", False)
+    if not isinstance(flexible, bool):
+        raise TypeError("flexible must be a boolean")
+    return PlannedWorkout(
+        id=_optional_positive_int(item.get("id"), "planned workout id"),
+        scheduled_date=(
+            None
+            if item.get("scheduled_date") is None
+            else _patch_date(item["scheduled_date"], "scheduled_date")
+        ),
+        sport=_normalise_sport(item.get("sport")),
+        workout_type=_bounded_text(item.get("workout_type"), "workout_type"),
+        purpose=_bounded_optional_text(item.get("purpose"), "workout purpose"),
+        description=_bounded_optional_text(item.get("description"), "workout description"),
+        priority="normal" if priority is None else _bounded_text(priority, "workout priority"),
+        flexible=flexible,
+        status="planned" if status is None else _bounded_text(status, "workout status"),
+        activity_source=_bounded_optional_text(
+            item.get("activity_source"), "activity_source", max_length=200
+        ),
+        external_activity_id=_bounded_optional_text(
+            item.get("external_activity_id"), "external_activity_id", max_length=200
+        ),
+        link_method=_bounded_optional_text(item.get("link_method"), "link_method"),
+        linked_at=_optional_datetime(item.get("linked_at"), "linked_at"),
+        completion_method=_bounded_optional_text(
+            item.get("completion_method"), "completion_method"
+        ),
+        distance_min_m=_optional_number(item.get("distance_min_m"), "distance_min_m"),
+        distance_max_m=_optional_number(item.get("distance_max_m"), "distance_max_m"),
+        duration_min_s=_optional_positive_duration(item.get("duration_min_s"), "duration_min_s"),
+        duration_max_s=_optional_positive_duration(item.get("duration_max_s"), "duration_max_s"),
+        ascent_min_m=_optional_number(item.get("ascent_min_m"), "ascent_min_m"),
+        ascent_max_m=_optional_number(item.get("ascent_max_m"), "ascent_max_m"),
+        **intensity,
+    )
+
+
+def _coerce_plan_week_v2(value: object) -> PlanWeek:
+    item = _patch_mapping(value, "plan week", _PLAN_WEEK_V2_KEYS)
+    raw_targets = item.get("targets", [])
+    raw_workouts = item.get("workouts", [])
+    if not isinstance(raw_targets, list):
+        raise TypeError("plan week targets must be a list")
+    if not isinstance(raw_workouts, list):
+        raise TypeError("plan week workouts must be a list")
+    if len(raw_targets) > _MAX_WEEK_TARGETS:
+        raise ValueError(f"plan week may contain at most {_MAX_WEEK_TARGETS} targets")
+    if len(raw_workouts) > _MAX_WEEK_WORKOUTS:
+        raise ValueError(f"plan week may contain at most {_MAX_WEEK_WORKOUTS} workouts")
+    recovery = item.get("recovery_week")
+    if recovery is not None and not isinstance(recovery, bool):
+        raise TypeError("recovery_week must be a boolean or None")
+    return PlanWeek(
+        id=_optional_positive_int(item.get("id"), "plan week id"),
+        week_start=_patch_date(item.get("week_start"), "week_start"),
+        block_id=_optional_positive_int(item.get("block_id"), "block_id"),
+        block_index=_optional_non_negative_int(item.get("block_index"), "block_index"),
+        purpose=_bounded_optional_text(item.get("purpose"), "week purpose"),
+        outline=_bounded_optional_text(item.get("outline"), "week outline"),
+        recovery_week=recovery,
+        targets=[_coerce_plan_target_v2(target) for target in raw_targets],
+        workouts=[_coerce_planned_workout_v2(workout) for workout in raw_workouts],
+    )
+
+
+def _coerce_training_block_v2(value: object) -> TrainingBlock:
+    item = _patch_mapping(value, "training block", _PLAN_BLOCK_KEYS)
+    return TrainingBlock(
+        id=_optional_positive_int(item.get("id"), "training block id"),
+        title=_bounded_text(item.get("title"), "training block title", max_length=200),
+        phase=_bounded_optional_text(item.get("phase"), "training block phase"),
+        purpose=_bounded_optional_text(item.get("purpose"), "training block purpose"),
+        start_date=_patch_date(item.get("start_date"), "start_date"),
+        end_date=_patch_date(item.get("end_date"), "end_date"),
+    )
+
+
+def _reject_create_activity_links(weeks: Sequence[object]) -> None:
+    """Creation may not pre-seed activity links; use the explicit link API.
+
+    Link state is audited transition data, not initial plan structure. Reject
+    every supplied link field, including null values, so a caller cannot bypass
+    activity existence and global-uniqueness validation through creation.
+    """
+    for week in weeks:
+        if not isinstance(week, Mapping):
+            continue
+        raw_workouts = week.get("workouts", [])
+        if not isinstance(raw_workouts, list):
+            continue
+        for workout in raw_workouts:
+            if not isinstance(workout, Mapping):
+                continue
+            supplied = sorted(_ACTIVITY_LINK_KEYS.intersection(workout))
+            if supplied:
+                raise ValueError(
+                    "create_training_plan_v2 cannot set activity link field(s) "
+                    f"{supplied}; create the workout first and use "
+                    "link_workout_activity"
+                )
+
+
+def _validate_complete_structure_payload(
+    existing: TrainingPlan,
+    blocks: Sequence[TrainingBlock],
+    weeks: Sequence[PlanWeek],
+) -> None:
+    """Require a complete structural payload when replacing blocks/weeks.
+
+    The v2 update surface is an explicit full replacement. To prevent a partial
+    payload from silently deleting stable block, week, target or workout rows,
+    every existing id must be supplied again. New items may omit ids.
+    """
+    existing_block_ids = {block.id for block in existing.blocks if block.id is not None}
+    provided_block_ids = {block.id for block in blocks if block.id is not None}
+    missing_blocks = existing_block_ids - provided_block_ids
+    if missing_blocks:
+        raise ValueError(
+            "blocks replacement requires every existing block id; missing "
+            f"{sorted(missing_blocks)}. Omit 'blocks'/'weeks' to keep the current structure."
+        )
+
+    existing_weeks = {week.id: week for week in existing.weeks if week.id is not None}
+    provided_weeks = {week.id: week for week in weeks if week.id is not None}
+    missing_weeks = set(existing_weeks) - set(provided_weeks)
+    if missing_weeks:
+        raise ValueError(
+            "weeks replacement requires every existing week id; missing "
+            f"{sorted(missing_weeks)}. Omit 'blocks'/'weeks' to keep the current structure."
+        )
+    existing_target_ids = {
+        target.id for week in existing.weeks for target in week.targets if target.id is not None
+    }
+    provided_target_ids = {
+        target.id for week in weeks for target in week.targets if target.id is not None
+    }
+    missing_targets = existing_target_ids - provided_target_ids
+    if missing_targets:
+        raise ValueError(
+            "weeks replacement requires every existing target id; "
+            f"missing {sorted(missing_targets)}"
+        )
+    existing_workout_ids = {
+        workout.id for week in existing.weeks for workout in week.workouts if workout.id is not None
+    }
+    provided_workout_ids = {
+        workout.id for week in weeks for workout in week.workouts if workout.id is not None
+    }
+    missing_workouts = existing_workout_ids - provided_workout_ids
+    if missing_workouts:
+        raise ValueError(
+            "weeks replacement requires every existing workout id; "
+            f"missing {sorted(missing_workouts)}"
+        )
+
+
+def _duplicate_stable_id_errors(plan: TrainingPlan) -> list[str]:
+    errors: list[str] = []
+
+    def check(label: str, ids: list[int | None]) -> None:
+        seen: set[int] = set()
+        duplicates: set[int] = set()
+        for item_id in ids:
+            if item_id is None:
+                continue
+            if item_id in seen:
+                duplicates.add(item_id)
+            seen.add(item_id)
+        for item_id in sorted(duplicates):
+            errors.append(f"duplicate {label} id={item_id}")
+
+    check("training block", [block.id for block in plan.blocks])
+    check("plan week", [week.id for week in plan.weeks])
+    check(
+        "plan target",
+        [target.id for week in plan.weeks for target in week.targets],
+    )
+    check(
+        "planned workout",
+        [workout.id for week in plan.weeks for workout in week.workouts],
+    )
+    return errors
+
+
+def _validate_plan_v2_limits(plan: TrainingPlan) -> None:
+    if len(plan.weeks) > _MAX_PLAN_WEEKS:
+        raise ValueError(f"plan may contain at most {_MAX_PLAN_WEEKS} weeks")
+    if len(plan.blocks) > _MAX_PLAN_BLOCKS:
+        raise ValueError(f"plan may contain at most {_MAX_PLAN_BLOCKS} blocks")
+    duplicate_errors = _duplicate_stable_id_errors(plan)
+    if duplicate_errors:
+        raise ValueError("; ".join(duplicate_errors))
+    for week in plan.weeks:
+        assert week.week_start is not None
+        for workout in week.workouts:
+            if workout.scheduled_date is None:
+                continue
+            week_end = week.week_start + timedelta(days=6)
+            if not (week.week_start <= workout.scheduled_date <= week_end):
+                raise ValueError(
+                    f"workout scheduled_date {workout.scheduled_date} must fall within "
+                    f"its week {week.week_start}..{week_end}"
+                )
+
+
+@dataclass(frozen=True)
+class PlanRevisionValidation:
+    """Result of a non-persistent revision dry run."""
+
+    plan_id: int
+    expected_version: int
+    current_version: int
+    valid: bool
+    errors: list[str]
+    warnings: list[str]
+    operations: list[dict[str, Any]]
+    diff: dict[str, object]
+    proposed_plan: TrainingPlan | None
+
+
+@dataclass(frozen=True)
+class PlanRevisionResult:
+    """Result of an applied or idempotently replayed revision."""
+
+    plan: TrainingPlan
+    revision: PlanRevision
+    warnings: list[str]
+    idempotent_replay: bool = False
+
+
+def _jsonable(value: object) -> object:
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_jsonable(item) for item in value]
+    if isinstance(value, date | datetime):
+        return value.isoformat()
+    if is_dataclass(value) and not isinstance(value, type):
+        return _jsonable(asdict(value))
+    return value
+
+
+def _revision_fingerprint(
+    *,
+    plan_id: int,
+    expected_version: int,
+    changes: object,
+    reason: str,
+    actor: str | None,
+    source: str | None,
+) -> str:
+    canonical = json.dumps(
+        _jsonable(
+            {
+                "plan_id": plan_id,
+                "expected_version": expected_version,
+                "changes": changes,
+                "reason": reason,
+                "actor": actor,
+                "source": source,
+            }
+        ),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _target_input_payload(target: PlanTarget) -> dict[str, Any]:
+    return {
+        "id": target.id,
+        "kind": target.kind,
+        "distance_m": target.distance_m,
+        "duration_s": target.duration_s,
+        "ascent_m": target.ascent_m,
+        "description": target.description,
+        "metric": target.metric,
+        "unit": target.unit,
+        "min": target.min_value,
+        "max": target.max_value,
+        "target": target.target_value,
+    }
+
+
+def _workout_input_payload(workout: PlannedWorkout) -> dict[str, Any]:
+    intensity: dict[str, Any] | None = None
+    if workout.intensity_method is not None:
+        intensity = {
+            "method": workout.intensity_method,
+            "scale": workout.intensity_scale,
+            "unit": workout.intensity_unit,
+            "min": workout.intensity_min,
+            "max": workout.intensity_max,
+        }
+    return {
+        "id": workout.id,
+        "scheduled_date": (workout.scheduled_date.isoformat() if workout.scheduled_date else None),
+        "sport": workout.sport,
+        "workout_type": workout.workout_type,
+        "purpose": workout.purpose,
+        "description": workout.description,
+        "priority": workout.priority,
+        "flexible": workout.flexible,
+        "status": workout.status,
+        "activity_source": workout.activity_source,
+        "external_activity_id": workout.external_activity_id,
+        "link_method": workout.link_method,
+        "linked_at": workout.linked_at.isoformat() if workout.linked_at else None,
+        "completion_method": workout.completion_method,
+        "distance_min_m": workout.distance_min_m,
+        "distance_max_m": workout.distance_max_m,
+        "duration_min_s": workout.duration_min_s,
+        "duration_max_s": workout.duration_max_s,
+        "ascent_min_m": workout.ascent_min_m,
+        "ascent_max_m": workout.ascent_max_m,
+        "intensity": intensity,
+    }
+
+
+def _week_input_payload(week: PlanWeek) -> dict[str, Any]:
+    return {
+        "id": week.id,
+        "week_start": week.week_start.isoformat() if week.week_start else None,
+        "block_id": week.block_id,
+        "block_index": week.block_index,
+        "purpose": week.purpose,
+        "outline": week.outline,
+        "recovery_week": week.recovery_week,
+        "targets": [_target_input_payload(target) for target in week.targets],
+        "workouts": [_workout_input_payload(workout) for workout in week.workouts],
+    }
+
+
+def _block_input_payload(block: TrainingBlock) -> dict[str, Any]:
+    return {
+        "id": block.id,
+        "title": block.title,
+        "phase": block.phase,
+        "purpose": block.purpose,
+        "start_date": block.start_date.isoformat() if block.start_date else None,
+        "end_date": block.end_date.isoformat() if block.end_date else None,
+    }
+
+
+def _normalise_revision_operations(
+    changes: object,
+    existing: TrainingPlan,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Normalise accepted change shapes into a deterministic operation list."""
+    errors: list[str] = []
+    raw_operations: list[object]
+    if isinstance(changes, Mapping):
+        if "operations" in changes:
+            siblings = set(changes) - {"operations"}
+            if siblings:
+                return [], [
+                    f"changes cannot mix operations with sibling field(s): {sorted(siblings)}"
+                ]
+            raw_value = changes["operations"]
+            if not isinstance(raw_value, list):
+                return [], ["changes.operations must be a list"]
+            raw_operations = list(raw_value)
+        elif "op" in changes:
+            raw_operations = [changes]
+        else:
+            raw_operations = []
+            plan_patch = {
+                key: changes[key] for key in ("title", "description", "goal_ids") if key in changes
+            }
+            if plan_patch:
+                raw_operations.append({"op": "update_plan", **plan_patch})
+            if "blocks" in changes or "weeks" in changes:
+                raw_operations.append(
+                    {
+                        "op": "replace_structure",
+                        "blocks": changes.get(
+                            "blocks",
+                            [_block_input_payload(block) for block in existing.blocks],
+                        ),
+                        "weeks": changes.get(
+                            "weeks",
+                            [_week_input_payload(week) for week in existing.weeks],
+                        ),
+                    }
+                )
+            unknown = set(changes) - _REVISION_DIRECT_PLAN_KEYS
+            if unknown:
+                errors.append(f"changes contains unknown field(s): {sorted(unknown)}")
+    elif isinstance(changes, list | tuple):
+        raw_operations = list(changes)
+    else:
+        return [], ["changes must be an object or a list of operations"]
+
+    if not raw_operations and not errors:
+        errors.append("changes must contain at least one operation")
+
+    operations: list[dict[str, Any]] = []
+    for index, raw in enumerate(raw_operations):
+        if not isinstance(raw, Mapping):
+            errors.append(f"operation[{index}] must be an object")
+            continue
+        operation = dict(raw)
+        raw_name = operation.get("op")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            errors.append(f"operation[{index}] requires a non-blank op")
+            continue
+        canonical = _REVISION_OP_ALIASES.get(raw_name)
+        if canonical is None:
+            errors.append(f"operation[{index}] has unknown op {raw_name!r}")
+            continue
+        allowed = _REVISION_OP_KEYS[canonical]
+        unknown = set(operation) - allowed
+        if unknown:
+            errors.append(
+                f"operation[{index}] ({canonical}) contains unknown field(s): {sorted(unknown)}"
+            )
+            continue
+        operation["op"] = canonical
+        operations.append(operation)
+    return operations, errors
+
+
+def _operation_entity_id(operation: Mapping[str, Any], field: str) -> object:
+    if field in operation:
+        return operation[field]
+    return operation.get("id")
+
+
+def _find_week_index(plan: TrainingPlan, week_id: object) -> tuple[int, PlanWeek]:
+    parsed_id = _patch_positive_int(week_id, "week_id")
+    for index, week in enumerate(plan.weeks):
+        if week.id == parsed_id:
+            return index, week
+    raise ValueError(f"week id={parsed_id} not found in plan id={plan.id}")
+
+
+def _find_workout(
+    plan: TrainingPlan, workout_id: object
+) -> tuple[int, int, PlanWeek, PlannedWorkout]:
+    parsed_id = _patch_positive_int(workout_id, "workout_id")
+    for week_index, week in enumerate(plan.weeks):
+        for workout_index, workout in enumerate(week.workouts):
+            if workout.id == parsed_id:
+                return week_index, workout_index, week, workout
+    raise ValueError(f"workout id={parsed_id} not found in plan id={plan.id}")
+
+
+def _find_target(plan: TrainingPlan, target_id: object) -> tuple[int, int, PlanWeek, PlanTarget]:
+    parsed_id = _patch_positive_int(target_id, "target_id")
+    for week_index, week in enumerate(plan.weeks):
+        for target_index, target in enumerate(week.targets):
+            if target.id == parsed_id:
+                return week_index, target_index, week, target
+    raise ValueError(f"target id={parsed_id} not found in plan id={plan.id}")
+
+
+def _bind_week_workouts(plan: TrainingPlan, week: PlanWeek) -> PlanWeek:
+    """Rebind coerced workout inputs to their proposed parent week."""
+    return replace(
+        week,
+        workouts=[_workout_in_week(plan, workout, week) for workout in week.workouts],
+    )
+
+
+def _validate_week_ownership(plan: TrainingPlan, week: PlanWeek) -> None:
+    block_ids = {block.id for block in plan.blocks if block.id is not None}
+    if week.block_id is not None and week.block_id not in block_ids:
+        raise ValueError(
+            f"plan week references block id={week.block_id} that does not belong "
+            f"to plan id={plan.id}"
+        )
+    if week.block_index is not None and week.block_index >= len(plan.blocks):
+        raise ValueError(f"plan week block_index={week.block_index} is outside the plan block list")
+
+
+def _replace_week(plan: TrainingPlan, index: int, week: PlanWeek) -> TrainingPlan:
+    weeks = list(plan.weeks)
+    weeks[index] = week
+    return replace(plan, weeks=weeks)
+
+
+def _workout_in_week(plan: TrainingPlan, workout: PlannedWorkout, week: PlanWeek) -> PlannedWorkout:
+    return replace(
+        workout,
+        week_id=week.id,
+        plan_id=plan.id,
+        week_start=week.week_start,
+    )
+
+
+def _operation_payload(
+    operation: Mapping[str, Any],
+    key: str,
+    *,
+    excluded: frozenset[str],
+) -> dict[str, Any]:
+    nested = operation.get(key)
+    if nested is not None:
+        if not isinstance(nested, Mapping):
+            raise TypeError(f"{key} must be an object")
+        return dict(nested)
+    return {field: value for field, value in operation.items() if field not in excluded}
+
+
+def _guard_completed_workout(
+    workout: PlannedWorkout, *, operation: str, allow_correction: bool
+) -> None:
+    if allow_correction:
+        return
+    if workout.status == "completed":
+        raise ValueError(
+            f"completed workout id={workout.id} cannot be changed by {operation}; "
+            "use correct_completed_workout for an explicit audited correction"
+        )
+    if workout.activity_source is not None:
+        raise ValueError(
+            f"activity-linked workout id={workout.id} cannot be changed by "
+            f"{operation}; unlink it first or use correct_completed_workout for "
+            "an explicit audited correction"
+        )
+
+
+def _apply_revision_op(
+    plan: TrainingPlan, operation: Mapping[str, Any], *, now: datetime
+) -> tuple[TrainingPlan, int | None]:
+    name = str(operation["op"])
+
+    if name == "update_plan":
+        updates: dict[str, Any] = {}
+        if "title" in operation:
+            updates["title"] = _bounded_text(
+                operation["title"], "title", max_length=_MAX_PLAN_TITLE_LENGTH
+            )
+        if "description" in operation:
+            updates["description"] = _bounded_optional_text(operation["description"], "description")
+        if "goal_ids" in operation:
+            raw_goals = operation["goal_ids"]
+            if not isinstance(raw_goals, list):
+                raise TypeError("goal_ids must be a list of integers")
+            updates["goal_ids"] = [_patch_positive_int(goal_id, "goal id") for goal_id in raw_goals]
+        if not updates:
+            raise ValueError("update_plan requires at least one plan field")
+        return replace(plan, **updates), None
+
+    if name == "replace_structure":
+        if "blocks" not in operation or "weeks" not in operation:
+            raise ValueError("replace_structure requires blocks and weeks")
+        raw_blocks = operation["blocks"]
+        raw_weeks = operation["weeks"]
+        if not isinstance(raw_blocks, list) or not isinstance(raw_weeks, list):
+            raise TypeError("replace_structure blocks and weeks must be lists")
+        blocks = [_coerce_training_block_v2(block) for block in raw_blocks]
+        weeks = [_coerce_plan_week_v2(week) for week in raw_weeks]
+        existing_block_ids = {block.id for block in plan.blocks if block.id is not None}
+        existing_week_ids = {week.id for week in plan.weeks if week.id is not None}
+        existing_target_week: dict[int, int | None] = {
+            target.id: week.id
+            for week in plan.weeks
+            for target in week.targets
+            if target.id is not None
+        }
+        existing_workout_ids = {
+            workout.id for week in plan.weeks for workout in week.workouts if workout.id is not None
+        }
+        for block in blocks:
+            if block.id is not None and block.id not in existing_block_ids:
+                raise ValueError(
+                    f"training block id={block.id} does not belong to plan id={plan.id}"
+                )
+        supplied_block_ids = {block.id for block in blocks if block.id is not None}
+        for week in weeks:
+            if week.id is not None and week.id not in existing_week_ids:
+                raise ValueError(f"plan week id={week.id} does not belong to plan id={plan.id}")
+            if week.block_id is not None and week.block_id not in supplied_block_ids:
+                raise ValueError(
+                    f"plan week references block id={week.block_id} that is not "
+                    "part of the replacement"
+                )
+            if week.block_index is not None and week.block_index >= len(blocks):
+                raise ValueError("plan week block_index is outside the block list")
+            for target in week.targets:
+                if target.id is not None:
+                    if target.id not in existing_target_week:
+                        raise ValueError(
+                            f"plan target id={target.id} does not belong to plan id={plan.id}"
+                        )
+                    if existing_target_week[target.id] != week.id:
+                        raise ValueError(
+                            f"plan target id={target.id} does not belong to week id={week.id}"
+                        )
+            for workout in week.workouts:
+                if workout.id is not None and workout.id not in existing_workout_ids:
+                    raise ValueError(
+                        f"planned workout id={workout.id} does not belong to plan id={plan.id}"
+                    )
+        bound_weeks = [_bind_week_workouts(plan, week) for week in weeks]
+        return replace(plan, blocks=blocks, weeks=bound_weeks, structure_version=2), None
+
+    if name == "reschedule_workout":
+        week_index, _, week, workout = _find_workout(
+            plan, _operation_entity_id(operation, "workout_id")
+        )
+        _guard_completed_workout(workout, operation=name, allow_correction=False)
+        date_provided = "scheduled_date" in operation
+        if date_provided:
+            raw_date = operation.get("scheduled_date")
+            scheduled_date = None if raw_date is None else _patch_date(raw_date, "scheduled_date")
+        else:
+            scheduled_date = workout.scheduled_date
+        target_index = week_index
+        target_week = week
+        if operation.get("week_id") is not None:
+            target_index, target_week = _find_week_index(plan, operation["week_id"])
+        elif date_provided and scheduled_date is not None:
+            for candidate_index, candidate in enumerate(plan.weeks):
+                assert candidate.week_start is not None
+                if (
+                    candidate.week_start
+                    <= scheduled_date
+                    <= (candidate.week_start + timedelta(days=6))
+                ):
+                    target_index = candidate_index
+                    target_week = candidate
+                    break
+            else:
+                raise ValueError(f"no plan week contains scheduled_date {scheduled_date}")
+        if scheduled_date is None and not workout.flexible:
+            raise ValueError("undated reschedule requires a flexible workout")
+        rescheduled = _workout_in_week(
+            plan, replace(workout, scheduled_date=scheduled_date), target_week
+        )
+        weeks = list(plan.weeks)
+        if target_index == week_index:
+            workouts = list(week.workouts)
+            workouts[_find_workout_position(week, workout.id)] = rescheduled
+            weeks[week_index] = replace(week, workouts=workouts)
+        else:
+            source_workouts = [item for item in week.workouts if item.id != workout.id]
+            target_workouts = list(target_week.workouts) + [rescheduled]
+            weeks[week_index] = replace(week, workouts=source_workouts)
+            weeks[target_index] = replace(target_week, workouts=target_workouts)
+        return replace(plan, weeks=weeks), None
+
+    if name in {"replace_workout", "update_workout", "correct_completed_workout"}:
+        week_index, workout_index, week, workout = _find_workout(plan, operation.get("workout_id"))
+        allow_correction = name == "correct_completed_workout"
+        _guard_completed_workout(workout, operation=name, allow_correction=allow_correction)
+        excluded = frozenset({"op", "workout_id", "workout", "patch"})
+        if name == "replace_workout":
+            payload = _operation_payload(operation, "workout", excluded=excluded)
+            if not payload:
+                raise ValueError("replace_workout requires a workout payload")
+        else:
+            payload = _workout_input_payload(workout)
+            if "patch" in operation:
+                patch = operation["patch"]
+                if not isinstance(patch, Mapping):
+                    raise TypeError("workout patch must be an object")
+                patch_fields = dict(patch)
+            else:
+                patch_fields = {
+                    key: value
+                    for key, value in operation.items()
+                    if key not in {"op", "workout_id", "patch"}
+                }
+            unknown = set(patch_fields) - _PLAN_WORKOUT_KEYS
+            if unknown:
+                raise ValueError(f"workout patch contains unknown field(s): {sorted(unknown)}")
+            payload.update(patch_fields)
+        payload["id"] = workout.id
+        replacement = _workout_in_week(plan, _coerce_planned_workout_v2(payload), week)
+        workouts = list(week.workouts)
+        workouts[workout_index] = replacement
+        updated_week = replace(week, workouts=workouts)
+        return _replace_week(plan, week_index, updated_week), (
+            workout.id if allow_correction and workout.id is not None else None
+        )
+
+    if name == "insert_workout":
+        week_index, week = _find_week_index(plan, _operation_entity_id(operation, "week_id"))
+        payload = _operation_payload(
+            operation, "workout", excluded=frozenset({"op", "week_id", "workout", "position"})
+        )
+        if not payload:
+            raise ValueError("insert_workout requires a workout payload")
+        if payload.get("id") is not None:
+            raise ValueError("insert_workout must not supply an id")
+        inserted = _workout_in_week(plan, _coerce_planned_workout_v2(payload), week)
+        workouts = list(week.workouts)
+        position = operation.get("position")
+        if position is None:
+            workouts.append(inserted)
+        else:
+            parsed_position = _optional_non_negative_int(position, "position")
+            assert parsed_position is not None
+            workouts.insert(min(parsed_position, len(workouts)), inserted)
+        return _replace_week(plan, week_index, replace(week, workouts=workouts)), None
+
+    if name in {"cancel_workout", "delete_workout"}:
+        week_index, workout_index, week, workout = _find_workout(plan, operation.get("workout_id"))
+        _guard_completed_workout(workout, operation=name, allow_correction=False)
+        workouts = list(week.workouts)
+        if name == "cancel_workout":
+            workouts[workout_index] = replace(workout, status="cancelled")
+        else:
+            workouts.pop(workout_index)
+        return _replace_week(plan, week_index, replace(week, workouts=workouts)), None
+
+    if name == "update_week":
+        week_index, week = _find_week_index(plan, _operation_entity_id(operation, "week_id"))
+        payload = _week_input_payload(week)
+        if "patch" in operation:
+            patch = operation["patch"]
+            if not isinstance(patch, Mapping):
+                raise TypeError("week patch must be an object")
+            patch_fields = dict(patch)
+        else:
+            patch_fields = {
+                key: value
+                for key, value in operation.items()
+                if key not in {"op", "week_id", "patch"}
+            }
+        unknown = set(patch_fields) - _PLAN_WEEK_V2_KEYS
+        if unknown:
+            raise ValueError(f"week patch contains unknown field(s): {sorted(unknown)}")
+        if patch_fields.get("id") not in (None, week.id):
+            raise ValueError("week patch cannot change the stable week id")
+        payload.update(patch_fields)
+        payload["id"] = week.id
+        updated_week = _bind_week_workouts(plan, _coerce_plan_week_v2(payload))
+        _validate_week_ownership(plan, updated_week)
+        return _replace_week(plan, week_index, updated_week), None
+
+    if name == "insert_week":
+        payload = _operation_payload(operation, "week", excluded=frozenset({"op", "week"}))
+        if not payload:
+            raise ValueError("insert_week requires a week payload")
+        if payload.get("id") is not None:
+            raise ValueError("insert_week must not supply an id")
+        inserted_week = _bind_week_workouts(plan, _coerce_plan_week_v2(payload))
+        _validate_week_ownership(plan, inserted_week)
+        return replace(plan, weeks=[*plan.weeks, inserted_week]), None
+
+    if name == "delete_week":
+        week_index, week = _find_week_index(plan, _operation_entity_id(operation, "week_id"))
+        if any(
+            workout.status == "completed" or workout.activity_source is not None
+            for workout in week.workouts
+        ):
+            raise ValueError(
+                f"week id={week.id} contains a completed or activity-linked workout "
+                "and cannot be deleted"
+            )
+        weeks = list(plan.weeks)
+        weeks.pop(week_index)
+        return replace(plan, weeks=weeks), None
+
+    if name in {"update_target", "delete_target"}:
+        week_index, target_index, week, target = _find_target(
+            plan, _operation_entity_id(operation, "target_id")
+        )
+        targets = list(week.targets)
+        if name == "delete_target":
+            targets.pop(target_index)
+        else:
+            payload = _target_input_payload(target)
+            if "patch" in operation:
+                patch = operation["patch"]
+                if not isinstance(patch, Mapping):
+                    raise TypeError("target patch must be an object")
+                patch_fields = dict(patch)
+            else:
+                patch_fields = {
+                    key: value
+                    for key, value in operation.items()
+                    if key not in {"op", "target_id", "patch"}
+                }
+            unknown = set(patch_fields) - _PLAN_TARGET_V2_KEYS
+            if unknown:
+                raise ValueError(f"target patch contains unknown field(s): {sorted(unknown)}")
+            if patch_fields.get("id") not in (None, target.id):
+                raise ValueError("target patch cannot change the stable target id")
+            payload.update(patch_fields)
+            payload["id"] = target.id
+            targets[target_index] = _coerce_plan_target_v2(payload)
+        return _replace_week(plan, week_index, replace(week, targets=targets)), None
+
+    if name == "insert_target":
+        week_index, week = _find_week_index(plan, _operation_entity_id(operation, "week_id"))
+        payload = _operation_payload(
+            operation, "target", excluded=frozenset({"op", "week_id", "target"})
+        )
+        if not payload:
+            raise ValueError("insert_target requires a target payload")
+        if payload.get("id") is not None:
+            raise ValueError("insert_target must not supply an id")
+        targets = [*week.targets, _coerce_plan_target_v2(payload)]
+        return _replace_week(plan, week_index, replace(week, targets=targets)), None
+
+    if name == "link_workout_activity":
+        week_index, workout_index, week, workout = _find_workout(
+            plan, _operation_entity_id(operation, "workout_id")
+        )
+        source = _bounded_text(operation.get("activity_source"), "activity_source")
+        external_id = _bounded_text(operation.get("external_activity_id"), "external_activity_id")
+        link_method = _bounded_text(operation.get("link_method", "explicit"), "link_method")
+        if link_method not in _LINK_METHODS:
+            raise ValueError(
+                f"link_method must be one of {sorted(_LINK_METHODS)}, got {link_method!r}"
+            )
+        target_status = _bounded_text(operation.get("status", "completed"), "status")
+        if link_method == "suggested":
+            # Ambiguous suggestions must not change workout state.
+            if target_status != "planned":
+                raise ValueError(
+                    "link_workout_activity with link_method='suggested' must use "
+                    "status='planned'; only explicit or manual links may complete "
+                    "a workout"
+                )
+            completion_method = None
+        elif target_status not in {"completed", "modified"}:
+            raise ValueError(
+                "link_workout_activity status must be 'completed' or 'modified' "
+                "unless link_method is 'suggested'"
+            )
+        else:
+            completion_method = "linked_activity"
+        if workout.activity_source == source and workout.external_activity_id == external_id:
+            raise ValueError(
+                f"workout id={workout.id} is already linked to activity {source}:{external_id}"
+            )
+        linked = replace(
+            workout,
+            status=target_status,
+            activity_source=source,
+            external_activity_id=external_id,
+            link_method=link_method,
+            linked_at=now,
+            completion_method=completion_method,
+        )
+        workouts = list(week.workouts)
+        workouts[workout_index] = linked
+        return _replace_week(plan, week_index, replace(week, workouts=workouts)), workout.id
+
+    if name == "unlink_workout_activity":
+        week_index, workout_index, week, workout = _find_workout(
+            plan, _operation_entity_id(operation, "workout_id")
+        )
+        if workout.activity_source is None:
+            raise ValueError(f"workout id={workout.id} has no linked activity")
+        unlinked = replace(
+            workout,
+            status="planned",
+            activity_source=None,
+            external_activity_id=None,
+            link_method=None,
+            linked_at=None,
+            completion_method=None,
+        )
+        workouts = list(week.workouts)
+        workouts[workout_index] = unlinked
+        return _replace_week(plan, week_index, replace(week, workouts=workouts)), workout.id
+
+    if name == "update_workout_status":
+        week_index, workout_index, week, workout = _find_workout(
+            plan, _operation_entity_id(operation, "workout_id")
+        )
+        target_status = _bounded_text(operation.get("status"), "status")
+        if target_status not in _WORKOUT_STATUSES:
+            raise ValueError(
+                f"workout status must be one of {sorted(_WORKOUT_STATUSES)}, got {target_status!r}"
+            )
+        untracked = operation.get("untracked", False)
+        if not isinstance(untracked, bool):
+            raise TypeError("untracked must be a boolean")
+        if target_status in {"completed", "modified"}:
+            if workout.activity_source is not None:
+                if untracked:
+                    raise ValueError("a linked workout cannot be marked as an untracked completion")
+                completion_method = "linked_activity"
+            elif workout.completion_method == "manual_untracked" or untracked:
+                completion_method = "manual_untracked"
+            else:
+                raise ValueError(
+                    f"workout id={workout.id} has no linked activity; setting "
+                    f"status={target_status!r} requires untracked=True for an "
+                    "explicit manual completion"
+                )
+        else:
+            if workout.activity_source is not None:
+                raise ValueError(
+                    f"workout id={workout.id} is linked to an activity; unlink it "
+                    f"before changing status to {target_status!r}"
+                )
+            if untracked:
+                raise ValueError("untracked is only valid for completed or modified status")
+            completion_method = None
+        updated = replace(
+            workout,
+            status=target_status,
+            completion_method=completion_method,
+        )
+        workouts = list(week.workouts)
+        workouts[workout_index] = updated
+        return _replace_week(plan, week_index, replace(week, workouts=workouts)), workout.id
+
+    raise ValueError(f"unsupported operation {name!r}")
+
+
+def _find_workout_position(week: PlanWeek, workout_id: int | None) -> int:
+    for index, workout in enumerate(week.workouts):
+        if workout.id == workout_id:
+            return index
+    raise ValueError(f"workout id={workout_id} not found in week id={week.id}")
+
+
+def _apply_revision_operations(
+    plan: TrainingPlan,
+    operations: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime,
+) -> tuple[TrainingPlan, list[str], dict[int, tuple[int | None, date | None, dict[str, Any]]]]:
+    current = plan
+    errors: list[str] = []
+    corrected_states: dict[int, tuple[int | None, date | None, dict[str, Any]]] = {}
+    for index, operation in enumerate(operations):
+        try:
+            current, corrected_id = _apply_revision_op(current, operation, now=now)
+            if corrected_id is not None:
+                state = _workout_state_by_id(current).get(corrected_id)
+                if state is not None:
+                    corrected_states[corrected_id] = state
+        except (TypeError, ValueError) as exc:
+            errors.append(f"operation[{index}] ({operation['op']}): {exc}")
+    return current, errors, corrected_states
+
+
+def _workout_state_by_id(
+    plan: TrainingPlan,
+) -> dict[int, tuple[int | None, date | None, dict[str, Any]]]:
+    states: dict[int, tuple[int | None, date | None, dict[str, Any]]] = {}
+    for week in plan.weeks:
+        for workout in week.workouts:
+            if workout.id is None:
+                continue
+            states[workout.id] = (
+                week.id,
+                week.week_start,
+                _workout_input_payload(workout),
+            )
+    return states
+
+
+def _protected_workout_state(
+    plan: TrainingPlan,
+) -> dict[int, tuple[int | None, date | None, dict[str, Any]]]:
+    """Snapshot workouts that revisions must not silently mutate or remove.
+
+    Completed workouts are protected so an audited correction stays explicit.
+    Activity-linked workouts are protected regardless of status so a linked
+    ``modified`` session cannot be deleted, moved or rewritten by a destructive
+    structural revision. Explicit link, unlink, status and correction
+    operations supply their own expected state.
+    """
+    states: dict[int, tuple[int | None, date | None, dict[str, Any]]] = {}
+    for week in plan.weeks:
+        for workout in week.workouts:
+            if workout.id is None:
+                continue
+            if workout.status != "completed" and workout.activity_source is None:
+                continue
+            states[workout.id] = (
+                week.id,
+                week.week_start,
+                _workout_input_payload(workout),
+            )
+    return states
+
+
+def _protected_workout_errors(
+    before: TrainingPlan,
+    after: TrainingPlan,
+    *,
+    corrected_states: Mapping[int, tuple[int | None, date | None, dict[str, Any]]],
+) -> list[str]:
+    before_workouts = _protected_workout_state(before)
+    before_by_id = {
+        workout.id: workout
+        for week in before.weeks
+        for workout in week.workouts
+        if workout.id is not None
+    }
+    after_workouts = _workout_state_by_id(after)
+    errors: list[str] = []
+    for workout_id, before_state in before_workouts.items():
+        label = "completed" if before_by_id[workout_id].status == "completed" else "activity-linked"
+        after_state = after_workouts.get(workout_id)
+        expected_state = corrected_states.get(workout_id)
+        if expected_state is not None:
+            if after_state == expected_state:
+                continue
+            errors.append(
+                f"{label} workout id={workout_id} can only be changed by its "
+                "explicit correction operation"
+            )
+            continue
+        if after_state is None:
+            errors.append(
+                f"{label} workout id={workout_id} cannot be removed; use "
+                "correct_completed_workout for an explicit audited correction"
+            )
+            continue
+        before_week_id, before_week_start, before_payload = before_state
+        after_week_id, after_week_start, after_payload = after_state
+        if before_week_id != after_week_id or before_week_start != after_week_start:
+            errors.append(
+                f"{label} workout id={workout_id} cannot be moved to another "
+                "week or have its parent week rescheduled; use "
+                "correct_completed_workout for an explicit audited correction"
+            )
+            continue
+        if before_payload != after_payload:
+            errors.append(
+                f"{label} workout id={workout_id} cannot be silently modified; "
+                "use correct_completed_workout for an explicit audited correction"
+            )
+    return errors
+
 
 def _normalise_feeling_timestamp(timestamp: datetime) -> datetime:
     if timestamp.tzinfo is None:
@@ -390,6 +1734,23 @@ def _patch_date(value: object, field_name: str) -> date:
         except ValueError as exc:
             raise ValueError(f"invalid {field_name}: {value!r}") from exc
     raise ValueError(f"{field_name} must be a YYYY-MM-DD date, got {value!r}")
+
+
+def _optional_datetime(value: object, field_name: str) -> datetime | None:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError(f"invalid {field_name}: {value!r}") from exc
+    else:
+        raise TypeError(f"{field_name} must be an ISO datetime or None, got {value!r}")
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field_name} must be timezone-aware")
+    return parsed
 
 
 def _patch_number(value: object, field_name: str) -> float:
@@ -978,15 +2339,7 @@ class PlanningService:
         saved = await self._repository.save_plan(plan)
         assert saved.id is not None
         await self._repository.set_plan_goal_links(saved.id, list(goal_ids))
-        return TrainingPlan(
-            id=saved.id,
-            title=saved.title,
-            description=saved.description,
-            weeks=saved.weeks,
-            goal_ids=list(goal_ids),
-            created_at=saved.created_at,
-            updated_at=saved.updated_at,
-        )
+        return saved
 
     async def update_training_plan(
         self,
@@ -996,9 +2349,24 @@ class PlanningService:
         weeks: list[PlanWeek],
         description: str | None = None,
         goal_ids: Sequence[int] = (),
+        expected_version: int | None = None,
     ) -> TrainingPlan:
-        """Atomically replace a plan's nested structure."""
+        """Atomically replace a legacy plan's nested structure.
+
+        ``expected_version`` is optional so existing legacy callers keep working;
+        when supplied it guards against concurrent writes.
+        """
         existing = await self._require_plan(plan_id)
+        if existing.structure_version >= 2:
+            raise ValueError(
+                f"plan id={plan_id} uses the v2 structure; use update_training_plan_v2 "
+                "or archive_training_plan instead of the legacy full replacement"
+            )
+        if existing.status in {"completed", "archived"}:
+            raise ValueError(
+                f"plan id={plan_id} is {existing.status}; completed or archived plans "
+                "cannot be edited"
+            )
         await self._verify_goal_links(goal_ids)
         replacement = TrainingPlan(
             id=existing.id,
@@ -1009,23 +2377,36 @@ class PlanningService:
             created_at=existing.created_at,
             updated_at=self._clock.now(self._tz),
         )
-        saved = await self._repository.save_plan(replacement)
+        kwargs = _repo_kwargs(self._repository.save_plan, expected_version=expected_version)
+        saved = await self._repository.save_plan(replacement, **kwargs)
         assert saved.id is not None
         await self._repository.set_plan_goal_links(saved.id, list(goal_ids))
-        return TrainingPlan(
-            id=saved.id,
-            title=saved.title,
-            description=saved.description,
-            weeks=saved.weeks,
-            goal_ids=list(goal_ids),
-            created_at=saved.created_at,
-            updated_at=saved.updated_at,
-        )
+        return saved
 
-    async def delete_training_plan(self, plan_id: int) -> None:
-        """Hard-delete a training plan."""
-        await self._require_plan(plan_id)
-        await self._repository.delete_plan(plan_id)
+    async def delete_training_plan(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int | None = None,
+    ) -> None:
+        """Hard-delete a legacy training plan.
+
+        Plans written through the v2 structure are rejected; archive them
+        instead so future revisions and history remain intact. When supplied,
+        ``expected_version`` guards the delete transactionally.
+        """
+        existing = await self._require_plan(plan_id)
+        if existing.structure_version >= 2:
+            raise ValueError(
+                f"plan id={plan_id} uses the v2 structure; archive it instead of deleting"
+            )
+        if existing.status in {"completed", "archived"}:
+            raise ValueError(
+                f"plan id={plan_id} is {existing.status}; completed or archived plans "
+                "cannot be deleted"
+            )
+        kwargs = _repo_kwargs(self._repository.delete_plan, expected_version=expected_version)
+        await self._repository.delete_plan(plan_id, **kwargs)
 
     async def get_training_plan(self, plan_id: int) -> TrainingPlan:
         """Fetch a training plan. Returns ``NotFoundError`` when missing."""
@@ -1042,6 +2423,537 @@ class PlanningService:
             raise ValueError(f"offset must be non-negative, got {offset}")
         kwargs = _repo_kwargs(self._repository.list_plans, limit=limit, offset=offset)
         return list(await self._repository.list_plans(**kwargs))
+
+    # ------------------------------------------------------------------
+    # Versioned v2 plan structure and lifecycle
+    # ------------------------------------------------------------------
+
+    async def create_training_plan_v2(
+        self,
+        *,
+        title: str,
+        description: str | None = None,
+        goal_ids: Sequence[int] = (),
+        blocks: Sequence[Mapping[str, Any]] = (),
+        weeks: Sequence[Mapping[str, Any]] = (),
+    ) -> TrainingPlan:
+        """Create a draft plan with the v2 structure.
+
+        Creation never activates a plan. The caller must call
+        ``activate_training_plan`` explicitly after reviewing it.
+        """
+        await self._verify_goal_links(goal_ids)
+        _reject_create_activity_links(weeks)
+        now = self._clock.now(self._tz)
+        plan = TrainingPlan(
+            title=_bounded_text(title, "title", max_length=_MAX_PLAN_TITLE_LENGTH),
+            description=_bounded_optional_text(description, "description"),
+            blocks=[_coerce_training_block_v2(block) for block in blocks],
+            weeks=[_coerce_plan_week_v2(week) for week in weeks],
+            goal_ids=[int(goal_id) for goal_id in goal_ids],
+            status="draft",
+            version=0,
+            structure_version=2,
+            created_at=now,
+            updated_at=now,
+        )
+        _validate_plan_v2_limits(plan)
+        return await self._repository.create_plan_v2(plan)
+
+    async def update_training_plan_v2(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        patch: Mapping[str, Any],
+    ) -> TrainingPlan:
+        """Replace selected v2 plan fields with optimistic concurrency.
+
+        Omitted keys keep their current value; an explicit ``null`` clears an
+        optional field. Existing stable ids on blocks/weeks/targets/workouts
+        are preserved. Lifecycle status is changed only through
+        ``activate_training_plan`` / ``archive_training_plan``.
+        """
+        existing = await self._require_plan(plan_id)
+        if existing.status in {"completed", "archived"}:
+            raise ValueError(
+                f"plan id={plan_id} is {existing.status}; completed or archived plans "
+                "cannot be edited"
+            )
+        item = _patch_mapping(patch, "patch", _PLAN_V2_PATCH_KEYS)
+        if not item:
+            raise ValueError("patch must contain at least one field")
+        structural_keys = {"blocks", "weeks"} & set(item)
+        if structural_keys and structural_keys != {"blocks", "weeks"}:
+            raise ValueError(
+                "blocks and weeks must be supplied together for an explicit full "
+                "structural replacement; omit both to keep the current structure"
+            )
+
+        title = existing.title
+        if "title" in item:
+            title = _bounded_text(item["title"], "title", max_length=_MAX_PLAN_TITLE_LENGTH)
+        description = existing.description
+        if "description" in item:
+            description = _bounded_optional_text(item["description"], "description")
+
+        goal_ids = list(existing.goal_ids)
+        if "goal_ids" in item:
+            raw_goal_ids = item["goal_ids"]
+            if not isinstance(raw_goal_ids, list):
+                raise TypeError("goal_ids must be a list of integers")
+            goal_ids = [_patch_positive_int(gid, "goal id") for gid in raw_goal_ids]
+            await self._verify_goal_links(goal_ids)
+
+        blocks = list(existing.blocks)
+        if "blocks" in item:
+            raw_blocks = item["blocks"]
+            if not isinstance(raw_blocks, list):
+                raise TypeError("blocks must be a list")
+            blocks = [_coerce_training_block_v2(block) for block in raw_blocks]
+
+        weeks = list(existing.weeks)
+        if "weeks" in item:
+            raw_weeks = item["weeks"]
+            if not isinstance(raw_weeks, list):
+                raise TypeError("weeks must be a list")
+            weeks = [_coerce_plan_week_v2(week) for week in raw_weeks]
+
+        if structural_keys:
+            _validate_complete_structure_payload(existing, blocks, weeks)
+
+        replacement = TrainingPlan(
+            id=existing.id,
+            title=title,
+            description=description,
+            blocks=blocks,
+            weeks=weeks,
+            goal_ids=goal_ids,
+            status=existing.status,
+            version=existing.version,
+            structure_version=2,
+            created_at=existing.created_at,
+            updated_at=self._clock.now(self._tz),
+        )
+        _validate_plan_v2_limits(replacement)
+        operations: list[dict[str, Any]] = [
+            {
+                "op": "update_plan",
+                "title": title,
+                "description": description,
+                "goal_ids": goal_ids,
+            }
+        ]
+        if structural_keys:
+            operations.append(
+                {
+                    "op": "replace_structure",
+                    "blocks": [_block_input_payload(block) for block in blocks],
+                    "weeks": [_week_input_payload(week) for week in weeks],
+                }
+            )
+        result = await self.revise_training_plan(
+            plan_id,
+            expected_version=expected_version,
+            changes={"operations": operations},
+            reason="v2 plan update",
+            actor="system:update_training_plan_v2",
+            source="planning_service",
+        )
+        return result.plan
+
+    async def get_training_plan_v2(self, plan_id: int) -> TrainingPlan:
+        """Fetch a plan, including legacy rows, for the v2 read surface."""
+        return await self._require_plan(plan_id)
+
+    async def list_training_plans_v2(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TrainingPlan]:
+        """List plans with an optional lifecycle filter and bounded pagination."""
+        if status is not None and status not in _PLAN_STATUSES:
+            raise ValueError(f"plan status must be one of {sorted(_PLAN_STATUSES)}, got {status!r}")
+        if limit <= 0:
+            raise ValueError(f"limit must be positive, got {limit}")
+        if offset < 0:
+            raise ValueError(f"offset must be non-negative, got {offset}")
+        kwargs = _repo_kwargs(
+            self._repository.list_plans,
+            status=status,
+            limit=limit,
+            offset=offset,
+        )
+        return list(await self._repository.list_plans(**kwargs))
+
+    async def activate_training_plan(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        replace_active: bool = False,
+    ) -> TrainingPlan:
+        """Activate a plan atomically.
+
+        A second active plan is rejected unless ``replace_active`` is explicit;
+        then the existing active plan is archived in the same transaction.
+        """
+        existing = await self._require_plan(plan_id)
+        self._ensure_plan_transition(existing.status, "active")
+        return await self._repository.set_plan_status(
+            plan_id,
+            "active",
+            expected_version=expected_version,
+            replace_active=replace_active,
+        )
+
+    async def archive_training_plan(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+    ) -> TrainingPlan:
+        """Archive a plan without deleting its structure or history."""
+        existing = await self._require_plan(plan_id)
+        self._ensure_plan_transition(existing.status, "archived")
+        return await self._repository.set_plan_status(
+            plan_id, "archived", expected_version=expected_version
+        )
+
+    async def get_active_training_plan(
+        self,
+        *,
+        as_of: date | None = None,
+        include_weeks: bool = False,
+    ) -> TrainingPlan | None:
+        """Return the single active primary plan, or ``None`` when absent.
+
+        ``as_of`` defines the athlete-local reference date supplied by the
+        caller. ``include_weeks`` is handled by the MCP serializer; the service
+        always returns the stored plan so callers can decide on detail.
+        """
+        if as_of is not None and type(as_of) is not date:
+            raise ValueError("as_of must be a date or None")
+        today = self.local_today()
+        if as_of is not None and as_of != today:
+            # Activation history is not stored in Phase 2A. Returning today's
+            # active plan for another date would misrepresent history.
+            raise ValueError(
+                "historical as_of is not supported: active-plan activation history "
+                f"is not stored (requested {as_of}, today {today})"
+            )
+        return await self._repository.get_active_plan()
+
+    async def get_planned_workouts(
+        self,
+        *,
+        start: date,
+        end: date,
+        plan_id: int | None = None,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> list[PlannedWorkout]:
+        """Return dated and flexibly assigned workouts in a bounded window."""
+        if type(start) is not date or type(end) is not date:
+            raise ValueError("start and end must be dates")
+        if start > end:
+            raise ValueError("start must be on or before end")
+        if (end - start).days + 1 > _MAX_PLANNED_WORKOUT_WINDOW_DAYS:
+            raise ValueError(
+                f"planned workout window must be at most {_MAX_PLANNED_WORKOUT_WINDOW_DAYS} days"
+            )
+        if status is not None and status not in _WORKOUT_STATUSES:
+            raise ValueError(
+                f"workout status must be one of {sorted(_WORKOUT_STATUSES)}, got {status!r}"
+            )
+        if not (1 <= limit <= _MAX_PLANNED_WORKOUTS):
+            raise ValueError(f"limit must be 1..{_MAX_PLANNED_WORKOUTS}, got {limit}")
+        if plan_id is not None:
+            await self._require_plan(plan_id)
+        return list(
+            await self._repository.list_planned_workouts(
+                start=start,
+                end=end,
+                plan_id=plan_id,
+                status=status,
+                limit=limit,
+            )
+        )
+
+    async def validate_plan_revision(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        changes: object,
+    ) -> PlanRevisionValidation:
+        """Dry-run a revision without persisting anything.
+
+        Structural and version errors are returned in ``errors`` rather than
+        raised, so a client can show the proposed diff before asking for
+        confirmation. A missing plan still surfaces as ``NotFoundError``.
+        """
+        existing = await self._require_plan(plan_id)
+        operations, errors = _normalise_revision_operations(changes, existing)
+        warnings: list[str] = []
+        proposed: TrainingPlan | None = None
+        corrected_states: dict[int, tuple[int | None, date | None, dict[str, Any]]] = {}
+        if not errors:
+            proposed, apply_errors, corrected_states = _apply_revision_operations(
+                existing, operations, now=self._clock.now(self._tz)
+            )
+            errors.extend(apply_errors)
+            if not errors:
+                try:
+                    _validate_plan_v2_limits(proposed)
+                except (TypeError, ValueError) as exc:
+                    errors.append(str(exc))
+                errors.extend(
+                    _protected_workout_errors(existing, proposed, corrected_states=corrected_states)
+                )
+                errors.extend(await self._workout_link_validation_errors(existing, proposed))
+                if proposed.goal_ids != existing.goal_ids:
+                    try:
+                        await self._verify_goal_links(proposed.goal_ids)
+                    except (TypeError, ValueError) as exc:
+                        errors.append(str(exc))
+                warnings.extend(await self._revision_availability_warnings(proposed))
+
+        if expected_version != existing.version:
+            errors.insert(
+                0,
+                f"stale_expected_version: expected {expected_version}, current {existing.version}",
+            )
+
+        diff: dict[str, object] = {}
+        if proposed is not None and not errors:
+            diff = plan_diff(
+                plan_snapshot(existing),
+                plan_snapshot(proposed),
+                operations=operations,
+            )
+        return PlanRevisionValidation(
+            plan_id=plan_id,
+            expected_version=expected_version,
+            current_version=existing.version,
+            valid=not errors,
+            errors=errors,
+            warnings=warnings,
+            operations=operations,
+            diff=diff,
+            proposed_plan=proposed if not errors else None,
+        )
+
+    async def revise_training_plan(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        changes: object,
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> PlanRevisionResult:
+        """Atomically apply an audited plan revision.
+
+        The dry-run validation runs first. A stale version or invalid change
+        never touches storage. Reusing an idempotency key with the same payload
+        returns the original revision; mismatched reuse raises ``ConflictError``.
+        """
+        reason_text = _patch_text(reason, "reason")
+        actor_text = _optional_output_text(actor, "actor")
+        source_text = _optional_output_text(source, "source")
+        key_text = _optional_output_text(idempotency_key, "idempotency_key")
+        fingerprint = _revision_fingerprint(
+            plan_id=plan_id,
+            expected_version=expected_version,
+            changes=changes,
+            reason=reason_text,
+            actor=actor_text,
+            source=source_text,
+        )
+        if key_text is not None:
+            existing_revision = await self._repository.get_plan_revision_by_idempotency_key(
+                plan_id, key_text
+            )
+            if existing_revision is not None:
+                if existing_revision.request_fingerprint != fingerprint:
+                    raise ConflictError(
+                        f"idempotency key {key_text!r} was already used for plan "
+                        f"id={plan_id} with a different payload"
+                    )
+                assert existing_revision.snapshot is not None
+                return PlanRevisionResult(
+                    plan=plan_from_snapshot(existing_revision.snapshot),
+                    revision=existing_revision,
+                    warnings=list(existing_revision.warnings),
+                    idempotent_replay=True,
+                )
+
+        validation = await self.validate_plan_revision(
+            plan_id, expected_version=expected_version, changes=changes
+        )
+        if validation.current_version != expected_version:
+            raise ConflictError(
+                f"plan id={plan_id} version {expected_version} is stale; "
+                f"current version is {validation.current_version}"
+            )
+        if not validation.valid:
+            raise ValueError("; ".join(validation.errors))
+        assert validation.proposed_plan is not None
+        revision = await self._repository.apply_plan_revision(
+            validation.proposed_plan,
+            expected_version=expected_version,
+            reason=reason_text,
+            actor=actor_text,
+            source=source_text,
+            idempotency_key=key_text,
+            request_fingerprint=fingerprint,
+            changes=validation.operations,
+            warnings=validation.warnings,
+        )
+        assert revision.snapshot is not None
+        return PlanRevisionResult(
+            plan=plan_from_snapshot(revision.snapshot),
+            revision=revision,
+            warnings=list(revision.warnings),
+            idempotent_replay=revision.idempotent_replay,
+        )
+
+    async def list_plan_revisions(
+        self,
+        plan_id: int,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[PlanRevision]:
+        """List revision metadata, newest first, without full snapshots."""
+        await self._require_plan(plan_id)
+        if not (1 <= limit <= _MAX_PLAN_REVISION_PAGE):
+            raise ValueError(f"limit must be 1..{_MAX_PLAN_REVISION_PAGE}, got {limit}")
+        if offset < 0:
+            raise ValueError(f"offset must be non-negative, got {offset}")
+        return list(await self._repository.list_plan_revisions(plan_id, limit=limit, offset=offset))
+
+    async def get_plan_revision(self, plan_id: int, revision: int) -> PlanRevision:
+        """Return one historical revision including its complete snapshot."""
+        await self._require_plan(plan_id)
+        parsed_revision = _patch_positive_int(revision, "revision")
+        result = await self._repository.get_plan_revision(plan_id, parsed_revision)
+        if result is None:
+            raise NotFoundError(f"plan id={plan_id} revision {parsed_revision} not found")
+        return result
+
+    async def _workout_link_validation_errors(
+        self, before: TrainingPlan, after: TrainingPlan
+    ) -> list[str]:
+        """Check changed activity links against stored activities and uniqueness.
+
+        Only identities that differ from the pre-revision state are checked, so
+        an unrelated edit cannot fail merely because a provider activity was
+        removed later. The partial unique index remains the final guard.
+        """
+        before_by_id = {
+            workout.id: workout
+            for week in before.weeks
+            for workout in week.workouts
+            if workout.id is not None
+        }
+        errors: list[str] = []
+        seen: dict[tuple[str, str], int | None] = {}
+        activity_getter = getattr(self._repository, "get_activity_by_source", None)
+        link_finder = getattr(self._repository, "find_workout_for_activity", None)
+        checked: set[tuple[str, str]] = set()
+        for week in after.weeks:
+            for workout in week.workouts:
+                identity = (
+                    workout.activity_source,
+                    workout.external_activity_id,
+                )
+                if identity[0] is None or identity[1] is None:
+                    continue
+                link: tuple[str, str] = (identity[0], identity[1])
+                if link in seen:
+                    errors.append(
+                        f"activity {link[0]}:{link[1]} is linked to more than one "
+                        "workout in plan id="
+                        f"{after.id}"
+                    )
+                    continue
+                seen[link] = workout.id
+                previous = before_by_id.get(workout.id) if workout.id is not None else None
+                unchanged = (
+                    previous is not None
+                    and previous.activity_source == workout.activity_source
+                    and previous.external_activity_id == workout.external_activity_id
+                )
+                if unchanged or link in checked:
+                    continue
+                checked.add(link)
+                if activity_getter is not None:
+                    activity = await activity_getter(link[0], link[1])
+                    if activity is None:
+                        errors.append(
+                            f"activity {link[0]}:{link[1]} not found; cannot link "
+                            f"workout id={workout.id}"
+                        )
+                        continue
+                if link_finder is not None:
+                    linked_workout = await link_finder(link[0], link[1])
+                    if linked_workout is not None and linked_workout.id != workout.id:
+                        errors.append(
+                            f"activity {link[0]}:{link[1]} is already linked to "
+                            f"workout id={linked_workout.id}"
+                        )
+        return errors
+
+    async def _revision_availability_warnings(self, plan: TrainingPlan) -> list[str]:
+        getter = getattr(self._repository, "get_athlete_profile", None)
+        if getter is None:
+            return []
+        profile = await getter()
+        if profile is None:
+            return []
+        available_days = set(profile.available_days)
+        windows: dict[str, list[Any]] = {}
+        for window in profile.availability:
+            windows.setdefault(window.day, []).append(window)
+        warnings: list[str] = []
+        for week in plan.weeks:
+            for workout in week.workouts:
+                if workout.scheduled_date is None:
+                    continue
+                weekday = workout.scheduled_date.strftime("%A").lower()
+                if available_days and weekday not in available_days:
+                    warnings.append(
+                        f"workout id={workout.id} scheduled on {weekday} outside "
+                        "declared available_days"
+                    )
+                if workout.duration_min_s is None or weekday not in windows:
+                    continue
+                limits = [
+                    window.max_duration_s
+                    for window in windows[weekday]
+                    if window.max_duration_s is not None
+                ]
+                if limits and workout.duration_min_s > max(limits):
+                    warnings.append(
+                        f"workout id={workout.id} duration_min_s="
+                        f"{workout.duration_min_s} exceeds declared availability "
+                        f"max_duration_s={max(limits)} on {weekday}"
+                    )
+        return warnings
+
+    def _ensure_plan_transition(self, current: str | None, target: str) -> None:
+        allowed = _PLAN_STATUS_TRANSITIONS.get(current, frozenset())
+        if target not in allowed:
+            raise ValueError(
+                f"invalid plan status transition {current!r} -> {target!r}; "
+                f"allowed from {current!r}: {sorted(allowed)}"
+            )
 
     # ------------------------------------------------------------------
     # Feelings
@@ -1345,13 +3257,20 @@ class PlanningService:
             raise NotFoundError(f"feeling id={feeling_id} not found")
         return feeling
 
+    def local_today(self) -> date:
+        """Return the athlete-local current calendar date."""
+        return self._clock.now(self._tz).date()
+
     def _timezone_name(self) -> str:
         key = getattr(self._tz, "key", None)
         return key if isinstance(key, str) else str(self._tz)
 
     async def _verify_goal_links(self, goal_ids: Sequence[int]) -> None:
-        """Reject links to soft-deleted or missing goals."""
-        for gid in goal_ids:
+        """Reject duplicate, soft-deleted or missing goal links."""
+        ids = list(goal_ids)
+        if len(ids) != len(set(ids)):
+            raise ValueError("goal_ids must not contain duplicates")
+        for gid in ids:
             if await self._repository.goal_is_deleted(gid):
                 raise ValueError(f"cannot link to deleted goal id={gid}")
             goal = await self._repository.get_goal(gid)

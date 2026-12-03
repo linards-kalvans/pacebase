@@ -69,6 +69,8 @@ class _Reader(Protocol):
 
     async def get_activity_by_id(self, activity_id: int) -> Activity | None: ...
 
+    async def get_activity_by_source(self, source: str, external_id: str) -> Activity | None: ...
+
     async def get_streams(self, activity_id: int) -> list[ActivityStream]: ...
 
     async def list_wellness_range(self, start: date, end: date) -> Sequence[DailyWellness]: ...
@@ -360,6 +362,10 @@ class QueryService:
         """
         self._validate_bounded_range(start, end)
         return await self._activity_range(start, end)
+
+    async def get_activity_by_source(self, source: str, external_id: str) -> Activity | None:
+        """Return one stored activity by stable provider identity, if present."""
+        return await self._repository.get_activity_by_source(source, external_id)
 
     async def rolling_training_summary(
         self,

@@ -65,6 +65,12 @@ _GOAL_LEGACY_COLUMNS = (
     "route_geojson, created_at, updated_at, deleted_at"
 )
 
+_LEGACY_PLAN_COLUMNS = "id, title, description, created_at, updated_at"
+_LEGACY_WEEK_COLUMNS = "id, plan_id, week_start, outline, position"
+_LEGACY_TARGET_COLUMNS = (
+    "id, week_id, kind, distance_m, duration_s, ascent_m, description, position"
+)
+
 
 async def _rows(db: aiosqlite.Connection, sql: str) -> list[dict[str, Any]]:
     db.row_factory = aiosqlite.Row
@@ -80,9 +86,11 @@ async def test_v4_upgrades_populated_v3_and_seeds_empty_profile(db_path) -> None
         await db.execute("PRAGMA foreign_keys = ON")
         db.row_factory = aiosqlite.Row
         before_goals = await _rows(db, f"SELECT {_GOAL_LEGACY_COLUMNS} FROM goals ORDER BY id")
-        before_plans = await _rows(db, "SELECT * FROM plans ORDER BY id")
-        before_weeks = await _rows(db, "SELECT * FROM plan_weeks ORDER BY id")
-        before_targets = await _rows(db, "SELECT * FROM plan_targets ORDER BY id")
+        before_plans = await _rows(db, f"SELECT {_LEGACY_PLAN_COLUMNS} FROM plans ORDER BY id")
+        before_weeks = await _rows(db, f"SELECT {_LEGACY_WEEK_COLUMNS} FROM plan_weeks ORDER BY id")
+        before_targets = await _rows(
+            db, f"SELECT {_LEGACY_TARGET_COLUMNS} FROM plan_targets ORDER BY id"
+        )
         before_links = await _rows(db, "SELECT * FROM plan_goal_links ORDER BY plan_id, goal_id")
         before_feelings = await _rows(db, "SELECT * FROM subjective_feelings ORDER BY id")
         before_wellness = await _rows(db, "SELECT * FROM daily_wellness ORDER BY id")
@@ -90,13 +98,21 @@ async def test_v4_upgrades_populated_v3_and_seeds_empty_profile(db_path) -> None
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 6
+        assert version_row[0] == 10
         assert (
             await _rows(db, f"SELECT {_GOAL_LEGACY_COLUMNS} FROM goals ORDER BY id") == before_goals
         )
-        assert await _rows(db, "SELECT * FROM plans ORDER BY id") == before_plans
-        assert await _rows(db, "SELECT * FROM plan_weeks ORDER BY id") == before_weeks
-        assert await _rows(db, "SELECT * FROM plan_targets ORDER BY id") == before_targets
+        assert (
+            await _rows(db, f"SELECT {_LEGACY_PLAN_COLUMNS} FROM plans ORDER BY id") == before_plans
+        )
+        assert (
+            await _rows(db, f"SELECT {_LEGACY_WEEK_COLUMNS} FROM plan_weeks ORDER BY id")
+            == before_weeks
+        )
+        assert (
+            await _rows(db, f"SELECT {_LEGACY_TARGET_COLUMNS} FROM plan_targets ORDER BY id")
+            == before_targets
+        )
         assert (
             await _rows(db, "SELECT * FROM plan_goal_links ORDER BY plan_id, goal_id")
             == before_links
@@ -141,7 +157,7 @@ async def test_v4_migration_is_idempotent(db_path) -> None:
         await run_migrations(db)
         await run_migrations(db)
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 6
+        assert version_row[0] == 10
         profiles = await (await db.execute("SELECT COUNT(*) FROM athlete_profile")).fetchone()
         assert profiles[0] == 1
 
