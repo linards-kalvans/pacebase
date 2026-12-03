@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
 from pacebase.domain.activity_categories import (
+    CATEGORY_ORDER,
     ActivityCategory,
     category_for_activity_type,
 )
@@ -86,6 +88,7 @@ class DailyWellness:
     source_updated_at: datetime | None = None
     resting_hr: int | None = None
     hrv: int | None = None
+    hrv_type: str | None = None  # ``"sdnn"``/``"rmssd"`` when known; None unknown
     sleep_duration: float | None = None  # hours
     sleep_score: float | None = None
     stress: float | None = None
@@ -133,6 +136,73 @@ class SyncCursor:
     last_synced_at: datetime | None = None
 
 
+_DATASET_NAMES = frozenset({"activities", "wellness"})
+_DATASET_REQUEST_KINDS = frozenset({"scheduled", "reimport"})
+_DATASET_SYNC_OUTCOMES = frozenset({"clean", "partial", "failed"})
+
+
+@dataclass(frozen=True, kw_only=True)
+class DatasetSyncAttempt:
+    """One persisted per-dataset fetch attempt with its requested bounds.
+
+    ``outcome`` is ``None`` only while an attempt is in progress. A row
+    that never receives a terminal outcome represents an interrupted
+    attempt; an absent row represents unknown/legacy metadata.
+    """
+
+    id: int | None = None
+    dataset: str = ""
+    request_kind: str = "scheduled"
+    requested_start: date | None = None
+    requested_end: date | None = None
+    attempted_at: datetime | None = None
+    completed_at: datetime | None = None
+    outcome: str | None = None
+    error_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.dataset not in _DATASET_NAMES:
+            raise ValueError(
+                f"dataset must be one of {sorted(_DATASET_NAMES)}, got {self.dataset!r}"
+            )
+        if self.request_kind not in _DATASET_REQUEST_KINDS:
+            raise ValueError(
+                f"request_kind must be one of {sorted(_DATASET_REQUEST_KINDS)}, "
+                f"got {self.request_kind!r}"
+            )
+        if self.outcome is not None and self.outcome not in _DATASET_SYNC_OUTCOMES:
+            raise ValueError(
+                f"outcome must be None or one of {sorted(_DATASET_SYNC_OUTCOMES)}, "
+                f"got {self.outcome!r}"
+            )
+        if (
+            self.requested_start is not None
+            and self.requested_end is not None
+            and self.requested_start > self.requested_end
+        ):
+            raise ValueError(
+                "requested_start must be on or before requested_end "
+                f"({self.requested_start} > {self.requested_end})"
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
+class DatasetCoverage:
+    """An inclusive date interval proven covered by a clean dataset fetch."""
+
+    dataset: str = ""
+    start: date | None = None
+    end: date | None = None
+
+    def __post_init__(self) -> None:
+        if self.dataset not in _DATASET_NAMES:
+            raise ValueError(
+                f"dataset must be one of {sorted(_DATASET_NAMES)}, got {self.dataset!r}"
+            )
+        if self.start is not None and self.end is not None and self.start > self.end:
+            raise ValueError(f"coverage start must be <= end ({self.start} > {self.end})")
+
+
 @dataclass(frozen=True, kw_only=True)
 class SyncItemError:
     """A per-record sync error that does not abort the run."""
@@ -158,7 +228,36 @@ class RunStreams:
 # Planning entities
 # ---------------------------------------------------------------------------
 
-_GOAL_STATUSES = frozenset({"active", "completed", "archived"})
+_GOAL_STATUSES = frozenset({"active", "completed", "archived", "draft", "cancelled"})
+_GOAL_TYPES = frozenset({"race", "volume", "consistency", "performance"})
+_GOAL_PRIORITIES = frozenset({"A", "B", "C"})
+_GOAL_METRICS = frozenset(
+    {
+        "run_distance",
+        "run_duration",
+        "run_elevation_gain",
+        "run_session_count",
+        "strength_session_count",
+    }
+)
+_GOAL_UNITS = frozenset({"m", "s", "count"})
+_GOAL_PERIODS = frozenset({"calendar_week", "calendar_month", "once"})
+_GOAL_METRIC_UNITS = {
+    "run_distance": "m",
+    "run_duration": "s",
+    "run_elevation_gain": "m",
+    "run_session_count": "count",
+    "strength_session_count": "count",
+}
+_GOAL_METRIC_CATEGORIES = {
+    "run_distance": "running",
+    "run_duration": "running",
+    "run_elevation_gain": "running",
+    "run_session_count": "running",
+    "strength_session_count": "strength",
+}
+_COUNT_METRICS = frozenset({"run_session_count", "strength_session_count"})
+_MEASURABLE_GOAL_TYPES = frozenset({"volume", "consistency"})
 _PLAN_TARGET_KINDS = frozenset({"long_run", "speed", "strength"})
 
 
@@ -184,15 +283,15 @@ class GpxRoute:
 
 @dataclass(frozen=True, kw_only=True)
 class Goal:
-    """A goal (e.g. a target race) the athlete is working toward.
+    """A goal the athlete is working toward.
 
-    ``event`` is the identity (e.g. ``"UTMB"``). The goal may optionally
-    carry a parsed GPX route — distance/ascent surface on the goal so
-    downstream analytics can read them directly. ``gpx_xml`` is the
-    raw XML retained for re-parse; the parsed ``route`` is the
-    normalised geometry/distance/ascent. Soft delete: ``deleted_at``
-    hides the goal from standard listing while preserving historic
-    plan links.
+    ``event`` is the identity/title (e.g. ``"UTMB"``). Legacy race goals
+    keep ``goal_type='race'`` with a required ``target_date`` and the
+    existing distance/ascent/GPX fields. Non-race goals add typed detail
+    (metric, unit, calendar period and optional target range) without a
+    second goal store. ``gpx_xml`` is raw XML retained for re-parse; the
+    parsed ``route`` is the normalised geometry/distance/ascent and is
+    never exposed raw by MCP. Soft delete preserves historic plan links.
     """
 
     id: int | None = None
@@ -206,16 +305,121 @@ class Goal:
     created_at: datetime | None = None
     updated_at: datetime | None = None
     deleted_at: datetime | None = None
+    goal_type: str = "race"
+    priority: str | None = None
+    effective_start: date | None = None
+    notes: str | None = None
+    category: str | None = None
+    terrain: str | None = None
+    target_time_s: int | None = None
+    completion_objective: str | None = None
+    event_url: str | None = None
+    metric: str | None = None
+    unit: str | None = None
+    period: str | None = None
+    target_min: float | None = None
+    target_max: float | None = None
 
     def __post_init__(self) -> None:
         if self.status not in _GOAL_STATUSES:
             raise ValueError(
                 f"goal status must be one of {sorted(_GOAL_STATUSES)}, got {self.status!r}"
             )
+        if self.goal_type not in _GOAL_TYPES:
+            raise ValueError(
+                f"goal_type must be one of {sorted(_GOAL_TYPES)}, got {self.goal_type!r}"
+            )
+        if self.priority is not None and self.priority not in _GOAL_PRIORITIES:
+            raise ValueError(
+                f"goal priority must be one of {sorted(_GOAL_PRIORITIES)}, got {self.priority!r}"
+            )
         if self.distance_m is not None and self.distance_m < 0:
             raise ValueError(f"distance_m must be non-negative, got {self.distance_m}")
         if self.ascent_m is not None and self.ascent_m < 0:
             raise ValueError(f"ascent_m must be non-negative, got {self.ascent_m}")
+        if self.target_date is not None and type(self.target_date) is not date:
+            raise ValueError("target_date must be a date or None")
+        if self.effective_start is not None and type(self.effective_start) is not date:
+            raise ValueError("effective_start must be a date or None")
+        if (
+            self.target_date is not None
+            and self.effective_start is not None
+            and self.target_date < self.effective_start
+        ):
+            raise ValueError("target_date must be on or after effective_start")
+        if self.target_time_s is not None and (
+            isinstance(self.target_time_s, bool)
+            or not isinstance(self.target_time_s, int)
+            or self.target_time_s <= 0
+        ):
+            raise ValueError(
+                f"target_time_s must be a positive integer, got {self.target_time_s!r}"
+            )
+        if self.category is not None and self.category not in CATEGORY_ORDER:
+            raise ValueError(
+                f"goal category must be one of {sorted(CATEGORY_ORDER)}, got {self.category!r}"
+            )
+        # Optional text is allowed to be blank when loading rows persisted by
+        # earlier versions. New writes validate non-blank values in the
+        # planning service instead of rejecting existing history on read.
+        for name in ("notes", "terrain", "completion_objective", "event_url"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, str):
+                raise ValueError(f"{name} must be a string or None")
+
+        if self.metric is not None and self.metric not in _GOAL_METRICS:
+            raise ValueError(f"metric must be one of {sorted(_GOAL_METRICS)}, got {self.metric!r}")
+        if self.unit is not None and self.unit not in _GOAL_UNITS:
+            raise ValueError(f"unit must be one of {sorted(_GOAL_UNITS)}, got {self.unit!r}")
+        if self.period is not None and self.period not in _GOAL_PERIODS:
+            raise ValueError(f"period must be one of {sorted(_GOAL_PERIODS)}, got {self.period!r}")
+        if self.metric is not None:
+            if self.unit is None:
+                raise ValueError("unit is required when metric is set")
+            expected_unit = _GOAL_METRIC_UNITS[self.metric]
+            if self.unit != expected_unit:
+                raise ValueError(
+                    f"metric {self.metric!r} requires unit {expected_unit!r}, got {self.unit!r}"
+                )
+            expected_category = _GOAL_METRIC_CATEGORIES[self.metric]
+            if self.category is not None and self.category != expected_category:
+                raise ValueError(
+                    f"metric {self.metric!r} is incompatible with category "
+                    f"{self.category!r} (expected {expected_category!r})"
+                )
+        elif self.unit is not None:
+            raise ValueError("unit requires a metric")
+
+        for name in ("target_min", "target_max"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int | float):
+                raise TypeError(f"{name} must be a finite number or None")
+            if not math.isfinite(float(value)):
+                raise ValueError(f"{name} must be finite")
+            if value < 0:
+                raise ValueError(f"{name} must be non-negative, got {value}")
+            if self.metric in _COUNT_METRICS and not float(value).is_integer():
+                raise ValueError(
+                    f"{name} must be a whole number for count metric {self.metric!r}, got {value!r}"
+                )
+        if (
+            self.target_min is not None
+            and self.target_max is not None
+            and self.target_min > self.target_max
+        ):
+            raise ValueError("target_min must be <= target_max")
+
+        if self.goal_type == "race" and self.target_date is None:
+            raise ValueError("race goals require target_date")
+        if self.goal_type in _MEASURABLE_GOAL_TYPES:
+            if self.metric is None or self.period is None:
+                raise ValueError(f"{self.goal_type} goals require metric and period")
+            if self.target_min is None and self.target_max is None:
+                raise ValueError(f"{self.goal_type} goals require target_min and/or target_max")
+            if self.period == "once" and self.effective_start is None:
+                raise ValueError("one-off measurable goals require effective_start")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -287,30 +491,379 @@ class TrainingPlan:
 
 @dataclass(frozen=True, kw_only=True)
 class SubjectiveFeeling:
-    """A subjective feeling record (energy, sleep, soreness, stress, motivation).
+    """A subjective feeling record with optional 1..5 ratings.
 
-    Scores are integers 1..5 inclusive. Multiple records per day are
-    allowed. Hard delete — no ``deleted_at``. Timestamps must be
-    timezone-aware.
+    Every rating is optional and unknown values stay ``None`` — they are
+    never fabricated or defaulted to 3. At least one real rating or a
+    non-blank note is required. Multiple records per day are allowed.
+    Hard delete — no ``deleted_at``. Timestamps must be timezone-aware.
+
+    Scale direction: higher ``energy``, ``sleep_quality`` and
+    ``motivation`` mean more/better; higher ``soreness`` and ``stress``
+    mean more/worse. The note is free-form and is never converted into
+    invented numeric scores.
     """
 
     id: int | None = None
     timestamp: datetime | None = None
-    energy: int = 3
-    sleep_quality: int = 3
-    soreness: int = 3
-    stress: int = 3
-    motivation: int = 3
+    energy: int | None = None
+    sleep_quality: int | None = None
+    soreness: int | None = None
+    stress: int | None = None
+    motivation: int | None = None
     note: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
     def __post_init__(self) -> None:
+        observed = False
         for name in ("energy", "sleep_quality", "soreness", "stress", "motivation"):
             value = getattr(self, name)
-            if not isinstance(value, int):
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int):
                 raise TypeError(f"{name} must be an integer in 1..5, got {value!r}")
             if not (1 <= value <= 5):
                 raise ValueError(f"{name} must be in 1..5, got {value}")
+            observed = True
+        if self.note is not None:
+            if not isinstance(self.note, str):
+                raise TypeError(f"note must be a string, got {self.note!r}")
+            if self.note.strip():
+                observed = True
+        if not observed:
+            raise ValueError(
+                "subjective feeling requires at least one 1..5 rating or a non-blank note"
+            )
         if self.timestamp is not None and self.timestamp.tzinfo is None:
             raise ValueError("subjective feeling timestamp must be timezone-aware")
+
+
+# ---------------------------------------------------------------------------
+# Athlete profile and temporary constraints
+# ---------------------------------------------------------------------------
+
+_WEEKDAY_NAMES = frozenset(
+    {"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"}
+)
+_ZONE_TYPES = frozenset({"heart_rate", "pace", "intensity"})
+_ZONE_SOURCES = frozenset({"manual", "provider", "derived"})
+_HRV_MEASUREMENT_TYPES = frozenset({"rmssd", "sdnn"})
+_HRV_REFERENCE_KINDS = frozenset({"nightly", "rolling_7d"})
+_CONSTRAINT_TYPES = frozenset({"travel", "time", "load_restriction", "other"})
+_PLANNING_DETAIL_LEVELS = frozenset({"outline", "weekly", "daily"})
+
+
+def _require_text(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string, got {value!r}")
+    return value
+
+
+def _require_optional_text(value: object, field_name: str) -> str | None:
+    if value is None:
+        return None
+    return _require_text(value, field_name)
+
+
+def _require_weekday(value: object, field_name: str) -> str:
+    text = _require_text(value, field_name).lower()
+    if text not in _WEEKDAY_NAMES:
+        raise ValueError(f"{field_name} must be one of {sorted(_WEEKDAY_NAMES)}, got {value!r}")
+    return text
+
+
+def _require_text_list(value: object, field_name: str) -> list[str]:
+    if not isinstance(value, list | tuple):
+        raise TypeError(f"{field_name} must be a list of strings, got {value!r}")
+    result: list[str] = []
+    for item in value:
+        result.append(_require_text(item, f"{field_name} item"))
+    if len(result) != len(set(result)):
+        raise ValueError(f"{field_name} must not contain duplicates")
+    return result
+
+
+def _require_weekday_list(value: object, field_name: str) -> list[str]:
+    if not isinstance(value, list | tuple):
+        raise TypeError(f"{field_name} must be a list of weekday names, got {value!r}")
+    result: list[str] = []
+    for item in value:
+        result.append(_require_weekday(item, f"{field_name} item"))
+    if len(result) != len(set(result)):
+        raise ValueError(f"{field_name} must not contain duplicates")
+    return result
+
+
+def _require_number(value: object, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{field_name} must be a finite number, got {value!r}")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"{field_name} must be a finite number, got {value!r}")
+    return number
+
+
+def _require_positive_duration(value: object, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field_name} must be a positive integer, got {value!r}")
+    if value <= 0:
+        raise ValueError(f"{field_name} must be positive, got {value}")
+    return value
+
+
+def _require_date(value: object, field_name: str) -> date:
+    if type(value) is not date:
+        raise ValueError(f"{field_name} must be a date, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True, kw_only=True)
+class AvailabilityWindow:
+    """An athlete-local weekday with an optional typical duration range."""
+
+    day: str
+    min_duration_s: int | None = None
+    max_duration_s: int | None = None
+
+    def __post_init__(self) -> None:
+        _require_weekday(self.day, "availability day")
+        if self.min_duration_s is not None:
+            _require_positive_duration(self.min_duration_s, "min_duration_s")
+        if self.max_duration_s is not None:
+            _require_positive_duration(self.max_duration_s, "max_duration_s")
+        if (
+            self.min_duration_s is not None
+            and self.max_duration_s is not None
+            and self.min_duration_s > self.max_duration_s
+        ):
+            raise ValueError("min_duration_s must be <= max_duration_s")
+
+
+@dataclass(frozen=True, kw_only=True)
+class CoachingPreferences:
+    """Explicit coaching preferences, distinct from goals or constraints."""
+
+    conservative_progression: bool | None = None
+    planning_detail: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.conservative_progression is not None and not isinstance(
+            self.conservative_progression, bool
+        ):
+            raise ValueError("conservative_progression must be a boolean or None")
+        if self.planning_detail is not None and self.planning_detail not in _PLANNING_DETAIL_LEVELS:
+            raise ValueError(
+                "planning_detail must be one of "
+                f"{sorted(_PLANNING_DETAIL_LEVELS)}, got {self.planning_detail!r}"
+            )
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrainingZone:
+    """An effective-dated heart-rate, pace, or intensity zone band."""
+
+    zone_type: str
+    method: str
+    unit: str
+    lower_bound: float
+    upper_bound: float
+    source: str
+    effective_date: date
+    description: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.zone_type not in _ZONE_TYPES:
+            raise ValueError(
+                f"zone_type must be one of {sorted(_ZONE_TYPES)}, got {self.zone_type!r}"
+            )
+        _require_text(self.method, "zone method")
+        _require_text(self.unit, "zone unit")
+        _require_date(self.effective_date, "zone effective_date")
+        if self.source not in _ZONE_SOURCES:
+            raise ValueError(
+                f"zone source must be one of {sorted(_ZONE_SOURCES)}, got {self.source!r}"
+            )
+        lower = _require_number(self.lower_bound, "lower_bound")
+        upper = _require_number(self.upper_bound, "upper_bound")
+        if lower > upper:
+            raise ValueError("zone lower_bound must be <= upper_bound")
+        if self.zone_type in {"heart_rate", "pace"} and lower <= 0:
+            raise ValueError("heart_rate/pace zone bounds must be positive")
+        if self.zone_type == "intensity" and lower < 0:
+            raise ValueError("intensity zone bounds must be non-negative")
+        _require_optional_text(self.description, "zone description")
+
+
+@dataclass(frozen=True, kw_only=True)
+class HrvReference:
+    """An explicit, effective-dated HRV reference band.
+
+    ``measurement_type`` and ``reference_kind`` are required: the system
+    never infers a type or synthesizes a band from observations.
+    """
+
+    source: str
+    unit: str
+    measurement_type: str
+    reference_kind: str
+    lower_bound: float
+    upper_bound: float
+    effective_date: date
+    description: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.source not in _ZONE_SOURCES:
+            raise ValueError(
+                f"hrv reference source must be one of {sorted(_ZONE_SOURCES)}, got {self.source!r}"
+            )
+        _require_text(self.unit, "hrv reference unit")
+        if self.measurement_type not in _HRV_MEASUREMENT_TYPES:
+            raise ValueError(
+                "hrv reference measurement_type must be one of "
+                f"{sorted(_HRV_MEASUREMENT_TYPES)}, got {self.measurement_type!r}"
+            )
+        if self.reference_kind not in _HRV_REFERENCE_KINDS:
+            raise ValueError(
+                "hrv reference reference_kind must be one of "
+                f"{sorted(_HRV_REFERENCE_KINDS)}, got {self.reference_kind!r}"
+            )
+        _require_date(self.effective_date, "hrv reference effective_date")
+        lower = _require_number(self.lower_bound, "lower_bound")
+        upper = _require_number(self.upper_bound, "upper_bound")
+        if lower <= 0 or upper <= 0:
+            raise ValueError("hrv reference bounds must be positive")
+        if lower > upper:
+            raise ValueError("hrv reference lower_bound must be <= upper_bound")
+        _require_optional_text(self.description, "hrv reference description")
+
+
+@dataclass(frozen=True, kw_only=True)
+class AthleteProfile:
+    """The singleton athlete configuration.
+
+    The profile starts empty with ``version=0``. Optional fields use
+    ``None``/empty collections to mean unknown or unset; they are never
+    seeded with invented athlete values.
+    """
+
+    id: int | None = None
+    version: int = 0
+    primary_sport: str | None = None
+    secondary_sports: list[str] = field(default_factory=list)
+    terrain_preferences: list[str] = field(default_factory=list)
+    preferred_long_run_days: list[str] = field(default_factory=list)
+    available_days: list[str] = field(default_factory=list)
+    availability: list[AvailabilityWindow] = field(default_factory=list)
+    strength_equipment: list[str] = field(default_factory=list)
+    coaching_preferences: CoachingPreferences = field(default_factory=CoachingPreferences)
+    zones: list[TrainingZone] = field(default_factory=list)
+    hrv_references: list[HrvReference] = field(default_factory=list)
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.version, bool) or not isinstance(self.version, int):
+            raise TypeError("profile version must be an integer")
+        if self.version < 0:
+            raise ValueError("profile version must be non-negative")
+        _require_optional_text(self.primary_sport, "primary_sport")
+        _require_text_list(self.secondary_sports, "secondary_sports")
+        _require_text_list(self.terrain_preferences, "terrain_preferences")
+        _require_weekday_list(self.preferred_long_run_days, "preferred_long_run_days")
+        _require_weekday_list(self.available_days, "available_days")
+        for window in self.availability:
+            if not isinstance(window, AvailabilityWindow):
+                raise TypeError("availability must contain AvailabilityWindow values")
+        _require_text_list(self.strength_equipment, "strength_equipment")
+        if not isinstance(self.coaching_preferences, CoachingPreferences):
+            raise TypeError("coaching_preferences must be a CoachingPreferences value")
+        for zone in self.zones:
+            if not isinstance(zone, TrainingZone):
+                raise TypeError("zones must contain TrainingZone values")
+        for reference in self.hrv_references:
+            if not isinstance(reference, HrvReference):
+                raise TypeError("hrv_references must contain HrvReference values")
+
+    def effective_hrv_reference(
+        self,
+        as_of: date,
+        *,
+        measurement_type: str,
+        unit: str,
+        reference_kind: str = "nightly",
+    ) -> HrvReference | None:
+        """Return the latest compatible reference effective on ``as_of``.
+
+        Compatibility is explicit: measurement type, unit and reference
+        kind must all match. There is no fallback or inference.
+        """
+        selected: HrvReference | None = None
+        selected_key: tuple[date, int] | None = None
+        for index, reference in enumerate(self.hrv_references):
+            if reference.effective_date > as_of:
+                continue
+            if (
+                reference.measurement_type != measurement_type
+                or reference.unit != unit
+                or reference.reference_kind != reference_kind
+            ):
+                continue
+            key = (reference.effective_date, index)
+            if selected_key is None or key > selected_key:
+                selected = reference
+                selected_key = key
+        return selected
+
+
+@dataclass(frozen=True, kw_only=True)
+class TrainingConstraint:
+    """An explicit temporary training constraint with date bounds.
+
+    Constraints are archived, never silently deleted. ``version`` backs
+    optimistic-concurrency updates when the caller supplies it.
+    """
+
+    id: int | None = None
+    constraint_type: str = "other"
+    scope: str | None = None
+    notes: str | None = None
+    start_date: date | None = None
+    end_date: date | None = None
+    archived_at: datetime | None = None
+    version: int = 0
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.constraint_type not in _CONSTRAINT_TYPES:
+            raise ValueError(
+                "constraint_type must be one of "
+                f"{sorted(_CONSTRAINT_TYPES)}, got {self.constraint_type!r}"
+            )
+        _require_optional_text(self.scope, "constraint scope")
+        _require_optional_text(self.notes, "constraint notes")
+        _require_date(self.start_date, "constraint start_date")
+        _require_date(self.end_date, "constraint end_date")
+        start_date = self.start_date
+        end_date = self.end_date
+        assert start_date is not None and end_date is not None
+        if start_date > end_date:
+            raise ValueError("constraint start_date must be <= end_date")
+        if isinstance(self.version, bool) or not isinstance(self.version, int):
+            raise TypeError("constraint version must be an integer")
+        if self.version < 0:
+            raise ValueError("constraint version must be non-negative")
+        for name in ("created_at", "updated_at", "archived_at"):
+            value = getattr(self, name)
+            if value is not None and not isinstance(value, datetime):
+                raise TypeError(f"{name} must be a datetime or None")
+
+    def is_active_on(self, day: date) -> bool:
+        """Return whether the constraint is unarchived and covers ``day``."""
+        return (
+            self.archived_at is None
+            and self.start_date is not None
+            and self.end_date is not None
+            and self.start_date <= day <= self.end_date
+        )

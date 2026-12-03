@@ -4,9 +4,15 @@ Unit tests must collect even when the pacebase package is absent.
 Integration fixtures that need adapters live in tests/integration/conftest.py.
 """
 
+import os
 from pathlib import Path
 
 import pytest
+
+# Tests must never read a developer's real .env or real credentials.
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ["INTERVALS_API_KEY"] = "test-dummy-key"
+os.environ.setdefault("PACEBASE_TIMEZONE", "UTC")
 
 
 @pytest.fixture

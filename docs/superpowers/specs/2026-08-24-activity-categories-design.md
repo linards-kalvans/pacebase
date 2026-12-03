@@ -3,6 +3,11 @@
 **Date:** 2026-08-24
 **Status:** Approved design; implementation complete
 
+> **Superseded operational guidance:** The destructive reimport procedure in
+> this historical design is no longer recommended. Use the in-place range
+> reimport and validated backup procedure in the [current Phase 1 contracts](../../coaching-v2-phase-1-contracts.md#migrations-and-rollback).
+> The original design is retained below for historical context.
+
 ## Problem
 
 Intervals.icu uses a provider-specific vocabulary of raw `activity_type` values (e.g. `run`, `trailrun`, `treadmill`, `ride`, `gravelride`, `weighttraining`). Consumers that need sport-level grouping — for example, "show all my running this week" or "give me cycling volume" — must enumerate every provider type themselves. This couples consumer logic to provider details and makes cross-sport analytics fragile.

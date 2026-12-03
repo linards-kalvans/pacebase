@@ -1,4 +1,4 @@
-"""MCP contract tests for the original eight read tools.
+"""MCP contract tests for the non-planning read tools.
 
 Covers:
 - Eight original MVP tool registrations (five initial + three trail readiness)
@@ -15,9 +15,10 @@ Covers:
 - Tool descriptions state deterministic evidence/context, non-calibrated heuristic,
   no medical/training prescription
 
-Note: The planning feature adds 15 new tools to the combined server (23 total).
-This test file verifies only the original eight. See test_mcp_planning_contract.py
-for the combined 23-tool registration and the 15 new planning tools.
+Note: The planning feature adds 15 planning tools and later additive
+reads bring the combined server to 30 tools. This file verifies the
+non-planning read surface. See test_mcp_planning_contract.py for the
+combined 30-tool registration and the 15 planning tools.
 """
 
 from collections.abc import Sequence
@@ -39,8 +40,15 @@ EXPECTED_TOOL_NAMES = {
     "get_activity",
     "get_daily_wellness",
     "get_training_summary",
+    "get_period_training_summary",
+    "get_rolling_training_summary",
+    "get_training_history",
+    "get_athlete_summary",
     "get_recovery_status",
+    "get_recovery_quality",
+    "get_data_quality",
     "get_trail_race_readiness",
+    "get_trail_race_evidence",
     "get_training_readiness",
     "assess_session_load",
 }
@@ -106,7 +114,7 @@ def _make_server() -> Any:
     """Create a PacebaseServer with empty FakeReader.
 
     The original eight read tools use the one-argument factory form.
-    Combined 23-tool coverage (with planning service) lives in
+    Combined 30-tool coverage (with planning service) lives in
     test_mcp_planning_contract.py.
     """
     reader = FakeReader()
@@ -160,12 +168,12 @@ def _assert_no_forbidden_fields(data: Any, path: str = "") -> None:
 
 
 @pytest.mark.asyncio
-async def test_server_registers_eight_existing_mvp_tools() -> None:
-    """Server must register exactly the eight original MVP read tools.
+async def test_server_registers_mvp_and_quality_tools() -> None:
+    """Server registers the original MVP reads plus additive quality tools.
 
-    The planning feature adds 15 new tools via the combined factory
+    The planning feature adds 15 more tools via the combined factory
     (see test_mcp_planning_contract.py). This test uses the one-argument
-    factory form and asserts exactly the original eight.
+    factory form and asserts the non-planning surface exactly.
     """
     server = _make_server()
     tools = await server.list_tools()

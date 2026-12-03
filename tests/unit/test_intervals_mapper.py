@@ -193,6 +193,7 @@ def test_map_wellness_converts_all_fields() -> None:
     assert wellness.date == date(2026, 8, 11)
     assert wellness.resting_hr == 52
     assert wellness.hrv == 78
+    assert wellness.hrv_type is None  # unlabeled provider value stays unknown
     assert wellness.sleep_duration == 7.5  # 27000s ÷ 3600
     assert wellness.sleep_score == 85.0
     assert wellness.stress == 22.0
@@ -211,6 +212,48 @@ def test_map_wellness_all_null_fields() -> None:
     assert wellness.sleep_score is None
     assert wellness.weight is None
     assert wellness.vo2max is None
+
+
+def test_map_wellness_preserves_explicit_sdnn_provenance() -> None:
+    """An explicit ``hrv_sdnn`` field records a known SDNN measurement type."""
+    payload = {
+        "id": "2026-08-11",
+        "calendar_date": "2026-08-11",
+        "hrv_sdnn": 64,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 64
+    assert wellness.hrv_type == "sdnn"
+
+
+def test_map_wellness_explicit_sdnn_wins_without_truthiness_fallback() -> None:
+    """Explicit SDNN is preferred and a zero is still a reported value."""
+    payload = {
+        "id": "2026-08-11",
+        "calendar_date": "2026-08-11",
+        "hrv": 90,
+        "hrv_sdnn": 0,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 0
+    assert wellness.hrv_type == "sdnn"
+
+
+def test_map_wellness_unlabeled_zero_hrv_is_not_treated_as_missing() -> None:
+    payload = {
+        "id": "2026-08-11",
+        "calendar_date": "2026-08-11",
+        "hrv": 0,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 0
+    assert wellness.hrv_type is None
 
 
 def test_map_wellness_missing_calendar_date_raises_source_payload_error() -> None:

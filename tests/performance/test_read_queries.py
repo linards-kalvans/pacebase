@@ -5,6 +5,8 @@ Covers:
 - recent_activities < 1.0s
 - get_activity < 1.0s
 - training_summary < 1.0s
+- training_history full range < 1.0s
+- athlete_summary full lookback < 1.0s
 - recovery_status < 1.0s
 - trail_race_readiness < 1.0s
 - training_readiness < 1.0s
@@ -172,6 +174,47 @@ async def test_training_summary_under_one_second_for_10k(tmp_path: Path) -> None
 
 @pytest.mark.slow
 @pytest.mark.asyncio
+async def test_history_full_range_under_one_second_for_10k(tmp_path: Path) -> None:
+    """Full-range history and athlete summary must stay under 1.0s for 10k."""
+    db_path = tmp_path / "perf.db"
+    async with open_database(db_path) as db:
+        await run_migrations(db)
+        repo = SQLiteRepository(db)
+        await _seed_10k(repo)
+
+        as_of = date(2026, 8, 11)
+        start = as_of - timedelta(days=3650 - 1)
+        attempt = await repo.start_dataset_attempt(
+            dataset="activities",
+            request_kind="scheduled",
+            requested_start=start,
+            requested_end=as_of,
+        )
+        await repo.finish_dataset_attempt(attempt.id or 0, "clean")
+
+        service = QueryService(repository=repo, tz=UTC)
+
+        started = perf_counter()
+        history = await service.training_history(start=start, end=as_of, group_by="calendar_week")
+        history_elapsed = perf_counter() - started
+
+        assert len(history.periods) >= 500
+        assert history_elapsed < PERF_THRESHOLD, (
+            f"training_history took {history_elapsed:.3f}s, threshold is {PERF_THRESHOLD}s"
+        )
+
+        started = perf_counter()
+        summary = await service.athlete_summary(as_of=as_of, lookback_days=3650)
+        summary_elapsed = perf_counter() - started
+
+        assert summary.complete_week_count >= 500
+        assert summary_elapsed < PERF_THRESHOLD, (
+            f"athlete_summary took {summary_elapsed:.3f}s, threshold is {PERF_THRESHOLD}s"
+        )
+
+
+@pytest.mark.slow
+@pytest.mark.asyncio
 async def test_recovery_status_under_one_second_for_10k(tmp_path: Path) -> None:
     """recovery_status must complete under 1.0s with 10,000 activities."""
     db_path = tmp_path / "perf.db"
@@ -203,6 +246,7 @@ async def test_trail_race_readiness_under_one_second_for_10k(tmp_path: Path) -> 
         await _seed_10k(repo)
 
         service = QueryService(repository=repo, tz=UTC)
+        service._now = lambda: datetime(2026, 8, 14, 12, 0, tzinfo=UTC)  # type: ignore[method-assign]
 
         started = perf_counter()
         result = await service.trail_race_readiness(

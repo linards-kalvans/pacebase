@@ -48,6 +48,35 @@ def _w(days_ago: int, **kwargs: float | None) -> dict[str, object]:
 # ---------------------------------------------------------------------------
 
 
+def test_historical_recovery_ignores_outside_window_and_input_order() -> None:
+    wellness = [_w(-1, hrv=999), _w(1, hrv=60), _w(28, hrv=999), _w(0, hrv=80)]
+
+    result = calculate_recovery(wellness, today=_REFERENCE_DATE)
+
+    assert result.hrv_latest == 80
+    assert result.hrv_baseline_mean == 60
+    assert result.hrv_sample_count == 2
+    assert result == calculate_recovery(wellness[::-1], today=_REFERENCE_DATE)
+
+
+def test_each_baseline_excludes_its_own_latest_observation() -> None:
+    wellness = [
+        _w(0, resting_hr=55),
+        _w(1, hrv=80),
+        _w(2, resting_hr=50, sleep_duration=8),
+        _w(27, hrv=60),
+    ]
+
+    result = calculate_recovery(wellness, today=_REFERENCE_DATE)
+
+    assert result.hrv_baseline_mean == 60
+    assert result.hrv_deviation == 20
+    assert result.resting_hr_baseline_mean == 50
+    assert result.sleep_latest == 8
+    assert result.sleep_baseline_mean is None
+    assert result.sleep_deviation is None
+
+
 def test_recovery_hrv_baseline_is_mean_of_non_null_28_day_values() -> None:
     """HRV baseline = mean of non-null HRV in preceding 28 days."""
     wellness = [

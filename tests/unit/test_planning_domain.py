@@ -137,7 +137,7 @@ def test_plan_target_accepts_zero_distance_and_ascent() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("status", ["active", "completed", "archived"])
+@pytest.mark.parametrize("status", ["active", "completed", "archived", "draft", "cancelled"])
 def test_goal_accepts_valid_status(status: str) -> None:
     """Valid goal status values construct without error.
 
@@ -156,7 +156,7 @@ def test_goal_accepts_valid_status(status: str) -> None:
     assert goal.event == "UTMB"
 
 
-@pytest.mark.parametrize("bad_status", ["planned", "ACTIVE", "", "cancelled"])
+@pytest.mark.parametrize("bad_status", ["planned", "ACTIVE", ""])
 def test_goal_rejects_invalid_status(bad_status: str) -> None:
     """Invalid status raises ValueError."""
     with pytest.raises(ValueError):
@@ -199,6 +199,70 @@ def test_goal_rejects_negative_ascent_m() -> None:
         )
 
 
+def test_goal_rejects_datetime_as_typed_date() -> None:
+    """Typed dates must be calendar dates, not datetimes."""
+    with pytest.raises(ValueError, match="target_date must be a date"):
+        Goal(
+            event="UTMB",
+            target_date=datetime(2027, 8, 1, tzinfo=UTC),
+            goal_type="race",
+        )
+
+
+def test_goal_rejects_target_date_before_effective_start() -> None:
+    """An effective period cannot start after the goal deadline."""
+    with pytest.raises(ValueError, match="on or after effective_start"):
+        Goal(
+            event="Weekly volume",
+            goal_type="volume",
+            distance_m=35000.0,
+            category="running",
+            effective_start=date(2026, 9, 1),
+            target_date=date(2026, 8, 31),
+            metric="run_distance",
+            unit="m",
+            period="calendar_week",
+            target_min=35000.0,
+        )
+
+
+def test_count_metric_targets_must_be_whole_numbers() -> None:
+    """Count targets reject fractional sessions while allowing integral floats."""
+    with pytest.raises(ValueError, match="whole number"):
+        Goal(
+            event="Strength consistency",
+            goal_type="consistency",
+            metric="strength_session_count",
+            unit="count",
+            period="calendar_week",
+            target_min=2.5,
+        )
+
+    goal = Goal(
+        event="Strength consistency",
+        goal_type="consistency",
+        metric="strength_session_count",
+        unit="count",
+        period="calendar_week",
+        target_min=3.0,
+    )
+    assert goal.target_min == 3.0
+
+
+def test_goal_allows_blank_optional_text_for_legacy_rows() -> None:
+    """Rows persisted before non-blank validation must still load."""
+    goal = Goal(
+        event="Legacy race",
+        target_date=date(2027, 8, 1),
+        notes="",
+        terrain="",
+        completion_objective="",
+        event_url="",
+    )
+    assert goal.notes == ""
+    assert goal.terrain == ""
+
+
 # ---------------------------------------------------------------------------
 # SubjectiveFeeling — score ranges
 # ---------------------------------------------------------------------------
@@ -232,19 +296,73 @@ def test_feeling_accepts_in_range_scores() -> None:
 )
 def test_feeling_rejects_out_of_range_scores(field: str, bad_value: int) -> None:
     """Out-of-range score raises ValueError."""
-    base = dict(
-        id=1,
-        timestamp=datetime(2026, 8, 11, 20, 0, tzinfo=UTC),
-        energy=3,
-        sleep_quality=3,
-        soreness=3,
-        stress=3,
-        motivation=3,
-        note=None,
-    )
+    base = {
+        "id": 1,
+        "timestamp": datetime(2026, 8, 11, 20, 0, tzinfo=UTC),
+        "energy": 3,
+        "sleep_quality": 3,
+        "soreness": 3,
+        "stress": 3,
+        "motivation": 3,
+        "note": None,
+    }
     base[field] = bad_value
     with pytest.raises(ValueError):
         SubjectiveFeeling(**base)
+
+
+def test_feeling_accepts_single_rating_with_unknowns() -> None:
+    """Partial feedback keeps omitted ratings as None, never 3."""
+    feeling = SubjectiveFeeling(
+        id=1,
+        timestamp=datetime(2026, 8, 11, 20, 0, tzinfo=UTC),
+        energy=4,
+    )
+    assert feeling.energy == 4
+    assert feeling.sleep_quality is None
+    assert feeling.soreness is None
+    assert feeling.stress is None
+    assert feeling.motivation is None
+
+
+def test_feeling_accepts_note_only() -> None:
+    """A non-blank note is a real observation without numeric scores."""
+    feeling = SubjectiveFeeling(
+        id=1,
+        timestamp=datetime(2026, 8, 11, 20, 0, tzinfo=UTC),
+        note="  legs heavy after the long run  ",
+    )
+    assert feeling.note == "  legs heavy after the long run  "
+    assert feeling.energy is None
+
+
+def test_feeling_rejects_all_empty() -> None:
+    """No rating and no note is not an observation."""
+    with pytest.raises(ValueError, match="at least one"):
+        SubjectiveFeeling(
+            id=1,
+            timestamp=datetime(2026, 8, 11, 20, 0, tzinfo=UTC),
+        )
+
+
+def test_feeling_rejects_blank_note_without_ratings() -> None:
+    """Whitespace-only notes do not satisfy the observation requirement."""
+    with pytest.raises(ValueError, match="at least one"):
+        SubjectiveFeeling(
+            id=1,
+            timestamp=datetime(2026, 8, 11, 20, 0, tzinfo=UTC),
+            note="   ",
+        )
+
+
+def test_feeling_rejects_bool_rating() -> None:
+    """Booleans are not real 1..5 ratings."""
+    with pytest.raises(TypeError):
+        SubjectiveFeeling(
+            id=1,
+            timestamp=datetime(2026, 8, 11, 20, 0, tzinfo=UTC),
+            energy=True,
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -13,6 +13,7 @@ import pytest
 
 from pacebase.adapters.intervals.source import IntervalsAdapter
 from pacebase.application.sync_window import SyncDateWindow
+from pacebase.domain.errors import SourcePayloadError
 
 
 class _FakeAsyncClient:
@@ -40,3 +41,28 @@ async def test_activity_pages_uses_sync_window_query_params() -> None:
 
     assert fake.captured_paths == ["/athlete/0/activities?oldest=2016-08-13&newest=2026-08-13"]
     assert pages and pages[0].items == []
+
+
+class _StaticPayloadClient:
+    def __init__(self, payload: Any) -> None:
+        self._payload = payload
+
+    async def get_json(self, path: str) -> Any:
+        return self._payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_name", ["activity_pages", "wellness_pages"])
+async def test_non_list_provider_payload_fails_instead_of_clean_empty(
+    method_name: str,
+) -> None:
+    adapter = IntervalsAdapter(
+        client=_StaticPayloadClient({"unexpected": "object"}),  # type: ignore[arg-type]
+        athlete_id="0",
+    )
+    window = SyncDateWindow(oldest=date(2026, 8, 1), newest=date(2026, 8, 11))
+    pages = getattr(adapter, method_name)(window)
+
+    with pytest.raises(SourcePayloadError, match="non-list payload"):
+        async for _page in pages:
+            pass

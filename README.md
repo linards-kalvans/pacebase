@@ -9,8 +9,9 @@ Intervals.icu → raw payloads + normalized SQLite → deterministic analytics �
 Pacebase pulls training and wellness data from Intervals.icu, persists
 immutable raw payloads with provenance, normalizes them into indexed
 SQLite tables, computes deterministic recovery and volume analytics at
-read time, and serves eight read-only tools over the local FastMCP
-stdio transport.
+read time, and serves fitness-domain reads and local state writes over
+FastMCP stdio. The normal CLI runtime registers 43 tools: 15 always-available
+reads and 28 tools gated by the planning service.
 
 ## Install
 
@@ -113,8 +114,9 @@ pacebase serve
 The MCP server runs over stdio (FastMCP's default transport). No HTTP
 listener is started. The factory accepts an optional
 `planning_service` argument — when omitted the server exposes only
-the eight read tools below; when provided it additionally exposes
-fifteen planning tools (twenty-three total).
+the fifteen read tools below; when provided it additionally exposes
+the planning, typed-goal, athlete-state and partial-feedback tools
+(forty-three total).
 
 ### Read tools (always available)
 
@@ -123,11 +125,21 @@ fifteen planning tools (twenty-three total).
 | `get_recent_activities(days, sport?, category?)` | List of recent activities within an athlete-local window; `sport` filters by exact raw type, `category` by derived sport category (`running`, `cycling`, `swimming`, `strength`, `walking_hiking`, `other`) |
 | `get_activity(activity_id, include_streams?)` | Single activity detail with raw `activity_type` and derived `category`; optionally with retained HR/pace streams (running-category activities, road and trail runs) |
 | `get_daily_wellness(start, end)` | Daily wellness records in a date range |
-| `get_training_summary(start, end)` | Schema 2.0: 7-day and 28-day per-category activity count, distance, duration, elevation, and load; all-activity count and load across categories; no mixed sport distance/duration/elevation aggregate |
-| `get_recovery_status(date?)` | Latest measurements, 28-day baselines, deviations, calculation method, insufficient-data flag |
-| `get_trail_race_readiness(race_date, distance_m, elevation_gain_m)` | Score, probability band, and training context for an upcoming trail race (90-day non-calibrated heuristic) |
-| `get_training_readiness(date?)` | Combined recovery measurements and training context for a target date |
+| `get_training_summary(start, end)` | Schema 2.0: 7-day and 28-day per-category metrics ending at `end`, both clipped to the inclusive `start`/`end` query range. Neither is a full rolling window if `start` falls inside it. |
+| `get_recovery_status(target_date?)` | Latest measurements, 28-day baselines, deviations, calculation method, legacy insufficient-data flag |
+| `get_trail_race_readiness(race_date, distance_m, elevation_gain_m)` | Evidence score, confidence, limiting factors and training context for a race 1–62 local days ahead (90-day non-calibrated heuristic) |
+| `get_training_readiness(target_date?)` | Same recovery calculation plus training context for a target date |
 | `assess_session_load(activity_type, distance_m?, duration_s?, elevation_gain_m?, planned_week_run_distance_m?)` | Weekly projection and comparable prior activities for a proposed session |
+| `get_period_training_summary(start, end)` | Exact inclusive calendar interval, with provider coverage |
+| `get_rolling_training_summary(as_of?, windows?)` | Full trailing windows; defaults to 7 and 28 days |
+| `get_training_history(start, end, group_by?)` | Calendar week or month buckets, including empty and partial periods |
+| `get_athlete_summary(as_of?, lookback_days?)` | Covered historical weekly statistics and recovery quality |
+| `get_recovery_quality(target_date?)` | Per-metric freshness, baseline, provenance and compatible HRV reference |
+| `get_data_quality(as_of?)` | As-of observations and separately labeled current sync metadata |
+| `get_trail_race_evidence(race_date, distance_m, elevation_gain_m)` | Evidence-only alternative without legacy probability fields |
+
+See the [Phase 1 contract reference](docs/coaching-v2-phase-1-contracts.md)
+for exact signatures, limits, examples, compatibility and missingness.
 
 ### Planning tools (available when `planning_service` is provided)
 
@@ -135,7 +147,7 @@ fifteen planning tools (twenty-three total).
 
 | Tool | Signature | Returns |
 |------|-----------|---------|
-| `create_goal` | `event, target_date, distance_m?, ascent_m?, status, gpx_xml?` | Goal with `schema_version: "1.0"`; GPX values override caller values; GPX input hard-capped at 25 MiB |
+| `create_goal` | `event, target_date, distance_m, ascent_m, status, gpx_xml?` | Nullable distance and ascent are required arguments; GPX values override caller values; GPX input hard-capped at 25 MiB |
 | `update_goal` | `goal_id, event?, target_date?, distance_m?, ascent_m?, status?, gpx_xml?` | Updated goal; same compact shape |
 | `delete_goal` | `goal_id` | `{"id": X, "deleted": true}` |
 | `get_goal` | `goal_id, include_route?` | Compact goal; opt-in `gpx_route_geojson` when `include_route=true` |
@@ -145,37 +157,72 @@ fifteen planning tools (twenty-three total).
 
 | Tool | Signature | Returns |
 |------|-----------|---------|
-| `create_training_plan` | `title, description?, weeks, goal_ids` | Plan with nested Monday-anchored weeks; `schema_version: "1.0"` |
-| `update_training_plan` | `plan_id, title, description?, weeks, goal_ids` | Replaces nested structure atomically |
+| `create_training_plan` | `title, description, weeks, goal_ids` | Nullable description is required; nested Monday-anchored weeks |
+| `update_training_plan` | `plan_id, title, description, weeks, goal_ids` | Replaces nested structure atomically |
 | `delete_training_plan` | `plan_id` | `{"id": X, "deleted": true}` |
 | `get_training_plan` | `plan_id` | Plan with weeks and goal links |
 | `list_training_plans` | `limit?, offset?` | `{"schema_version": "1.0", "plans": [...]}`; limit 1–100 |
 
-#### Feelings (5)
+#### Feelings (5 legacy + 2 versioned)
 
 | Tool | Signature | Returns |
 |------|-----------|---------|
-| `record_subjective_feeling` | `energy, sleep_quality, soreness, stress, motivation, note?, timestamp?` | Feeling with `schema_version: "1.0"`; omitted timestamp uses athlete-zone now |
-| `update_subjective_feeling` | `feeling_id, energy?, sleep_quality?, soreness?, stress?, motivation?, note?, timestamp?` | Updated feeling |
+| `record_subjective_feeling` | `energy, sleep_quality, soreness, stress, motivation, note?, timestamp?` | Legacy full call; all five ratings are required; `schema_version: "1.0"`; omitted timestamp uses athlete-zone now |
+| `update_subjective_feeling` | `feeling_id, energy?, sleep_quality?, soreness?, stress?, motivation?, note?, timestamp?` | Legacy partial update; omitted fields keep their value and cannot be cleared |
 | `delete_subjective_feeling` | `feeling_id` | `{"id": X, "deleted": true}` |
 | `get_subjective_feeling` | `feeling_id` | Feeling; `RuntimeError` when missing |
 | `list_subjective_feelings` | `start?, end?, limit?, offset?` | `{"schema_version": "1.0", "feelings": [...]}`; ISO datetime window; limit 1–100 |
+| `record_subjective_feeling_v2` | `energy?, sleep_quality?, soreness?, stress?, motivation?, note?, timestamp?, idempotency_key?` | Partial or full observation with `schema_version: "2.0"`; at least one rating or non-blank note is required |
+| `update_subjective_feeling_v2` | `feeling_id, patch` | Explicit-null clear patch with `schema_version: "2.0"` |
+
+Ratings are optional integers 1–5; unknown ratings stay `null` and are
+never backfilled with 3. Higher `energy`, `sleep_quality` and
+`motivation` mean more/better; higher `soreness` and `stress` mean
+more/worse. Notes are stored as free text and never converted into
+numeric scores. Multiple records per day are allowed.
+
+`record_subjective_feeling_v2` accepts a client `idempotency_key`. A
+retry with the same key and canonical request returns the original row
+and timestamp (including when the timestamp was omitted), while a
+different request under the same key raises a conflict. Keys are
+single-use for the life of the database: retrying after the feeling was
+deleted raises a conflict rather than resurrecting deleted feedback.
+
+`update_subjective_feeling_v2` uses patch semantics: omitted keys keep
+their value, a present `null` clears a rating or note, and the timestamp
+cannot be cleared. Clearing the last remaining observation is rejected.
+Legacy read tools (`get_subjective_feeling`, `list_subjective_feelings`)
+still return `schema_version: "1.0"`; for partial rows created through
+the v2 tool, omitted ratings appear as `null`.
+
+Typed goal, progress, profile and constraint tools are listed with exact
+arguments and examples in the [contract reference](docs/coaching-v2-phase-1-contracts.md).
 
 ### Response format
 
-Every response includes `schema_version: "1.0"` (basic tools),
+Versioned read and state responses include `schema_version: "1.0"` (basic tools),
 `"1.1"` (activity reads), `"1.2"` (trail readiness, training readiness,
 and session-load tools), or `"2.0"` (training summary with category
-breakdown). Planning tools all use `schema_version: "1.0"`. List
-responses wrap as `{"schema_version": "<tool-specific>", "<kind>": [...]}`.
+breakdown and versioned partial feedback). Legacy planning tools use
+`schema_version: "1.0"`; deletion acknowledgements contain only `id` and
+`deleted`. List responses wrap as
+`{"schema_version": "<tool-specific>", "<kind>": [...]}`.
 Compact responses strip raw `gpx_xml` and `route` fields; the raw GPX
 XML is never exposed. Nullable fields are reported as `null` where
 data is absent.
 
-Recovery results contain measurements, baselines, deviations, and
-method only — never diagnosis, prescription, or medical advice. Trail
-readiness tools use a non-calibrated heuristic and explicitly state
-they are not medical or training prescriptions.
+Recovery uses the inclusive athlete-local interval `[target_date - 27 days,
+target_date]`; omitting `target_date` uses the athlete-local current day.
+Each metric takes its latest non-null measurement and averages only its
+earlier non-null measurements within that same interval. A missing value
+or baseline is `null`, as is the deviation when either is unavailable.
+HRV is in ms, resting heart rate in bpm, and sleep in hours. The current
+Intervals projection marks explicit `hrv_sdnn` as SDNN; generic `hrv` and
+legacy rows remain type-unknown. Use `get_recovery_quality` for type-safe
+baselines and references instead of assuming all values are RMSSD.
+The legacy `sample_count` is the maximum of the per-metric counts, each
+including its latest value. `insufficient_data` is true when that maximum
+is below 14; false does not imply that every metric has a useful baseline.
 
 ### Error translation
 
@@ -231,12 +278,13 @@ To remove the timer manually, delete the two unit files from
 
 ## Trail readiness boundary
 
-Consumer owns GPX download/parse and weather lookup. Pacebase accepts
-only normalized route facts (distance_m, elevation_gain_m) and stores
-neither race nor plan state. Suitability and probability range are
-deterministic non-calibrated heuristics with explicit evidence and
-missingness — not finish guarantees, diagnosis, or prescriptions. Consumer
-owns recommendations, plan changes, notifications, and approvals.
+The readiness tool accepts normalized route facts (`distance_m`,
+`elevation_gain_m`) and does not change any stored race or plan. Use
+`evidence_score`, `confidence`, `limiter`, counts and `missing_data`.
+`probability_lower_percent` and `probability_upper_percent` are deprecated
+heuristic bounds retained for compatibility. **They are not finish
+probabilities.** Race goals can be stored outside the tool's 1–62 day horizon.
+The consumer owns recommendations, plan changes, notifications and approvals.
 
 ## Data safety boundary
 
@@ -248,58 +296,66 @@ owns recommendations, plan changes, notifications, and approvals.
 - Sync cursors advance only after successful page persistence.
 - Secrets are redacted from logs, error messages, and CLI output.
 
-### Destructive reimport (full historical correction)
+### SQLite backup, restore, and reimport
 
-When raw `activity_type` values in the normalized store need correction
-(e.g. provider type vocabulary changed or historical data requires
-re-normalization), perform a destructive reimport by hand:
+Backups contain personal data, including GPX and subjective notes. Keep
+them private and outside version control. Use SQLite's backup API rather
+than copying a live database file: committed records may still be in the WAL.
+Run the following from the checkout with the same configuration as the
+deployment. It uses the Python standard library and writes to a new private
+directory under your home directory (change `dir` to a trusted backup volume
+if desired).
 
-> **Irreversible.** Deleting the database permanently removes all
-> normalized data: activities, wellness, and run-only HR/pace streams.
-> It also permanently removes all locally stored planning data — goals,
-> plans, and subjective feelings. Planning data **cannot be recovered
-> from Intervals**; only the provider's activities and wellness feed can
-> be re-fetched. Back up the database file elsewhere first if you may
-> need this data.
+```bash
+uv run python - <<'PY'
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import tempfile
 
-1. Stop the sync timer and service so no writer touches the store:
-   ```bash
-   systemctl --user stop pacebase-sync.timer
-   systemctl --user stop pacebase-sync.service
-   ```
-2. Resolve the database path exactly as Pacebase does (honours the
-   non-default `PACEBASE_DATABASE_PATH` env var and `.env`). This uses
-   Pacebase's own configuration, so it cannot drift from what
-   `pacebase sync` writes:
-   ```bash
-   DB_PATH="$(uv run python -c \
-     'from pacebase.config import load_settings; print(load_settings().database_path)')"
-   echo "$DB_PATH"
-   ```
-3. Remove the database together with its WAL and shared-memory sidecars.
-   This is destructive — all normalized data and all planning data
-   (goals, plans, subjective feelings) is lost permanently:
-   ```bash
-   rm -f "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm"
-   ```
-4. Re-fetch from scratch from the checkout root. This re-downloads and
-   re-normalizes the provider's activities and wellness within the
-   configured bootstrap window; it does not restore any planning data:
-   ```bash
-   uv run pacebase sync
-   ```
-5. Restart the timer:
-   ```bash
-   systemctl --user start pacebase-sync.timer
-   systemctl --user status pacebase-sync.timer
-   journalctl --user -u pacebase-sync.service -e
-   ```
-6. Verify the reimport via MCP: confirm the MCP training-load tool
-   reports the current provider training-load value.
+from pacebase.config import load_settings
 
-Source provider data remains the origin of truth. The reimport does
-not modify the provider; it re-downloads and re-normalizes from the
-provider into the local store. No automatic deletion or backfill exists.
+source = load_settings().database_path.resolve(strict=True)
+directory = Path(tempfile.mkdtemp(prefix="pacebase-backup-", dir=Path.home()))
+snapshot = directory / "pacebase.db"
+with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
+    with closing(sqlite3.connect(snapshot)) as dst:
+        src.backup(dst)
+        if dst.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+            raise SystemExit("Snapshot failed integrity check; do not restore it.")
+        if dst.execute("PRAGMA foreign_key_check").fetchone() is not None:
+            raise SystemExit("Snapshot failed foreign-key check; do not restore it.")
+print(snapshot)
+PY
+```
+
+To restore, keep the backup untouched. Copy the closed, validated snapshot
+into a **new private directory**, then open that copy in an isolated MCP
+process with `PACEBASE_DATABASE_PATH` set to its absolute path. Verify that
+goals, linked plans and feelings are present. Before switching over, stop
+all existing sync and MCP writers; reconfigure both to use the verified
+copy and restart. Keep the original database and sidecars for rollback.
+
+For source corrections, after taking a backup, run for example:
+
+```bash
+pacebase reimport --start 2025-01-01 --end 2025-12-31
+```
+
+Both dates are inclusive athlete-local dates; start must not exceed end,
+and end must not be in the future. Reimport upserts by stable source identity,
+appends raw payloads and preserves local state and scheduled sync cursors and
+watermarks. It does not prune records absent from the provider, and a failure
+can leave earlier pages or datasets persisted. Check the JSON outcome and exit
+code (0 clean, 1 provider failure, 2 partial or invalid range). A new source-only
+bootstrap cannot reconstruct local goals, GPX, plans, profile or feelings.
+Logical coaching-only export/import is not implemented.
+
+Runtime startup automatically migrates SQLite through schema v6. Take a
+validated snapshot before upgrading; rollback means stopping writers and
+restoring a verified pre-upgrade backup with the previous application version,
+not running a downgrade migration. Changes after the snapshot are not retained.
+See the [migration and restore notes](docs/coaching-v2-phase-1-contracts.md#migrations-and-rollback).
 
 ## Verification
 
@@ -312,9 +368,10 @@ uv run ruff check .
 uv run mypy src
 ```
 
-Performance tests seed 10,000 deterministic activities and assert each
-read tool returns in under one second. No live Intervals requests are
-made — every test uses fixtures or a fake source adapter.
+Performance tests seed 10,000 deterministic activities and exercise selected
+query-service reads, including full-range history and athlete summary, against
+a one-second threshold. They do not benchmark every MCP tool or goal progress.
+No live Intervals requests are made — tests use fixtures or fake sources.
 
 ## Repository layout
 
@@ -329,5 +386,5 @@ src/pacebase/
 │   ├── sqlite/    # Schema, repositories, migrations
 │   └── mcp/       # FastMCP stdio tool registrations
 ├── config.py      # Env-var configuration with secret redaction
-└── cli.py         # argparse entry point: sync and serve
+└── cli.py         # sync, reimport, serve and install-systemd
 ```

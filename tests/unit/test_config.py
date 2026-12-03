@@ -9,6 +9,7 @@ Covers:
 """
 
 import dataclasses
+import os
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -39,6 +40,14 @@ def test_load_settings_rejects_empty_api_key() -> None:
     """Empty INTERVALS_API_KEY must raise ConfigurationError."""
     with pytest.raises(ConfigurationError, match="INTERVALS_API_KEY"):
         load_settings(env={"INTERVALS_API_KEY": ""})
+
+
+def test_test_suite_disables_dotenv_and_uses_dummy_credentials() -> None:
+    """Tests must not read a developer's real .env or real API key."""
+    assert os.environ["PYTHON_DOTENV_DISABLED"] == "1"
+    assert os.environ["INTERVALS_API_KEY"] == "test-dummy-key"
+    settings = load_settings()
+    assert settings.intervals_api_key == "test-dummy-key"
 
 
 # ---------------------------------------------------------------------------

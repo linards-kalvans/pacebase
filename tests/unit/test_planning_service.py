@@ -456,6 +456,71 @@ async def test_feeling_score_out_of_range_raises() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Partial feedback and explicit clear patches
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_record_partial_feeling_keeps_unknowns_none() -> None:
+    """Single-rating and note-only observations are accepted."""
+    service = _make_service()
+
+    single = await service.record_subjective_feeling(energy=4)
+    assert single.energy == 4
+    assert single.sleep_quality is None
+    assert single.soreness is None
+
+    note_only = await service.record_subjective_feeling(note="felt flat")
+    assert note_only.note == "felt flat"
+    assert note_only.energy is None
+
+
+@pytest.mark.asyncio
+async def test_record_all_empty_feeling_rejected() -> None:
+    """No ratings and no note is rejected before persistence."""
+    service = _make_service()
+    with pytest.raises(ValueError, match="at least one"):
+        await service.record_subjective_feeling()
+
+
+@pytest.mark.asyncio
+async def test_update_patch_clears_explicit_null() -> None:
+    """A present null clears a rating; omitted fields stay unchanged."""
+    service = _make_service()
+    created = await service.record_subjective_feeling(energy=4, soreness=2)
+
+    updated = await service.update_subjective_feeling_patch(created.id, patch={"energy": None})
+    assert updated.energy is None
+    assert updated.soreness == 2
+
+
+@pytest.mark.asyncio
+async def test_update_patch_rejects_clearing_last_observation() -> None:
+    """Clearing the final rating without a note is rejected."""
+    service = _make_service()
+    created = await service.record_subjective_feeling(energy=4)
+
+    with pytest.raises(ValueError, match="at least one"):
+        await service.update_subjective_feeling_patch(created.id, patch={"energy": None})
+
+
+@pytest.mark.asyncio
+async def test_update_patch_validates_keys_note_and_ratings() -> None:
+    """Unknown keys, blank notes and invalid ratings are rejected."""
+    service = _make_service()
+    created = await service.record_subjective_feeling(energy=4)
+
+    with pytest.raises(ValueError, match="unknown field"):
+        await service.update_subjective_feeling_patch(created.id, patch={"bogus": 1})
+    with pytest.raises(ValueError, match="non-blank"):
+        await service.update_subjective_feeling_patch(created.id, patch={"note": "  "})
+    with pytest.raises(ValueError, match="1..5"):
+        await service.update_subjective_feeling_patch(created.id, patch={"energy": 6})
+    with pytest.raises(ValueError, match="cannot be cleared"):
+        await service.update_subjective_feeling_patch(created.id, patch={"timestamp": None})
+
+
+# ---------------------------------------------------------------------------
 # Pagination — limit/offset forwarded to repository, never sliced in memory
 # ---------------------------------------------------------------------------
 
@@ -552,3 +617,240 @@ async def test_goal_create_with_gpx_missing_ascent_preserves_caller_ascent() -> 
 
     assert goal.ascent_m == 500.0
     assert goal.distance_m == 42195.0
+
+
+# ---------------------------------------------------------------------------
+# Typed goals — additive detail on the existing goal identity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_create_typed_volume_goal_without_target_date() -> None:
+    """A non-race measurable goal stores typed detail without a race date."""
+    repo = FakePlanningRepository()
+    service = _make_service(repo)
+
+    goal = await service.create_goal(
+        event="Weekly volume",
+        target_date=None,
+        distance_m=None,
+        ascent_m=None,
+        status="active",
+        gpx_xml=None,
+        goal_type="volume",
+        priority="B",
+        effective_start=date(2026, 8, 1),
+        notes="Build back gradually",
+        category="running",
+        metric="run_distance",
+        unit="m",
+        period="calendar_week",
+        target_min=35000.0,
+        target_max=45000.0,
+    )
+
+    assert goal.goal_type == "volume"
+    assert goal.target_date is None
+    assert goal.metric == "run_distance"
+    assert goal.period == "calendar_week"
+    assert goal.target_min == 35000.0
+    assert goal.target_max == 45000.0
+
+
+@pytest.mark.asyncio
+async def test_legacy_race_update_preserves_typed_goal_detail() -> None:
+    """A legacy race-only patch cannot erase typed metric/period/targets."""
+    repo = FakePlanningRepository()
+    service = _make_service(repo)
+    typed = await service.create_goal(
+        event="Strength consistency",
+        target_date=None,
+        distance_m=None,
+        ascent_m=None,
+        status="active",
+        gpx_xml=None,
+        goal_type="consistency",
+        category="strength",
+        metric="strength_session_count",
+        unit="count",
+        period="calendar_week",
+        target_min=3.0,
+    )
+
+    updated = await service.update_goal(typed.id, status="completed")
+
+    assert updated.status == "completed"
+    assert updated.goal_type == "consistency"
+    assert updated.metric == "strength_session_count"
+    assert updated.period == "calendar_week"
+    assert updated.target_min == 3.0
+    assert updated.category == "strength"
+
+
+@pytest.mark.asyncio
+async def test_typed_goal_patch_keeps_omitted_fields_and_clears_with_null() -> None:
+    """Patch semantics distinguish omission from an explicit null clear."""
+    repo = FakePlanningRepository()
+    service = _make_service(repo)
+    typed = await service.create_goal(
+        event="Weekly volume",
+        target_date=None,
+        distance_m=None,
+        ascent_m=None,
+        status="active",
+        gpx_xml=None,
+        goal_type="volume",
+        notes="Keep this",
+        metric="run_distance",
+        unit="m",
+        period="calendar_week",
+        target_min=35000.0,
+        target_max=45000.0,
+    )
+
+    updated = await service.update_goal_typed(
+        typed.id,
+        patch={"notes": None, "target_max": 40000.0, "priority": "A"},
+    )
+
+    assert updated.notes is None
+    assert updated.target_max == 40000.0
+    assert updated.priority == "A"
+    assert updated.metric == "run_distance"
+    assert updated.period == "calendar_week"
+    assert updated.target_min == 35000.0
+
+
+@pytest.mark.asyncio
+async def test_invalid_typed_goal_range_and_unit_are_rejected() -> None:
+    """Target range and metric/unit compatibility are validated before save."""
+    service = _make_service()
+
+    with pytest.raises(ValueError):
+        await service.create_goal(
+            event="Bad range",
+            target_date=None,
+            distance_m=None,
+            ascent_m=None,
+            status="active",
+            gpx_xml=None,
+            goal_type="volume",
+            metric="run_distance",
+            unit="m",
+            period="calendar_week",
+            target_min=45000.0,
+            target_max=35000.0,
+        )
+
+    with pytest.raises(ValueError):
+        await service.create_goal(
+            event="Bad unit",
+            target_date=None,
+            distance_m=None,
+            ascent_m=None,
+            status="active",
+            gpx_xml=None,
+            goal_type="volume",
+            metric="run_distance",
+            unit="count",
+            period="calendar_week",
+            target_min=35000.0,
+        )
+
+
+@pytest.mark.asyncio
+async def test_performance_goal_requires_explicit_benchmark_fields() -> None:
+    """Performance goals need distance, category, time and a period."""
+    service = _make_service()
+
+    with pytest.raises(ValueError, match="positive distance_m"):
+        await service.create_goal(
+            event="10k benchmark",
+            target_date=None,
+            distance_m=None,
+            ascent_m=None,
+            status="active",
+            gpx_xml=None,
+            goal_type="performance",
+            category="running",
+            target_time_s=2700,
+            period="once",
+            effective_start=date(2026, 8, 1),
+        )
+
+    with pytest.raises(ValueError, match="explicit category"):
+        await service.create_goal(
+            event="10k benchmark",
+            target_date=None,
+            distance_m=10000.0,
+            ascent_m=None,
+            status="active",
+            gpx_xml=None,
+            goal_type="performance",
+            target_time_s=2700,
+            period="once",
+            effective_start=date(2026, 8, 1),
+        )
+
+
+@pytest.mark.asyncio
+async def test_performance_goal_accepts_complete_benchmark() -> None:
+    service = _make_service()
+
+    goal = await service.create_goal(
+        event="10k benchmark",
+        target_date=None,
+        distance_m=10000.0,
+        ascent_m=None,
+        status="active",
+        gpx_xml=None,
+        goal_type="performance",
+        category="running",
+        target_time_s=2700,
+        period="once",
+        effective_start=date(2026, 8, 1),
+    )
+
+    assert goal.goal_type == "performance"
+    assert goal.distance_m == 10000.0
+    assert goal.target_time_s == 2700
+
+
+@pytest.mark.asyncio
+async def test_zero_length_gpx_preserves_typed_distance_but_not_legacy_race() -> None:
+    """Typed non-race goals keep a real distance when GPX has zero length."""
+    parser = _make_parser(distance_m=0.0, ascent_m=0.0)
+    service = _make_service(parser=parser)
+
+    typed = await service.create_goal(
+        event="Weekly volume",
+        target_date=None,
+        distance_m=35000.0,
+        ascent_m=None,
+        status="active",
+        gpx_xml="<gpx>zero-length</gpx>",
+        goal_type="volume",
+        category="running",
+        metric="run_distance",
+        unit="m",
+        period="calendar_week",
+        target_min=35000.0,
+    )
+    assert typed.distance_m == 35000.0
+
+    legacy = await service.create_goal(
+        event="Legacy race",
+        target_date=date(2027, 8, 1),
+        distance_m=40000.0,
+        ascent_m=None,
+        status="active",
+        gpx_xml="<gpx>zero-length</gpx>",
+        goal_type="race",
+    )
+    assert legacy.distance_m == 0.0
+
+    patched = await service.update_goal_typed(
+        typed.id,
+        patch={"gpx_xml": "<gpx>zero-length-again</gpx>"},
+    )
+    assert patched.distance_m == 35000.0

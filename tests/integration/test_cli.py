@@ -218,7 +218,7 @@ def test_serve_subcommand_passes_planning_service_to_create_server(
     """serve must construct and pass a real PlanningService into create_server.
 
     The default runtime must build a PlanningService and wire it through
-    ``create_server`` so the server exposes the full 23-tool surface. This
+    ``create_server`` so the server exposes the full 30-tool surface. This
     test captures the arguments ``_run_serve`` passes to ``create_server``
     and asserts the planning service is a real (non-None) PlanningService —
     no live FastMCP stdio, no network credentials, isolated temp DB.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import aiosqlite
@@ -13,9 +13,15 @@ from pacebase.domain.activity_categories import is_running_activity_type
 from pacebase.domain.entities import (
     Activity,
     ActivityStream,
+    AthleteProfile,
+    AvailabilityWindow,
+    CoachingPreferences,
     DailyWellness,
+    DatasetCoverage,
+    DatasetSyncAttempt,
     Goal,
     GpxRoute,
+    HrvReference,
     PlanTarget,
     PlanWeek,
     RawPayload,
@@ -23,8 +29,11 @@ from pacebase.domain.entities import (
     SubjectiveFeeling,
     SyncCursor,
     SyncRun,
+    TrainingConstraint,
     TrainingPlan,
+    TrainingZone,
 )
+from pacebase.domain.errors import ConflictError, NotFoundError
 
 
 def _iso(value: datetime | date | None) -> str | None:
@@ -85,6 +94,7 @@ def _row_to_wellness(row: aiosqlite.Row) -> DailyWellness:
         source_updated_at=_parse_iso_dt(row["source_updated_at"]),
         resting_hr=row["resting_hr"],
         hrv=row["hrv"],
+        hrv_type=row["hrv_type"],
         sleep_duration=row["sleep_duration"],
         sleep_score=row["sleep_score"],
         stress=row["stress"],
@@ -110,6 +120,20 @@ def _row_to_cursor(row: aiosqlite.Row) -> SyncCursor:
         dataset=row["dataset"],
         last_cursor_value=row["last_cursor_value"],
         last_synced_at=_parse_iso_dt(row["last_synced_at"]),
+    )
+
+
+def _row_to_dataset_attempt(row: aiosqlite.Row) -> DatasetSyncAttempt:
+    return DatasetSyncAttempt(
+        id=row["id"],
+        dataset=row["dataset"],
+        request_kind=row["request_kind"],
+        requested_start=_parse_iso_date(row["requested_start"]),
+        requested_end=_parse_iso_date(row["requested_end"]),
+        attempted_at=_parse_iso_dt(row["attempted_at"]),
+        completed_at=_parse_iso_dt(row["completed_at"]),
+        outcome=row["outcome"],
+        error_reason=row["error_reason"],
     )
 
 
@@ -143,7 +167,7 @@ def _row_to_goal(row: aiosqlite.Row) -> Goal:
     return Goal(
         id=row["id"],
         event=row["event"],
-        target_date=date.fromisoformat(row["target_date"]) if row["target_date"] else None,
+        target_date=_parse_iso_date(row["target_date"]),
         distance_m=row["distance_m"],
         ascent_m=row["ascent_m"],
         status=row["status"],
@@ -152,6 +176,20 @@ def _row_to_goal(row: aiosqlite.Row) -> Goal:
         created_at=_parse_iso_dt(row["created_at"]),
         updated_at=_parse_iso_dt(row["updated_at"]),
         deleted_at=_parse_iso_dt(row["deleted_at"]),
+        goal_type=row["goal_type"],
+        priority=row["priority"],
+        effective_start=_parse_iso_date(row["effective_start"]),
+        notes=row["notes"],
+        category=row["category"],
+        terrain=row["terrain"],
+        target_time_s=row["target_time_s"],
+        completion_objective=row["completion_objective"],
+        event_url=row["event_url"],
+        metric=row["metric"],
+        unit=row["unit"],
+        period=row["period"],
+        target_min=row["target_min"],
+        target_max=row["target_max"],
     )
 
 
@@ -200,6 +238,105 @@ def _row_to_feeling(row: aiosqlite.Row) -> SubjectiveFeeling:
         stress=row["stress"],
         motivation=row["motivation"],
         note=row["note"],
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
+    )
+
+
+def _json_list(value: str | None, field_name: str) -> list[Any]:
+    if value is None or value == "":
+        return []
+    parsed = json.loads(value)
+    if not isinstance(parsed, list):
+        raise TypeError(f"{field_name} must be stored as a JSON list")
+    return parsed
+
+
+def _json_object(value: str | None, field_name: str) -> dict[str, Any]:
+    if value is None or value == "":
+        return {}
+    parsed = json.loads(value)
+    if not isinstance(parsed, dict):
+        raise TypeError(f"{field_name} must be stored as a JSON object")
+    return parsed
+
+
+def _row_to_zone(row: aiosqlite.Row) -> TrainingZone:
+    return TrainingZone(
+        zone_type=row["zone_type"],
+        method=row["method"],
+        unit=row["unit"],
+        lower_bound=float(row["lower_bound"]),
+        upper_bound=float(row["upper_bound"]),
+        source=row["source"],
+        effective_date=date.fromisoformat(row["effective_date"]),
+        description=row["description"],
+    )
+
+
+def _row_to_hrv_reference(row: aiosqlite.Row) -> HrvReference:
+    return HrvReference(
+        source=row["source"],
+        unit=row["unit"],
+        measurement_type=row["measurement_type"],
+        reference_kind=row["reference_kind"],
+        lower_bound=float(row["lower_bound"]),
+        upper_bound=float(row["upper_bound"]),
+        effective_date=date.fromisoformat(row["effective_date"]),
+        description=row["description"],
+    )
+
+
+def _row_to_athlete_profile(
+    row: aiosqlite.Row,
+    *,
+    zones: list[TrainingZone],
+    hrv_references: list[HrvReference],
+) -> AthleteProfile:
+    availability_raw = _json_list(row["availability"], "availability")
+    availability = [
+        AvailabilityWindow(
+            day=item["day"],
+            min_duration_s=item.get("min_duration_s"),
+            max_duration_s=item.get("max_duration_s"),
+        )
+        for item in availability_raw
+        if isinstance(item, dict)
+    ]
+    coaching_raw = _json_object(row["coaching_preferences"], "coaching_preferences")
+    return AthleteProfile(
+        id=row["id"],
+        version=row["version"],
+        primary_sport=row["primary_sport"],
+        secondary_sports=list(_json_list(row["secondary_sports"], "secondary_sports")),
+        terrain_preferences=list(_json_list(row["terrain_preferences"], "terrain_preferences")),
+        preferred_long_run_days=list(
+            _json_list(row["preferred_long_run_days"], "preferred_long_run_days")
+        ),
+        available_days=list(_json_list(row["available_days"], "available_days")),
+        availability=availability,
+        strength_equipment=list(_json_list(row["strength_equipment"], "strength_equipment")),
+        coaching_preferences=CoachingPreferences(
+            conservative_progression=coaching_raw.get("conservative_progression"),
+            planning_detail=coaching_raw.get("planning_detail"),
+        ),
+        zones=zones,
+        hrv_references=hrv_references,
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
+    )
+
+
+def _row_to_training_constraint(row: aiosqlite.Row) -> TrainingConstraint:
+    return TrainingConstraint(
+        id=row["id"],
+        constraint_type=row["constraint_type"],
+        scope=row["scope"],
+        notes=row["notes"],
+        start_date=date.fromisoformat(row["start_date"]),
+        end_date=date.fromisoformat(row["end_date"]),
+        archived_at=_parse_iso_dt(row["archived_at"]),
+        version=row["version"],
         created_at=_parse_iso_dt(row["created_at"]),
         updated_at=_parse_iso_dt(row["updated_at"]),
     )
@@ -262,6 +399,17 @@ class SQLiteRepository:
         row = await cursor.fetchone()
         return int(row[0]) if row else 0
 
+    async def latest_activity_start_time(self, *, on_or_before: datetime) -> datetime | None:
+        cursor = await self._db.execute(
+            "SELECT start_time FROM activities WHERE start_time <= ? "
+            "ORDER BY start_time DESC LIMIT 1",
+            (_iso(on_or_before),),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return datetime.fromisoformat(row["start_time"])
+
     async def stream_count(self, activity_id: int) -> int:
         cursor = await self._db.execute(
             "SELECT COUNT(*) FROM activity_streams WHERE activity_id = ?",
@@ -308,6 +456,16 @@ class SQLiteRepository:
         row = await cursor.fetchone()
         return int(row[0]) if row else 0
 
+    async def latest_wellness_date(self, *, on_or_before: date) -> date | None:
+        cursor = await self._db.execute(
+            "SELECT date FROM daily_wellness WHERE date <= ? ORDER BY date DESC LIMIT 1",
+            (on_or_before.isoformat(),),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return date.fromisoformat(row["date"])
+
     async def get_cursor(self, dataset: str) -> SyncCursor | None:
         cursor = await self._db.execute("SELECT * FROM sync_cursors WHERE dataset = ?", (dataset,))
         row = await cursor.fetchone()
@@ -346,6 +504,60 @@ class SQLiteRepository:
         if not isinstance(raw, str):
             return None
         return datetime.fromisoformat(raw)
+
+    async def latest_dataset_attempt(
+        self, dataset: str, *, request_kind: str | None = None
+    ) -> DatasetSyncAttempt | None:
+        sql = "SELECT * FROM dataset_sync_attempts WHERE dataset = ?"
+        params: list[Any] = [dataset]
+        if request_kind is not None:
+            sql += " AND request_kind = ?"
+            params.append(request_kind)
+        sql += " ORDER BY attempted_at DESC, id DESC LIMIT 1"
+        cursor = await self._db.execute(sql, params)
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_dataset_attempt(row)
+
+    async def latest_clean_dataset_attempt(
+        self, dataset: str, *, request_kind: str | None = None
+    ) -> DatasetSyncAttempt | None:
+        sql = (
+            "SELECT * FROM dataset_sync_attempts "
+            "WHERE dataset = ? AND outcome = 'clean' AND completed_at IS NOT NULL"
+        )
+        params: list[Any] = [dataset]
+        if request_kind is not None:
+            sql += " AND request_kind = ?"
+            params.append(request_kind)
+        sql += " ORDER BY completed_at DESC, id DESC LIMIT 1"
+        cursor = await self._db.execute(sql, params)
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_dataset_attempt(row)
+
+    async def list_clean_coverage(self, dataset: str) -> Sequence[DatasetCoverage]:
+        cursor = await self._db.execute(
+            "SELECT requested_start, requested_end FROM dataset_sync_attempts "
+            "WHERE dataset = ? AND outcome = 'clean' AND completed_at IS NOT NULL "
+            "ORDER BY requested_start, requested_end",
+            (dataset,),
+        )
+        rows = await cursor.fetchall()
+        intervals: list[tuple[date, date]] = [
+            (date.fromisoformat(row["requested_start"]), date.fromisoformat(row["requested_end"]))
+            for row in rows
+        ]
+        merged: list[tuple[date, date]] = []
+        for start, end in intervals:
+            if merged and start <= merged[-1][1] + timedelta(days=1):
+                previous_start, previous_end = merged[-1]
+                merged[-1] = (previous_start, max(previous_end, end))
+            else:
+                merged.append((start, end))
+        return [DatasetCoverage(dataset=dataset, start=start, end=end) for start, end in merged]
 
     async def raw_payload_count(self, entity_type: str, entity_external_id: str) -> int:
         cursor = await self._db.execute(
@@ -389,6 +601,61 @@ class SQLiteRepository:
             "last_cursor_value = excluded.last_cursor_value, "
             "last_synced_at = excluded.last_synced_at",
             (dataset, value, ts),
+        )
+        await self._db.commit()
+
+    async def start_dataset_attempt(
+        self,
+        *,
+        dataset: str,
+        request_kind: str,
+        requested_start: date,
+        requested_end: date,
+    ) -> DatasetSyncAttempt:
+        now = datetime.now().astimezone()
+        attempt = DatasetSyncAttempt(
+            dataset=dataset,
+            request_kind=request_kind,
+            requested_start=requested_start,
+            requested_end=requested_end,
+            attempted_at=now,
+        )
+        cursor = await self._db.execute(
+            "INSERT INTO dataset_sync_attempts "
+            "(dataset, request_kind, requested_start, requested_end, attempted_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (
+                attempt.dataset,
+                attempt.request_kind,
+                _iso(attempt.requested_start),
+                _iso(attempt.requested_end),
+                _iso(attempt.attempted_at),
+            ),
+        )
+        await self._db.commit()
+        assert cursor.lastrowid is not None
+        return DatasetSyncAttempt(
+            id=cursor.lastrowid,
+            dataset=attempt.dataset,
+            request_kind=attempt.request_kind,
+            requested_start=attempt.requested_start,
+            requested_end=attempt.requested_end,
+            attempted_at=attempt.attempted_at,
+        )
+
+    async def finish_dataset_attempt(
+        self,
+        attempt_id: int,
+        outcome: str,
+        error_reason: str | None = None,
+    ) -> None:
+        if outcome not in {"clean", "partial", "failed"}:
+            raise ValueError(f"invalid dataset attempt outcome: {outcome!r}")
+        now = datetime.now().astimezone()
+        await self._db.execute(
+            "UPDATE dataset_sync_attempts "
+            "SET completed_at = ?, outcome = ?, error_reason = ? WHERE id = ?",
+            (_iso(now), outcome, error_reason, attempt_id),
         )
         await self._db.commit()
 
@@ -515,13 +782,14 @@ class SQLiteRepository:
     async def _upsert_wellness(self, w: DailyWellness) -> None:
         await self._db.execute(
             "INSERT INTO daily_wellness ("
-            "date, source_updated_at, resting_hr, hrv, sleep_duration, sleep_score, "
-            "stress, readiness, weight, vo2max) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "date, source_updated_at, resting_hr, hrv, hrv_type, sleep_duration, "
+            "sleep_score, stress, readiness, weight, vo2max) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT(date) DO UPDATE SET "
             "source_updated_at = excluded.source_updated_at, "
             "resting_hr = excluded.resting_hr, "
             "hrv = excluded.hrv, "
+            "hrv_type = excluded.hrv_type, "
             "sleep_duration = excluded.sleep_duration, "
             "sleep_score = excluded.sleep_score, "
             "stress = excluded.stress, "
@@ -533,6 +801,7 @@ class SQLiteRepository:
                 _iso(w.source_updated_at),
                 w.resting_hr,
                 w.hrv,
+                w.hrv_type,
                 w.sleep_duration,
                 w.sleep_score,
                 w.stress,
@@ -632,23 +901,41 @@ class SQLiteRepository:
         route_geojson_json: str | None = None
         if goal.route is not None and goal.route.route_geojson is not None:
             route_geojson_json = json.dumps(goal.route.route_geojson)
+        values = (
+            goal.event,
+            goal.target_date.isoformat() if goal.target_date else None,
+            goal.distance_m,
+            goal.ascent_m,
+            goal.status,
+            goal.gpx_xml,
+            route_geojson_json,
+            _iso(now),
+            _iso(updated_at),
+            _iso(goal.deleted_at),
+            goal.goal_type,
+            goal.priority,
+            goal.effective_start.isoformat() if goal.effective_start else None,
+            goal.notes,
+            goal.category,
+            goal.terrain,
+            goal.target_time_s,
+            goal.completion_objective,
+            goal.event_url,
+            goal.metric,
+            goal.unit,
+            goal.period,
+            goal.target_min,
+            goal.target_max,
+        )
         if goal.id is None:
             cursor = await self._db.execute(
                 "INSERT INTO goals (event, target_date, distance_m, ascent_m, status, "
-                "gpx_xml, route_geojson, created_at, updated_at, deleted_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    goal.event,
-                    goal.target_date.isoformat() if goal.target_date else None,
-                    goal.distance_m,
-                    goal.ascent_m,
-                    goal.status,
-                    goal.gpx_xml,
-                    route_geojson_json,
-                    _iso(now),
-                    _iso(updated_at),
-                    _iso(goal.deleted_at),
-                ),
+                "gpx_xml, route_geojson, created_at, updated_at, deleted_at, goal_type, "
+                "priority, effective_start, notes, category, terrain, target_time_s, "
+                "completion_objective, event_url, metric, unit, period, target_min, "
+                "target_max) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                values,
             )
             await self._db.commit()
             assert cursor.lastrowid is not None
@@ -664,12 +951,29 @@ class SQLiteRepository:
                 created_at=now,
                 updated_at=updated_at,
                 deleted_at=goal.deleted_at,
+                goal_type=goal.goal_type,
+                priority=goal.priority,
+                effective_start=goal.effective_start,
+                notes=goal.notes,
+                category=goal.category,
+                terrain=goal.terrain,
+                target_time_s=goal.target_time_s,
+                completion_objective=goal.completion_objective,
+                event_url=goal.event_url,
+                metric=goal.metric,
+                unit=goal.unit,
+                period=goal.period,
+                target_min=goal.target_min,
+                target_max=goal.target_max,
             )
         # Update existing
         await self._db.execute(
             "UPDATE goals SET event = ?, target_date = ?, distance_m = ?, ascent_m = ?, "
             "status = ?, gpx_xml = ?, route_geojson = ?, created_at = ?, updated_at = ?, "
-            "deleted_at = ? WHERE id = ?",
+            "deleted_at = ?, goal_type = ?, priority = ?, effective_start = ?, notes = ?, "
+            "category = ?, terrain = ?, target_time_s = ?, completion_objective = ?, "
+            "event_url = ?, metric = ?, unit = ?, period = ?, target_min = ?, target_max = ? "
+            "WHERE id = ?",
             (
                 goal.event,
                 goal.target_date.isoformat() if goal.target_date else None,
@@ -678,9 +982,23 @@ class SQLiteRepository:
                 goal.status,
                 goal.gpx_xml,
                 route_geojson_json,
-                _iso(goal.created_at),
-                _iso(goal.updated_at),
+                _iso(goal.created_at or now),
+                _iso(goal.updated_at or updated_at),
                 _iso(goal.deleted_at),
+                goal.goal_type,
+                goal.priority,
+                goal.effective_start.isoformat() if goal.effective_start else None,
+                goal.notes,
+                goal.category,
+                goal.terrain,
+                goal.target_time_s,
+                goal.completion_objective,
+                goal.event_url,
+                goal.metric,
+                goal.unit,
+                goal.period,
+                goal.target_min,
+                goal.target_max,
                 goal.id,
             ),
         )
@@ -698,21 +1016,24 @@ class SQLiteRepository:
         self,
         *,
         status: str | None = None,
+        goal_type: str | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[Goal]:
-        """List active goals with optional status filter and pagination."""
+        """List active goals with optional status/type filters and pagination."""
+        clauses = ["deleted_at IS NULL"]
+        params: list[Any] = []
         if status is not None:
-            cursor = await self._db.execute(
-                "SELECT * FROM goals WHERE deleted_at IS NULL AND status = ? "
-                "ORDER BY id LIMIT ? OFFSET ?",
-                (status, int(limit), int(offset)),
-            )
-        else:
-            cursor = await self._db.execute(
-                "SELECT * FROM goals WHERE deleted_at IS NULL ORDER BY id LIMIT ? OFFSET ?",
-                (int(limit), int(offset)),
-            )
+            clauses.append("status = ?")
+            params.append(status)
+        if goal_type is not None:
+            clauses.append("goal_type = ?")
+            params.append(goal_type)
+        where = " AND ".join(clauses)
+        cursor = await self._db.execute(
+            f"SELECT * FROM goals WHERE {where} ORDER BY id LIMIT ? OFFSET ?",
+            [*params, int(limit), int(offset)],
+        )
         rows = await cursor.fetchall()
         return [_row_to_goal(r) for r in rows]
 
@@ -937,31 +1258,37 @@ class SQLiteRepository:
             weeks.append(_row_to_plan_week(wrow, targets=targets))
         return weeks
 
-    async def save_feeling(self, feeling: SubjectiveFeeling) -> SubjectiveFeeling:
-        """Persist a feeling. Assigns ``id`` on first save."""
+    async def save_feeling(
+        self,
+        feeling: SubjectiveFeeling,
+        *,
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
+    ) -> SubjectiveFeeling:
+        """Persist a feeling. Assigns ``id`` on first save.
+
+        Supplying ``idempotency_key`` makes creation transactional: the
+        same key and canonical fingerprint returns the original row, while
+        a different fingerprint (or a key whose feeling was deleted) raises
+        ``ConflictError`` instead of duplicating or resurrecting data.
+        """
+        if idempotency_key is not None:
+            if feeling.id is not None:
+                raise ValueError("idempotency keys apply only to new feelings")
+            if not request_fingerprint:
+                raise ValueError("request_fingerprint is required with an idempotency key")
+            return await self._save_feeling_idempotent(
+                feeling,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+            )
         now = feeling.created_at or datetime.now(tz=UTC)
         updated_at = feeling.updated_at or now
         if feeling.id is None:
-            cursor = await self._db.execute(
-                "INSERT INTO subjective_feelings (timestamp, energy, sleep_quality, "
-                "soreness, stress, motivation, note, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    _iso(feeling.timestamp),
-                    feeling.energy,
-                    feeling.sleep_quality,
-                    feeling.soreness,
-                    feeling.stress,
-                    feeling.motivation,
-                    feeling.note,
-                    _iso(now),
-                    _iso(updated_at),
-                ),
-            )
+            feeling_id = await self._insert_feeling(feeling, now=now, updated_at=updated_at)
             await self._db.commit()
-            assert cursor.lastrowid is not None
             return SubjectiveFeeling(
-                id=cursor.lastrowid,
+                id=feeling_id,
                 timestamp=feeling.timestamp,
                 energy=feeling.energy,
                 sleep_quality=feeling.sleep_quality,
@@ -991,6 +1318,83 @@ class SQLiteRepository:
         )
         await self._db.commit()
         return feeling
+
+    async def _insert_feeling(
+        self,
+        feeling: SubjectiveFeeling,
+        *,
+        now: datetime,
+        updated_at: datetime,
+    ) -> int:
+        cursor = await self._db.execute(
+            "INSERT INTO subjective_feelings (timestamp, energy, sleep_quality, "
+            "soreness, stress, motivation, note, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                _iso(feeling.timestamp),
+                feeling.energy,
+                feeling.sleep_quality,
+                feeling.soreness,
+                feeling.stress,
+                feeling.motivation,
+                feeling.note,
+                _iso(now),
+                _iso(updated_at),
+            ),
+        )
+        assert cursor.lastrowid is not None
+        return int(cursor.lastrowid)
+
+    async def _save_feeling_idempotent(
+        self,
+        feeling: SubjectiveFeeling,
+        *,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> SubjectiveFeeling:
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await self._db.execute(
+                "SELECT request_fingerprint, feeling_id "
+                "FROM subjective_feeling_idempotency WHERE idempotency_key = ?",
+                (idempotency_key,),
+            )
+            existing = await cursor.fetchone()
+            if existing is not None:
+                if str(existing["request_fingerprint"]) != request_fingerprint:
+                    raise ConflictError("idempotency key was already used for a different request")
+                stored = await self.get_feeling(int(existing["feeling_id"]))
+                if stored is None:
+                    raise ConflictError(
+                        "idempotency key refers to a feeling that was already deleted"
+                    )
+                await self._db.commit()
+                return stored
+            now = feeling.created_at or datetime.now(tz=UTC)
+            updated_at = feeling.updated_at or now
+            feeling_id = await self._insert_feeling(feeling, now=now, updated_at=updated_at)
+            await self._db.execute(
+                "INSERT INTO subjective_feeling_idempotency ("
+                "idempotency_key, request_fingerprint, feeling_id, created_at"
+                ") VALUES (?, ?, ?, ?)",
+                (idempotency_key, request_fingerprint, feeling_id, _iso(now)),
+            )
+            await self._db.commit()
+            return SubjectiveFeeling(
+                id=feeling_id,
+                timestamp=feeling.timestamp,
+                energy=feeling.energy,
+                sleep_quality=feeling.sleep_quality,
+                soreness=feeling.soreness,
+                stress=feeling.stress,
+                motivation=feeling.motivation,
+                note=feeling.note,
+                created_at=now,
+                updated_at=updated_at,
+            )
+        except Exception:
+            await self._db.rollback()
+            raise
 
     async def get_feeling(self, feeling_id: int) -> SubjectiveFeeling | None:
         cursor = await self._db.execute(
@@ -1030,3 +1434,282 @@ class SQLiteRepository:
     async def delete_feeling(self, feeling_id: int) -> None:
         await self._db.execute("DELETE FROM subjective_feelings WHERE id = ?", (feeling_id,))
         await self._db.commit()
+
+    # ------------------------------------------------------------------
+    # Athlete profile and temporary constraints
+    # ------------------------------------------------------------------
+
+    async def get_athlete_profile(self) -> AthleteProfile | None:
+        """Return the singleton profile and its effective-dated configuration."""
+        cursor = await self._db.execute("SELECT * FROM athlete_profile WHERE id = 1")
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        zones_cursor = await self._db.execute(
+            "SELECT * FROM athlete_profile_zones WHERE profile_id = 1 ORDER BY position, id"
+        )
+        zones = [_row_to_zone(r) for r in await zones_cursor.fetchall()]
+        refs_cursor = await self._db.execute(
+            "SELECT * FROM athlete_profile_hrv_references "
+            "WHERE profile_id = 1 ORDER BY position, id"
+        )
+        hrv_references = [_row_to_hrv_reference(r) for r in await refs_cursor.fetchall()]
+        return _row_to_athlete_profile(row, zones=zones, hrv_references=hrv_references)
+
+    async def save_athlete_profile(
+        self,
+        profile: AthleteProfile,
+        *,
+        expected_version: int | None = None,
+    ) -> AthleteProfile:
+        """Replace the singleton profile and children under one transaction.
+
+        Supplying ``expected_version`` enforces optimistic concurrency.
+        Explicit empty/null values are stored as-is; no athlete values are
+        defaulted by the repository.
+        """
+        now = datetime.now(tz=UTC)
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await self._db.execute("SELECT version FROM athlete_profile WHERE id = 1")
+            row = await cursor.fetchone()
+            if row is None:
+                raise NotFoundError("athlete profile id=1 not found")
+            current_version = int(row["version"])
+            if expected_version is not None and expected_version != current_version:
+                raise ConflictError(
+                    "athlete profile version conflict: "
+                    f"expected {expected_version}, current {current_version}"
+                )
+            next_version = current_version + 1
+            availability_json = json.dumps(
+                [
+                    {
+                        "day": window.day,
+                        "min_duration_s": window.min_duration_s,
+                        "max_duration_s": window.max_duration_s,
+                    }
+                    for window in profile.availability
+                ],
+                separators=(",", ":"),
+            )
+            coaching_json = json.dumps(
+                {
+                    "conservative_progression": (
+                        profile.coaching_preferences.conservative_progression
+                    ),
+                    "planning_detail": profile.coaching_preferences.planning_detail,
+                },
+                separators=(",", ":"),
+            )
+            await self._db.execute(
+                "UPDATE athlete_profile SET "
+                "version = ?, primary_sport = ?, secondary_sports = ?, "
+                "terrain_preferences = ?, preferred_long_run_days = ?, "
+                "available_days = ?, availability = ?, strength_equipment = ?, "
+                "coaching_preferences = ?, updated_at = ? WHERE id = 1",
+                (
+                    next_version,
+                    profile.primary_sport,
+                    json.dumps(profile.secondary_sports, separators=(",", ":")),
+                    json.dumps(profile.terrain_preferences, separators=(",", ":")),
+                    json.dumps(profile.preferred_long_run_days, separators=(",", ":")),
+                    json.dumps(profile.available_days, separators=(",", ":")),
+                    availability_json,
+                    json.dumps(profile.strength_equipment, separators=(",", ":")),
+                    coaching_json,
+                    _iso(now),
+                ),
+            )
+            await self._db.execute("DELETE FROM athlete_profile_zones WHERE profile_id = 1")
+            for position, zone in enumerate(profile.zones):
+                await self._db.execute(
+                    "INSERT INTO athlete_profile_zones ("
+                    "profile_id, position, zone_type, method, unit, lower_bound, "
+                    "upper_bound, source, effective_date, description"
+                    ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        position,
+                        zone.zone_type,
+                        zone.method,
+                        zone.unit,
+                        zone.lower_bound,
+                        zone.upper_bound,
+                        zone.source,
+                        zone.effective_date.isoformat(),
+                        zone.description,
+                    ),
+                )
+            await self._db.execute(
+                "DELETE FROM athlete_profile_hrv_references WHERE profile_id = 1"
+            )
+            for position, reference in enumerate(profile.hrv_references):
+                await self._db.execute(
+                    "INSERT INTO athlete_profile_hrv_references ("
+                    "profile_id, position, source, unit, measurement_type, reference_kind, "
+                    "lower_bound, upper_bound, effective_date, description"
+                    ") VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        position,
+                        reference.source,
+                        reference.unit,
+                        reference.measurement_type,
+                        reference.reference_kind,
+                        reference.lower_bound,
+                        reference.upper_bound,
+                        reference.effective_date.isoformat(),
+                        reference.description,
+                    ),
+                )
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+        saved = await self.get_athlete_profile()
+        if saved is None:
+            raise NotFoundError("athlete profile id=1 not found")
+        return saved
+
+    async def get_training_constraint(self, constraint_id: int) -> TrainingConstraint | None:
+        cursor = await self._db.execute(
+            "SELECT * FROM training_constraints WHERE id = ?", (constraint_id,)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        return _row_to_training_constraint(row)
+
+    async def save_training_constraint(
+        self,
+        constraint: TrainingConstraint,
+        *,
+        expected_version: int | None = None,
+    ) -> TrainingConstraint:
+        """Create or update a temporary constraint transactionally."""
+        now = datetime.now(tz=UTC)
+        start_date = constraint.start_date
+        end_date = constraint.end_date
+        assert start_date is not None and end_date is not None
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            if constraint.id is None:
+                cursor = await self._db.execute(
+                    "INSERT INTO training_constraints ("
+                    "constraint_type, scope, notes, start_date, end_date, archived_at, "
+                    "version, created_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                    (
+                        constraint.constraint_type,
+                        constraint.scope,
+                        constraint.notes,
+                        start_date.isoformat(),
+                        end_date.isoformat(),
+                        _iso(constraint.archived_at),
+                        _iso(now),
+                        _iso(now),
+                    ),
+                )
+                assert cursor.lastrowid is not None
+                constraint_id = int(cursor.lastrowid)
+            else:
+                constraint_id = int(constraint.id)
+                cursor = await self._db.execute(
+                    "SELECT version FROM training_constraints WHERE id = ?",
+                    (constraint_id,),
+                )
+                row = await cursor.fetchone()
+                if row is None:
+                    raise NotFoundError(f"training constraint id={constraint_id} not found")
+                current_version = int(row["version"])
+                if expected_version is not None and expected_version != current_version:
+                    raise ConflictError(
+                        "training constraint version conflict: "
+                        f"expected {expected_version}, current {current_version}"
+                    )
+                await self._db.execute(
+                    "UPDATE training_constraints SET constraint_type = ?, scope = ?, "
+                    "notes = ?, start_date = ?, end_date = ?, archived_at = ?, "
+                    "version = ?, updated_at = ? WHERE id = ?",
+                    (
+                        constraint.constraint_type,
+                        constraint.scope,
+                        constraint.notes,
+                        start_date.isoformat(),
+                        end_date.isoformat(),
+                        _iso(constraint.archived_at),
+                        current_version + 1,
+                        _iso(now),
+                        constraint_id,
+                    ),
+                )
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+        saved = await self.get_training_constraint(constraint_id)
+        if saved is None:
+            raise NotFoundError(f"training constraint id={constraint_id} not found")
+        return saved
+
+    async def archive_training_constraint(
+        self,
+        constraint_id: int,
+        *,
+        expected_version: int | None = None,
+    ) -> TrainingConstraint:
+        """Archive a constraint, preserving it and bumping its version once."""
+        now = datetime.now(tz=UTC)
+        await self._db.execute("BEGIN IMMEDIATE")
+        try:
+            cursor = await self._db.execute(
+                "SELECT version, archived_at FROM training_constraints WHERE id = ?",
+                (constraint_id,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                raise NotFoundError(f"training constraint id={constraint_id} not found")
+            current_version = int(row["version"])
+            if expected_version is not None and expected_version != current_version:
+                raise ConflictError(
+                    "training constraint version conflict: "
+                    f"expected {expected_version}, current {current_version}"
+                )
+            if row["archived_at"] is None:
+                await self._db.execute(
+                    "UPDATE training_constraints SET archived_at = ?, version = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (_iso(now), current_version + 1, _iso(now), constraint_id),
+                )
+            await self._db.commit()
+        except Exception:
+            await self._db.rollback()
+            raise
+        saved = await self.get_training_constraint(constraint_id)
+        if saved is None:
+            raise NotFoundError(f"training constraint id={constraint_id} not found")
+        return saved
+
+    async def list_training_constraints(
+        self,
+        *,
+        as_of: date,
+        include_archived: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[TrainingConstraint]:
+        """List constraints covering an athlete-local day.
+
+        Archived constraints are hidden unless explicitly requested.
+        """
+        clauses = ["start_date <= ?", "end_date >= ?"]
+        params: list[Any] = [as_of.isoformat(), as_of.isoformat()]
+        if not include_archived:
+            clauses.append("archived_at IS NULL")
+        where = " AND ".join(clauses)
+        cursor = await self._db.execute(
+            f"SELECT * FROM training_constraints WHERE {where} "
+            "ORDER BY start_date, id LIMIT ? OFFSET ?",
+            [*params, int(limit), int(offset)],
+        )
+        rows = await cursor.fetchall()
+        return [_row_to_training_constraint(r) for r in rows]

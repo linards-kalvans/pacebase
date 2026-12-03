@@ -159,10 +159,13 @@ def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
 
     # The API uses ``id`` as the date; fallback to ``calendar_date`` for legacy.
     date_raw = payload.get("calendar_date")
-    if not isinstance(date_raw, str) or not date_raw:
+    if (
+        (not isinstance(date_raw, str) or not date_raw)
+        and isinstance(id_raw, str)
+        and len(id_raw) >= 10
+    ):
         # Try using the id directly if it looks like a date
-        if isinstance(id_raw, str) and len(id_raw) >= 10:
-            date_raw = id_raw[:10]  # e.g. "2026-08-08..."
+        date_raw = id_raw[:10]  # e.g. "2026-08-08..."
     if not isinstance(date_raw, str):
         raise SourcePayloadError(
             "missing 'calendar_date' or 'id' field",
@@ -180,6 +183,18 @@ def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
     else:
         sleep_hours = None  # malformed → None (preserve None semantic)
 
+    # Preserve provenance: ``hrv`` is unlabeled (type unknown), while
+    # ``hrv_sdnn`` explicitly identifies an SDNN measurement. Never
+    # fall back between the two with truthiness — a zero is still a
+    # reported value, and mixing types would corrupt later comparisons.
+    hrv_value: int | None = None
+    hrv_type: str | None = None
+    if payload.get("hrv_sdnn") is not None:
+        hrv_value = _optional_int(payload.get("hrv_sdnn"), external_id=external_id)
+        hrv_type = "sdnn"
+    elif payload.get("hrv") is not None:
+        hrv_value = _optional_int(payload.get("hrv"), external_id=external_id)
+
     return DailyWellness(
         source_updated_at=None,
         date=day,
@@ -187,10 +202,8 @@ def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
             payload.get("restingHR") or payload.get("resting_hr"),
             external_id=external_id,
         ),
-        hrv=_optional_int(
-            payload.get("hrv") or payload.get("hrv_sdnn"),
-            external_id=external_id,
-        ),
+        hrv=hrv_value,
+        hrv_type=hrv_type,
         sleep_duration=sleep_hours,
         sleep_score=_optional_number(
             payload.get("sleepScore") or payload.get("sleep_score"),
@@ -263,6 +276,9 @@ def map_run_streams(payload: Mapping[str, Any] | list[Any], *, start_time: datet
     ``start_time + offset_seconds`` from the ``time`` array.
     """
     external_id: str | None = None
+    time_arr: Any
+    hr_arr: Any
+    vel_arr: Any
 
     # Detect format: list-based (new API) or dict-based (legacy)
     if isinstance(payload, list):

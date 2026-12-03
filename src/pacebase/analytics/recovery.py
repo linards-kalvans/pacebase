@@ -36,55 +36,21 @@ class RecoveryResult:
     sleep_sample_count: int = 0
 
 
-def _stats(
-    values: list[float | int | None],
-) -> tuple[float | None, int]:
-    """Return ``(mean, sample_count)`` for non-null values."""
-    samples = [v for v in values if v is not None]
-    if not samples:
-        return None, 0
-    return sum(samples) / len(samples), len(samples)
-
-
-def _latest(
+def _metric_stats(
     wellness: list[dict[str, Any]],
     field_name: str,
-    cutoff: date,
-) -> float | None:
-    """Return the most recent non-null value on or after ``cutoff``."""
-    for record in wellness:
-        record_date = record.get("date")
-        if not isinstance(record_date, date):
-            continue
-        if record_date < cutoff:
-            continue
-        value = record.get(field_name)
-        if value is not None:
-            return float(value)
-    return None
-
-
-def _window_values(
-    wellness: list[dict[str, Any]],
-    field_name: str,
-    today: date,
-    *,
-    exclude_latest: bool = False,
-) -> list[float | int | None]:
-    """Return non-null values for the window.
-
-    ``exclude_latest`` skips the most recent record so the baseline
-    does not include the current measurement against which the
-    deviation is computed.
-    """
-    cutoff = today - timedelta(days=WINDOW_DAYS - 1)
-    in_window = [
-        w for w in wellness if isinstance(w.get("date"), date) and cutoff <= w["date"] <= today
+) -> tuple[float | None, float | None, int]:
+    """Return latest, earlier-day mean, and count from the sorted daily window."""
+    samples = [
+        (record["date"], float(value))
+        for record in wellness
+        if (value := record.get(field_name)) is not None
     ]
-    in_window.sort(key=lambda w: w["date"], reverse=True)
-    if exclude_latest and in_window:
-        in_window = in_window[1:]
-    return [w.get(field_name) for w in in_window]
+    if not samples:
+        return None, None, 0
+    observed_date, latest = samples[0]
+    baseline = [value for day, value in samples[1:] if day < observed_date]
+    return latest, (sum(baseline) / len(baseline) if baseline else None), len(samples)
 
 
 def calculate_recovery(
@@ -103,25 +69,14 @@ def calculate_recovery(
     """
     cutoff = today - timedelta(days=WINDOW_DAYS - 1)
 
-    hrv_all = _window_values(wellness, "hrv", today)
-    rhr_all = _window_values(wellness, "resting_hr", today)
-    sleep_all = _window_values(wellness, "sleep_duration", today)
-
-    hrv_baseline_values = _window_values(wellness, "hrv", today, exclude_latest=True)
-    rhr_baseline_values = _window_values(wellness, "resting_hr", today, exclude_latest=True)
-    sleep_baseline_values = _window_values(wellness, "sleep_duration", today, exclude_latest=True)
-
-    hrv_baseline, _ = _stats(hrv_baseline_values)
-    rhr_baseline, _ = _stats(rhr_baseline_values)
-    sleep_baseline, _ = _stats(sleep_baseline_values)
-
-    _, hrv_count = _stats(hrv_all)
-    _, rhr_count = _stats(rhr_all)
-    _, sleep_count = _stats(sleep_all)
-
-    hrv_latest = _latest(wellness, "hrv", cutoff)
-    rhr_latest = _latest(wellness, "resting_hr", cutoff)
-    sleep_latest = _latest(wellness, "sleep_duration", cutoff)
+    in_window = sorted(
+        (w for w in wellness if type(w.get("date")) is date and cutoff <= w["date"] <= today),
+        key=lambda w: w["date"],
+        reverse=True,
+    )
+    hrv_latest, hrv_baseline, hrv_count = _metric_stats(in_window, "hrv")
+    rhr_latest, rhr_baseline, rhr_count = _metric_stats(in_window, "resting_hr")
+    sleep_latest, sleep_baseline, sleep_count = _metric_stats(in_window, "sleep_duration")
 
     def _deviation(latest: float | None, baseline: float | None) -> float | None:
         if latest is None or baseline is None:

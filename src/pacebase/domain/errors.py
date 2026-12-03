@@ -35,3 +35,7 @@ class SourcePayloadError(Exception):
 
 class NotFoundError(Exception):
     """A requested entity was not found in storage."""
+
+
+class ConflictError(Exception):
+    """An optimistic-concurrency version check failed."""

@@ -1,5 +1,11 @@
 # Personal Fitness Data & Coaching Platform — High-Level Architecture
 
+> **Scope and status:** This document includes a long-term architectural vision.
+> Only Intervals.icu ingestion, SQLite persistence and local MCP stdio are
+> implemented source/storage/transport choices. Other providers, imports,
+> HTTP interfaces and example coaching workflows below are prospective, not
+> available contracts. See the [implemented contract reference](coaching-v2-phase-1-contracts.md).
+
 ## 1. Purpose
 
 The project provides a vendor-neutral data and integration layer for personal fitness, wellness, and training data.
@@ -764,36 +770,50 @@ Instead expose high-level capabilities.
 
 ## 9.1 Read tools (MVP, always available)
 
-The server factory ``create_server(query_service)`` registers eight
+The server factory ``create_server(query_service, planning_service=None)`` registers fifteen
 read-only tools that serve normalized, computed data from the local
 SQLite store:
 
 | Tool | Purpose |
 |------|---------|
-| ``get_recent_activities(days, sport?)`` | Recent activities within an athlete-local window |
+| ``get_recent_activities(days, sport?, category?)`` | Recent activities within an athlete-local window |
 | ``get_activity(activity_id, include_streams?)`` | Single activity detail, optionally with HR/pace streams (runs only) |
 | ``get_daily_wellness(start, end)`` | Daily wellness records in a date range |
-| ``get_training_summary(start, end)`` | 7-day and 28-day volume metrics |
-| ``get_recovery_status(date?)`` | Latest measurements, 28-day baselines, deviations, method |
-| ``get_trail_race_readiness(race_date, distance_m, elevation_gain_m)`` | Score, probability band, and training context for an upcoming trail race |
-| ``get_training_readiness(date?)`` | Combined recovery and training context for a target date |
+| ``get_training_summary(start, end)`` | 7-day and 28-day windows ending at ``end``, clipped to the inclusive query range |
+| ``get_recovery_status(target_date?)`` | Latest measurements, 28-day baselines, deviations, method |
+| ``get_trail_race_readiness(race_date, distance_m, elevation_gain_m)`` | Non-calibrated heuristic evidence and context for a trail race 1–62 local days ahead; legacy probability fields are deprecated and are not finish probabilities |
+| ``get_training_readiness(target_date?)`` | Combined recovery and training context for a target date |
 | ``assess_session_load(activity_type, distance_m?, duration_s?, elevation_gain_m?, planned_week_run_distance_m?)`` | Weekly projection and comparable prior activities |
+| ``get_period_training_summary(start, end)`` | Exact inclusive interval and provider coverage |
+| ``get_rolling_training_summary(as_of?, windows?)`` | Full trailing windows |
+| ``get_training_history(start, end, group_by?)`` | Calendar week or month buckets |
+| ``get_athlete_summary(as_of?, lookback_days?)`` | Compact covered history and recovery quality |
+| ``get_recovery_quality(target_date?)`` | Per-metric baseline, provenance and missingness |
+| ``get_data_quality(as_of?)`` | As-of observations and current operational sync metadata |
+| ``get_trail_race_evidence(race_date, distance_m, elevation_gain_m)`` | Evidence without deprecated probability fields |
 
 Every response includes ``schema_version`` (``"1.0"`` or ``"1.1"``
-for trail tools). Nullable fields are reported as ``null``. Recovery
-results contain measurements, baselines, deviations, and method only
-— never diagnosis, prescription, or medical advice.
+depending on the tool, ``"1.2"`` for readiness and session-load tools,
+and ``"2.0"`` for the training summary). Recovery uses the same bounded
+repository read in both recovery tools. It calculates each non-null
+baseline from observations strictly earlier than that metric's latest
+observation, inside the 28 calendar days ending at the assessment date.
+Missing values and baselines are ``null``. See the [README](../README.md)
+for the legacy aggregate flag, units, and SQLite snapshot procedure.
 
 ## 9.2 Planning tools (optional, gated by ``planning_service``)
 
 When the factory receives a ``planning_service`` argument
 (``create_server(query_service, planning_service)``), it registers
-fifteen additional planning tools organized into three groups:
+28 additional planning/state tools, for 43 total. These include the legacy
+goals, plans and feelings below, five typed-goal/progress tools, two profile
+tools and four constraint tools. See the [contract reference](coaching-v2-phase-1-contracts.md)
+for exact defaults, validation, examples and migration details.
 
 ### Goals (5 tools)
 
 ```
-create_goal(event, target_date, distance_m?, ascent_m?, status, gpx_xml?)
+create_goal(event, target_date, distance_m, ascent_m, status, gpx_xml?)
 update_goal(goal_id, event?, target_date?, distance_m?, ascent_m?, status?, gpx_xml?)
 delete_goal(goal_id)
 get_goal(goal_id, include_route?)
@@ -811,8 +831,8 @@ Pagination ``limit`` is bounded to 1–100.
 ### Plans (5 tools)
 
 ```
-create_training_plan(title, description?, weeks, goal_ids)
-update_training_plan(plan_id, title, description?, weeks, goal_ids)
+create_training_plan(title, description, weeks, goal_ids)
+update_training_plan(plan_id, title, description, weeks, goal_ids)
 delete_training_plan(plan_id)
 get_training_plan(plan_id)
 list_training_plans(limit?, offset?)
@@ -825,7 +845,7 @@ ascent, description). ``update_training_plan`` replaces the entire
 nested structure atomically. Plans can be linked to goals via
 ``goal_ids``. ``week_start`` is validated to be a Monday (weekday 0).
 
-### Feelings (5 tools)
+### Feelings (5 legacy + 2 versioned tools)
 
 ```
 record_subjective_feeling(energy, sleep_quality, soreness, stress, motivation, note?, timestamp?)
@@ -833,20 +853,35 @@ update_subjective_feeling(feeling_id, energy?, sleep_quality?, soreness?, stress
 delete_subjective_feeling(feeling_id)
 get_subjective_feeling(feeling_id)
 list_subjective_feelings(start?, end?, limit?, offset?)
+record_subjective_feeling_v2(energy?, sleep_quality?, soreness?, stress?, motivation?, note?, timestamp?, idempotency_key?)
+update_subjective_feeling_v2(feeling_id, patch)
 ```
 
-Feelings capture manual self-assessments on a 1–5 scale for energy,
-sleep quality, soreness, stress, and motivation. An optional ``note``
-free-text field and an optional ``timestamp`` (ISO-8601) are
-supported. Omitted ``timestamp`` defaults to the athlete-zone current
-time. ``list_subjective_feelings`` accepts an optional ISO-datetime
-window via ``start`` and ``end``.
+Feelings capture manual self-assessments on an optional 1–5 scale for
+energy, sleep quality, soreness, stress, and motivation. Higher
+energy, sleep quality and motivation mean more/better; higher soreness
+and stress mean more/worse. Unknown ratings stay ``NULL`` and are never
+backfilled with 3. At least one rating or non-blank note is required.
+An optional ``note`` free-text field and an optional ``timestamp``
+(ISO-8601) are supported. Omitted ``timestamp`` defaults to the
+athlete-zone current time. Multiple records per day are allowed.
+
+The legacy tools keep their full-write contract and ``schema_version``
+``"1.0"``. ``record_subjective_feeling_v2`` accepts partial observations
+and a client ``idempotency_key``: the same key and canonical request
+returns the original row and timestamp, a different request conflicts,
+and retrying after deletion conflicts instead of resurrecting the row.
+``update_subjective_feeling_v2`` applies a patch where omitted keys are
+unchanged and a present ``null`` clears a rating or note; the final
+observation cannot be cleared. Legacy reads of partial rows return
+``schema_version`` ``"1.0"`` with unknown ratings as ``null``.
 
 ## 9.3 Response format
 
-All planning tools use ``schema_version: "1.0"``. List responses wrap
-as ``{"schema_version": "1.0", "<kind>": [...]}``. Compact responses
-strip raw ``gpx_xml`` and ``route`` fields.
+Legacy planning tools use ``schema_version: "1.0"``; versioned partial
+feedback uses ``"2.0"``. List responses wrap as
+``{"schema_version": "<tool-specific>", "<kind>": [...]}``. Compact
+responses strip raw ``gpx_xml`` and ``route`` fields.
 
 ## 9.4 Error translation
 
@@ -862,7 +897,7 @@ service, and serializes outputs. No SQL queries, no analytics
 calculations belong in MCP tools. The same service methods may be
 reused by other interfaces (REST, CLI, notebooks) without duplication.
 
-## 9.6 Example tools (reference)
+## 9.6 Example tools (prospective, not an API reference)
 
 ```text
 get_recent_activities
@@ -1009,6 +1044,11 @@ HRV statistics
 ---
 
 # 12. Hermes Coaching Workflows
+
+The following workflows and calls are conceptual illustrations, not supported
+MCP signatures. Use the [implemented contract reference](coaching-v2-phase-1-contracts.md)
+and the README for actual tools. Coaching, scheduling and recommendations remain
+outside Pacebase.
 
 ## Daily briefing
 
@@ -1300,7 +1340,7 @@ training consistency
 
 ### MCP tools
 
-Approximately 8–12 high-level tools covering:
+The original vision anticipated approximately 8–12 high-level tools covering:
 
 ```text
 activities

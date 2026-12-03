@@ -12,12 +12,14 @@ Tests keep an independent migrated_db reference for assertions,
 never accessing undocumented SyncService.repository.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from pacebase.adapters.sqlite.repositories import SQLiteRepository  # type: ignore[import-untyped]
 from pacebase.application.sync_service import SyncService  # type: ignore[import-untyped]
+from pacebase.application.sync_window import DateWindowPlanner  # type: ignore[import-untyped]
 from pacebase.domain.entities import RunStreams  # type: ignore[import-untyped]
 from pacebase.domain.types import Page  # type: ignore[import-untyped]
 from tests.integration.conftest import FakeSourceAdapter
@@ -230,6 +232,63 @@ async def test_auth_failure_returns_exit_1(
 
     outcome = await service.sync()
     assert outcome.exit_code == 1
+
+
+def test_safe_message_redacts_configured_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scheduled sync-run error summaries must not persist the API key."""
+    from pacebase.application.sync_service import _safe_message
+
+    monkeypatch.setenv("INTERVALS_API_KEY", "sk-test-secret-value")
+    message = _safe_message(RuntimeError("provider failed for sk-test-secret-value"))
+
+    assert "sk-test-secret-value" not in message
+    assert "***" in message
+
+
+@pytest.mark.asyncio
+async def test_injected_planner_sync_does_not_require_settings_env(
+    migrated_db: SQLiteRepository,
+    fake_source: FakeSourceAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit planner path must not touch dotenv or credentials."""
+    monkeypatch.delenv("INTERVALS_API_KEY", raising=False)
+    service = SyncService(
+        source=fake_source,
+        repository=migrated_db,
+        window_planner=DateWindowPlanner(today=date(2026, 8, 11)),
+    )
+    fake_source.activities_pages = [Page(items=[], next_cursor=None)]
+    fake_source.wellness_pages = [Page(items=[], next_cursor=None)]
+
+    outcome = await service.sync()
+
+    assert outcome.exit_code == 0
+
+
+@pytest.mark.asyncio
+async def test_explicit_timezone_incremental_sync_does_not_require_settings_env(
+    migrated_db: SQLiteRepository,
+    fake_source: FakeSourceAdapter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit timezone incremental path must not load settings."""
+    monkeypatch.delenv("INTERVALS_API_KEY", raising=False)
+    run = await migrated_db.start_sync_run()
+    await migrated_db.finish_sync_run(run.id or 0, "succeeded")
+    service = SyncService(
+        source=fake_source,
+        repository=migrated_db,
+        timezone=ZoneInfo("UTC"),
+    )
+    fake_source.activities_pages = [Page(items=[], next_cursor=None)]
+    fake_source.wellness_pages = [Page(items=[], next_cursor=None)]
+
+    outcome = await service.sync()
+
+    assert outcome.exit_code == 0
 
 
 # ---------------------------------------------------------------------------

@@ -306,6 +306,22 @@ async def test_recovery_status_returns_measurements_baselines_method(migrated_db
     assert result.sample_count is not None
 
 
+@pytest.mark.asyncio
+async def test_historical_recovery_paths_use_only_wellness_through_assessment_day(
+    migrated_db,
+) -> None:
+    await _seed_base_data(migrated_db)
+    service = QueryService(repository=migrated_db, tz=UTC)
+    day = date(2026, 8, 10)
+
+    result = await service.recovery_status(day=day)
+    readiness = await service.training_readiness(day=day)
+
+    assert result.hrv_latest == 75
+    assert result.hrv_baseline_mean is None
+    assert readiness.recovery == result
+
+
 QUERY_RECOVERY_APPROVED_KEYS = {
     "schema_version",
     "method",
@@ -527,9 +543,10 @@ async def _seed_trail_readiness_data(repo) -> None:
 async def test_trail_race_readiness_returns_analytics_result_unchanged(
     migrated_db,
 ) -> None:
-    """trail_race_readiness returns TrailRaceReadinessResult with schema_version='1.1'."""
+    """trail_race_readiness returns TrailRaceReadinessResult with schema_version='1.2'."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
+    service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
 
     result = await service.trail_race_readiness(
         race_date=date(2026, 9, 23),
@@ -805,12 +822,12 @@ async def test_training_readiness_queries_28_days_of_activities_and_wellness(
     service = QueryService(repository=migrated_db, tz=riga)
     service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
 
-    # Track the start/end datetimes passed to list_range and list_wellness_recent
+    # Track both bounds for activity and wellness reads.
     captured_activity_start = None
     captured_activity_end = None
-    captured_wellness_since = None
+    captured_wellness_range = None
     original_list_range = migrated_db.list_range
-    original_list_wellness_recent = migrated_db.list_wellness_recent
+    original_list_wellness_range = migrated_db.list_wellness_range
 
     async def tracking_list_range(start, end):
         nonlocal captured_activity_start, captured_activity_end
@@ -818,13 +835,13 @@ async def test_training_readiness_queries_28_days_of_activities_and_wellness(
         captured_activity_end = end
         return await original_list_range(start, end)
 
-    async def tracking_list_wellness_recent(since):
-        nonlocal captured_wellness_since
-        captured_wellness_since = since
-        return await original_list_wellness_recent(since)
+    async def tracking_list_wellness_range(start, end):
+        nonlocal captured_wellness_range
+        captured_wellness_range = (start, end)
+        return await original_list_wellness_range(start, end)
 
     migrated_db.list_range = tracking_list_range  # type: ignore[method-assign]
-    migrated_db.list_wellness_recent = tracking_list_wellness_recent  # type: ignore[method-assign]
+    migrated_db.list_wellness_range = tracking_list_wellness_range  # type: ignore[method-assign]
 
     await service.training_readiness(day=date(2026, 8, 14))
 
@@ -836,10 +853,7 @@ async def test_training_readiness_queries_28_days_of_activities_and_wellness(
     assert captured_activity_start == expected_activity_start_local.astimezone(UTC)
     assert captured_activity_end == expected_activity_end_local.astimezone(UTC)
 
-    # Wellness: 28 days back from 2026-08-14
-    assert captured_wellness_since is not None
-    expected_wellness_since = date(2026, 7, 18)
-    assert captured_wellness_since == expected_wellness_since
+    assert captured_wellness_range == (date(2026, 7, 18), date(2026, 8, 14))
 
 
 @pytest.mark.asyncio

@@ -13,7 +13,7 @@ import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date
 from pathlib import Path
 from typing import Any, cast
 
@@ -25,8 +25,8 @@ from pacebase.adapters.sqlite.repositories import SQLiteRepository
 from pacebase.application.planning_service import PlanningService
 from pacebase.application.query_service import QueryService
 from pacebase.application.sync_service import SyncService
-from pacebase.application.sync_window import DateWindowPlanner
 from pacebase.config import Settings, load_settings
+from pacebase.domain.errors import ConfigurationError
 
 
 @dataclass
@@ -66,7 +66,6 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
     sync_service = SyncService(
         source=source,
         repository=repository,
-        window_planner=DateWindowPlanner(today=datetime.now(tz=cfg.timezone).date()),
         timezone=cfg.timezone,
     )
     query_service = QueryService(repository=repository, tz=cfg.timezone)
@@ -74,6 +73,7 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
         repository=repository,
         gpx_parser=SafeGpxParser(),
         tz=cfg.timezone,
+        progress_source=query_service,
     )
 
     return Runtime(
@@ -141,6 +141,12 @@ def main(
     sub = parser.add_subparsers(dest="command", required=False)
 
     sub.add_parser("sync", help="Run a single sync against Intervals.icu")
+    reimport_parser = sub.add_parser(
+        "reimport",
+        help="Refresh an inclusive athlete-local date range without changing scheduled sync state",
+    )
+    reimport_parser.add_argument("--start", required=True, type=date.fromisoformat)
+    reimport_parser.add_argument("--end", required=True, type=date.fromisoformat)
     sub.add_parser("serve", help="Serve the MCP stdio interface")
     sub.add_parser(
         "install-systemd",
@@ -158,6 +164,8 @@ def main(
 
     if args.command == "sync":
         return _run_sync(runtime_factory)
+    if args.command == "reimport":
+        return _run_reimport(runtime_factory, args.start, args.end)
     if args.command == "serve":
         return _run_serve(runtime_factory)
     if args.command == "install-systemd":
@@ -186,6 +194,40 @@ def _run_sync(runtime_factory: RuntimeFactory | None) -> int:
             repo, sync_service, _query = await _resolve_async(runtime_factory)
         _ = repo
         outcome = await sync_service.sync()
+        sys.stdout.write(json.dumps(_serialise_outcome(outcome)) + "\n")
+        sys.stdout.flush()
+        return outcome.exit_code
+
+    return _run_coro(go)
+
+
+def _run_reimport(
+    runtime_factory: RuntimeFactory | None,
+    start: date,
+    end: date,
+) -> int:
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr)
+
+    if start > end:
+        sys.stderr.write(
+            "pacebase reimport: --start must be on or before --end "
+            f"({start.isoformat()} > {end.isoformat()})\n"
+        )
+        sys.stderr.flush()
+        return 2
+
+    async def go() -> int:
+        if runtime_factory is None:
+            runtime = await build_runtime()
+            sync_service = runtime.sync_service
+        else:
+            _repo, sync_service, _query = await _resolve_async(runtime_factory)
+        try:
+            outcome = await sync_service.reimport(start=start, end=end)
+        except ConfigurationError as exc:
+            sys.stderr.write(f"pacebase reimport: {exc}\n")
+            sys.stderr.flush()
+            return 2
         sys.stdout.write(json.dumps(_serialise_outcome(outcome)) + "\n")
         sys.stdout.flush()
         return outcome.exit_code

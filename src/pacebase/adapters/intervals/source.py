@@ -12,6 +12,7 @@ from pacebase.application.sync_window import SyncDateWindow
 from pacebase.domain.entities import RunStreams
 from pacebase.domain.errors import (
     SourceAuthenticationError,
+    SourcePayloadError,
     SourceTransportError,
 )
 from pacebase.domain.types import Page
@@ -62,7 +63,7 @@ class IntervalsAdapter:
         path = f"/athlete/{self._athlete_id}/activities?{_window_query(window)}"
         items = await self._fetch_json(path)
         if not isinstance(items, list):
-            items = []
+            raise SourcePayloadError("activities endpoint returned a non-list payload")
         yield Page(items=list(items), next_cursor=None)
 
     async def wellness_pages(
@@ -72,7 +73,7 @@ class IntervalsAdapter:
         path = f"/athlete/{self._athlete_id}/wellness?{_window_query(window)}"
         items = await self._fetch_json(path)
         if not isinstance(items, list):
-            items = []
+            raise SourcePayloadError("wellness endpoint returned a non-list payload")
         yield Page(items=list(items), next_cursor=None)
 
     async def run_streams(self, external_id: str) -> RunStreams | None:

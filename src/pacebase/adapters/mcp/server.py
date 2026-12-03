@@ -1,9 +1,13 @@
 """FastMCP adapter — register read tools and optional planning tools over stdio.
 
-With ``planning_service=None`` the factory registers exactly the eight
-original MVP read tools. When a planning service is provided, the
-factory additionally registers the 15 planning tools (5 goals +
-5 plans + 5 feelings) and the combined server exposes 23 tools.
+With ``planning_service=None`` the factory registers exactly fifteen
+read tools: the eight original MVP tools, recovery-quality,
+data-quality and evidence-only trail-readiness reads, and four
+calendar-history reads. When a planning service is provided, the
+factory additionally registers the 15 legacy planning tools (5 goals +
+5 plans + 5 feelings), 6 durable-athlete-state tools, 5 versioned
+typed-goal tools and 2 versioned partial-feedback tools, so the combined
+server exposes 43 tools.
 
 Tool errors translate domain validation and not-found into a clear
 ``RuntimeError`` message — never database or traceback details.
@@ -18,7 +22,22 @@ from typing import Any, Protocol
 from fastmcp import FastMCP
 from mcp.types import Tool as MCPTool
 
+from pacebase.analytics.goals import GoalProgressResult
+from pacebase.analytics.history import (
+    AthleteSummaryResult,
+    CategorySummary,
+    CoverageSummary,
+    LongestRunWindow,
+    PeriodSummary,
+    SustainedFourWeekSummary,
+    WeeklyCategorySummary,
+)
 from pacebase.analytics.recovery import RecoveryResult
+from pacebase.analytics.recovery_quality import (
+    BaselineQuality,
+    MetricQuality,
+    RecoveryQualityResult,
+)
 from pacebase.analytics.trail_readiness import (
     ComparableActivity,
     LoadWindow,
@@ -26,15 +45,29 @@ from pacebase.analytics.trail_readiness import (
     TrailRaceReadinessResult,
     TrainingContext,
 )
-from pacebase.application.query_service import QueryService
+from pacebase.application.query_service import (
+    DataQualityResult,
+    DatasetOperationalQuality,
+    ObservationQuality,
+    QueryService,
+)
 from pacebase.domain.entities import (
+    AthleteProfile,
+    DatasetCoverage,
+    DatasetSyncAttempt,
     Goal,
     PlanTarget,
     PlanWeek,
     SubjectiveFeeling,
+    TrainingConstraint,
     TrainingPlan,
 )
-from pacebase.domain.errors import ConfigurationError, NotFoundError, SourcePayloadError
+from pacebase.domain.errors import (
+    ConfigurationError,
+    ConflictError,
+    NotFoundError,
+    SourcePayloadError,
+)
 
 EXPECTED_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -42,8 +75,15 @@ EXPECTED_TOOL_NAMES: frozenset[str] = frozenset(
         "get_activity",
         "get_daily_wellness",
         "get_training_summary",
+        "get_period_training_summary",
+        "get_rolling_training_summary",
+        "get_training_history",
+        "get_athlete_summary",
         "get_recovery_status",
+        "get_recovery_quality",
+        "get_data_quality",
         "get_trail_race_readiness",
+        "get_trail_race_evidence",
         "get_training_readiness",
         "assess_session_load",
     }
@@ -66,10 +106,27 @@ PLANNING_TOOL_NAMES: frozenset[str] = frozenset(
         "delete_subjective_feeling",
         "get_subjective_feeling",
         "list_subjective_feelings",
+        "record_subjective_feeling_v2",
+        "update_subjective_feeling_v2",
+        "create_goal_v2",
+        "update_goal_v2",
+        "get_goal_v2",
+        "list_goals_v2",
+        "get_goal_progress",
+        "get_athlete_profile",
+        "update_athlete_profile",
+        "set_training_constraint",
+        "list_training_constraints",
+        "update_training_constraint",
+        "archive_training_constraint",
     }
 )
 
 GOAL_SCHEMA_VERSION = "1.0"
+GOAL_V2_SCHEMA_VERSION = "2.0"
+GOAL_PROGRESS_SCHEMA_VERSION = "1.0"
+COACHING_CONFIG_SCHEMA_VERSION = "1.0"
+SUBJECTIVE_FEEDBACK_V2_SCHEMA_VERSION = "2.0"
 
 
 class _PlanningServiceLike(Protocol):
@@ -84,11 +141,25 @@ class _PlanningServiceLike(Protocol):
         self,
         *,
         event: str,
-        target_date: date,
+        target_date: date | None,
         distance_m: float | None,
         ascent_m: float | None,
         status: str,
         gpx_xml: str | None,
+        goal_type: str = "race",
+        priority: str | None = None,
+        effective_start: date | None = None,
+        notes: str | None = None,
+        category: str | None = None,
+        terrain: str | None = None,
+        target_time_s: int | None = None,
+        completion_objective: str | None = None,
+        event_url: str | None = None,
+        metric: str | None = None,
+        unit: str | None = None,
+        period: str | None = None,
+        target_min: float | None = None,
+        target_max: float | None = None,
     ) -> Any: ...
 
     async def update_goal(
@@ -111,8 +182,24 @@ class _PlanningServiceLike(Protocol):
         self,
         *,
         status: str | None = None,
+        goal_type: str | None = None,
         limit: int = 50,
         offset: int = 0,
+    ) -> Any: ...
+
+    async def update_goal_typed(
+        self,
+        goal_id: int,
+        *,
+        patch: dict[str, object],
+    ) -> Any: ...
+
+    async def get_goal_progress(
+        self,
+        goal_id: int,
+        *,
+        as_of: date | None = None,
+        period_start: date | None = None,
     ) -> Any: ...
 
     async def create_training_plan(
@@ -143,13 +230,14 @@ class _PlanningServiceLike(Protocol):
     async def record_subjective_feeling(
         self,
         *,
-        energy: int,
-        sleep_quality: int,
-        soreness: int,
-        stress: int,
-        motivation: int,
-        note: str | None,
+        energy: int | None = None,
+        sleep_quality: int | None = None,
+        soreness: int | None = None,
+        stress: int | None = None,
+        motivation: int | None = None,
+        note: str | None = None,
         timestamp: datetime | None = None,
+        idempotency_key: str | None = None,
     ) -> Any: ...
 
     async def update_subjective_feeling(
@@ -165,6 +253,13 @@ class _PlanningServiceLike(Protocol):
         timestamp: datetime | None = None,
     ) -> Any: ...
 
+    async def update_subjective_feeling_patch(
+        self,
+        feeling_id: int,
+        *,
+        patch: dict[str, object],
+    ) -> Any: ...
+
     async def delete_subjective_feeling(self, feeling_id: int) -> Any: ...
 
     async def get_subjective_feeling(self, feeling_id: int) -> Any: ...
@@ -176,6 +271,49 @@ class _PlanningServiceLike(Protocol):
         end: datetime | None = None,
         limit: int = 50,
         offset: int = 0,
+    ) -> Any: ...
+
+    async def get_athlete_profile(self) -> Any: ...
+
+    async def update_athlete_profile(
+        self,
+        *,
+        patch: dict[str, object],
+        expected_version: int | None = None,
+    ) -> Any: ...
+
+    async def create_training_constraint(
+        self,
+        *,
+        constraint_type: str,
+        start_date: date,
+        end_date: date,
+        scope: str | None = None,
+        notes: str | None = None,
+    ) -> Any: ...
+
+    async def list_training_constraints(
+        self,
+        *,
+        as_of: date | None = None,
+        include_archived: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Any: ...
+
+    async def update_training_constraint(
+        self,
+        constraint_id: int,
+        *,
+        patch: dict[str, object],
+        expected_version: int | None = None,
+    ) -> Any: ...
+
+    async def archive_training_constraint(
+        self,
+        constraint_id: int,
+        *,
+        expected_version: int | None = None,
     ) -> Any: ...
 
 
@@ -273,6 +411,36 @@ def _serialize_training_context(ctx: TrainingContext) -> dict[str, object]:
     }
 
 
+def _serialize_trail_readiness(
+    result: TrailRaceReadinessResult,
+    *,
+    schema_version: str,
+    include_probability: bool,
+) -> dict[str, object]:
+    """Serialize trail evidence, optionally including deprecated probability fields."""
+    payload: dict[str, object] = {
+        "schema_version": schema_version,
+        "method": result.method,
+        "suitability": result.suitability,
+        "confidence": result.confidence,
+        "evidence_score": result.evidence_score,
+        "max_single_run_distance_m": result.max_single_run_distance_m,
+        "max_single_run_elevation_gain_m": result.max_single_run_elevation_gain_m,
+        "distance_ratio": result.distance_ratio,
+        "elevation_ratio": result.elevation_ratio,
+        "recent_distance_ratio": result.recent_distance_ratio,
+        "limiter": result.limiter,
+        "qualifying_run_count": result.qualifying_run_count,
+        "elevation_qualified_run_count": result.elevation_qualified_run_count,
+        "training_context": _serialize_training_context(result.training_context),
+        "missing_data": list(result.missing_data),
+    }
+    if include_probability:
+        payload["probability_lower_percent"] = result.probability_lower_percent
+        payload["probability_upper_percent"] = result.probability_upper_percent
+    return payload
+
+
 def _serialize_recovery(rec: RecoveryResult) -> dict[str, object]:
     """Serialize the recovery result, preserving nulls."""
     return {
@@ -292,6 +460,265 @@ def _serialize_recovery(rec: RecoveryResult) -> dict[str, object]:
         "sleep_baseline_mean": rec.sleep_baseline_mean,
         "sleep_deviation": rec.sleep_deviation,
         "sleep_sample_count": rec.sleep_sample_count,
+    }
+
+
+def _serialize_baseline(baseline: BaselineQuality) -> dict[str, object]:
+    """Serialize a per-metric baseline interval and sufficiency."""
+    return {
+        "method": baseline.method,
+        "start_date": _iso_date(baseline.start_date),
+        "end_date": _iso_date(baseline.end_date),
+        "sample_count": baseline.sample_count,
+        "mean": baseline.mean,
+        "sufficient": baseline.sufficient,
+    }
+
+
+def _serialize_metric_quality(
+    metric: MetricQuality, *, include_measurement_type: bool = False
+) -> dict[str, object]:
+    """Serialize one metric's observation, provenance and baseline.
+
+    ``metric_type``/``type_known`` are HRV-only and are omitted from
+    resting-HR and sleep objects even though the shared dataclass can
+    carry neutral defaults.
+    """
+    payload: dict[str, object] = {
+        "value": metric.value,
+        "unit": metric.unit,
+        "observed_date": _iso_date(metric.observed_date),
+        "age_days": metric.age_days,
+        "baseline": _serialize_baseline(metric.baseline),
+        "deviation": metric.deviation,
+        "freshness": metric.freshness,
+        "reasons": list(metric.reasons),
+    }
+    if include_measurement_type:
+        payload["metric_type"] = metric.metric_type
+        payload["type_known"] = metric.type_known
+        if metric.reference is not None:
+            reference = metric.reference
+            payload["reference"] = {
+                "source": reference.source,
+                "unit": reference.unit,
+                "measurement_type": reference.measurement_type,
+                "reference_kind": reference.reference_kind,
+                "lower_bound": reference.lower_bound,
+                "upper_bound": reference.upper_bound,
+                "effective_date": _iso_date(reference.effective_date),
+                "status": reference.status,
+                "description": reference.description,
+            }
+    return payload
+
+
+def _serialize_recovery_quality(result: RecoveryQualityResult) -> dict[str, object]:
+    """Serialize the additive recovery-quality contract."""
+    return {
+        "schema_version": result.schema_version,
+        "as_of": _iso_date(result.as_of),
+        "timezone": result.timezone,
+        "method": result.method,
+        "hrv": _serialize_metric_quality(result.hrv, include_measurement_type=True),
+        "resting_hr": _serialize_metric_quality(result.resting_hr),
+        "sleep": _serialize_metric_quality(result.sleep),
+    }
+
+
+def _serialize_dataset_attempt(attempt: DatasetSyncAttempt | None) -> dict[str, object] | None:
+    """Serialize one persisted dataset attempt, preserving unknown outcome."""
+    if attempt is None:
+        return None
+    return {
+        "dataset": attempt.dataset,
+        "request_kind": attempt.request_kind,
+        "requested_start": _iso_date(attempt.requested_start),
+        "requested_end": _iso_date(attempt.requested_end),
+        "attempted_at": _iso_datetime(attempt.attempted_at),
+        "completed_at": _iso_datetime(attempt.completed_at),
+        "outcome": attempt.outcome,
+        "error_reason": attempt.error_reason,
+    }
+
+
+def _serialize_coverage(coverage: DatasetCoverage) -> dict[str, object]:
+    return {"start": _iso_date(coverage.start), "end": _iso_date(coverage.end)}
+
+
+def _serialize_operational_quality(
+    operational: DatasetOperationalQuality,
+) -> dict[str, object]:
+    """Serialize current (not as-of historical) sync metadata."""
+    return {
+        "dataset": operational.dataset,
+        "status": operational.status,
+        "last_attempt": _serialize_dataset_attempt(operational.last_attempt),
+        "last_scheduled_attempt": _serialize_dataset_attempt(operational.last_scheduled_attempt),
+        "last_clean": _serialize_dataset_attempt(operational.last_clean),
+        "last_scheduled_clean": _serialize_dataset_attempt(operational.last_scheduled_clean),
+        "coverage": [_serialize_coverage(c) for c in operational.coverage],
+        "covered_through": _iso_date(operational.covered_through),
+    }
+
+
+def _serialize_observation_quality(observation: ObservationQuality) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "dataset": observation.dataset,
+        "window_days": observation.window_days,
+        "observed_record_count": observation.observed_record_count,
+        "last_observed_date": _iso_date(observation.last_observed_date),
+        "age_days": observation.age_days,
+        "freshness": observation.freshness,
+        "missing_field_counts": dict(observation.missing_field_counts),
+        "source": observation.source,
+        "warnings": list(observation.warnings),
+    }
+    if observation.dataset == "wellness":
+        payload["covered_days"] = observation.covered_days
+        payload["observed_days_within_coverage"] = observation.observed_days_within_coverage
+        payload["gap_days"] = observation.gap_days
+    return payload
+
+
+def _serialize_data_quality(result: DataQualityResult) -> dict[str, object]:
+    """Serialize as-of observations separately from current operational metadata."""
+    return {
+        "schema_version": result.schema_version,
+        "as_of": _iso_date(result.as_of),
+        "timezone": result.timezone,
+        "observations": {
+            name: _serialize_observation_quality(value)
+            for name, value in result.observations.items()
+        },
+        "operational": {
+            name: _serialize_operational_quality(value)
+            for name, value in result.operational.items()
+        },
+        "operational_metadata_is_current": result.operational_metadata_is_current,
+    }
+
+
+def _serialize_category_summary(summary: CategorySummary) -> dict[str, object]:
+    """Serialize per-category aggregates, preserving unknown nulls."""
+    return {
+        "activity_count": summary.activity_count,
+        "active_days": summary.active_days,
+        "distance_m": summary.distance_m,
+        "duration_s": summary.duration_s,
+        "elevation_gain_m": summary.elevation_gain_m,
+        "training_load": summary.training_load,
+        "training_load_sample_count": summary.training_load_sample_count,
+        "max_session_distance_m": summary.max_session_distance_m,
+        "max_session_duration_s": summary.max_session_duration_s,
+        "max_session_elevation_gain_m": summary.max_session_elevation_gain_m,
+    }
+
+
+def _serialize_period_summary(period: PeriodSummary) -> dict[str, object]:
+    """Serialize one exact, rolling or calendar-aligned period."""
+    return {
+        "start_date": _iso_date(period.start_date),
+        "end_date": _iso_date(period.end_date),
+        "included_start": _iso_date(period.included_start),
+        "included_end": _iso_date(period.included_end),
+        "is_partial": period.is_partial,
+        "is_complete": period.is_complete,
+        "coverage_status": period.coverage_status,
+        "covered_days": period.covered_days,
+        "total_days": period.total_days,
+        "by_category": {
+            category: _serialize_category_summary(summary)
+            for category, summary in period.by_category.items()
+        },
+    }
+
+
+def _serialize_weekly_category(summary: WeeklyCategorySummary) -> dict[str, object]:
+    """Serialize weekly statistics computed over complete covered weeks."""
+    return {
+        "complete_week_count": summary.complete_week_count,
+        "distance_week_count": summary.distance_week_count,
+        "mean_distance_m": summary.mean_distance_m,
+        "median_distance_m": summary.median_distance_m,
+        "duration_week_count": summary.duration_week_count,
+        "mean_duration_s": summary.mean_duration_s,
+        "median_duration_s": summary.median_duration_s,
+        "elevation_week_count": summary.elevation_week_count,
+        "mean_elevation_gain_m": summary.mean_elevation_gain_m,
+        "median_elevation_gain_m": summary.median_elevation_gain_m,
+        "mean_session_count": summary.mean_session_count,
+        "median_session_count": summary.median_session_count,
+    }
+
+
+def _serialize_coverage_summary(coverage: CoverageSummary) -> dict[str, object]:
+    """Serialize proven coverage; gaps remain visible through the status."""
+    return {
+        "status": coverage.status,
+        "start_date": _iso_date(coverage.start_date),
+        "end_date": _iso_date(coverage.end_date),
+        "covered_start": _iso_date(coverage.covered_start),
+        "covered_end": _iso_date(coverage.covered_end),
+        "covered_days": coverage.covered_days,
+        "total_days": coverage.total_days,
+    }
+
+
+def _serialize_sustained_four_week(summary: SustainedFourWeekSummary) -> dict[str, object]:
+    """Serialize the highest sustained consecutive four-week block."""
+    return {
+        "method": summary.method,
+        "distance_m": summary.distance_m,
+        "start_date": _iso_date(summary.start_date),
+        "end_date": _iso_date(summary.end_date),
+        "weeks_used": summary.weeks_used,
+    }
+
+
+def _serialize_longest_run_window(window: LongestRunWindow) -> dict[str, object]:
+    """Serialize longest-run evidence, null unless coverage qualifies."""
+    return {
+        "window_days": window.window_days,
+        "start_date": _iso_date(window.start_date),
+        "end_date": _iso_date(window.end_date),
+        "coverage_status": window.coverage_status,
+        "qualified": window.qualified,
+        "reason": window.reason,
+        "longest_distance_m": window.longest_distance_m,
+        "longest_duration_s": window.longest_duration_s,
+        "longest_elevation_gain_m": window.longest_elevation_gain_m,
+    }
+
+
+def _serialize_athlete_summary(result: AthleteSummaryResult) -> dict[str, object]:
+    """Serialize the compact athlete summary, reusing recovery-quality shape."""
+    coverage = result.coverage
+    assert coverage is not None  # calculate_athlete_summary always sets it
+    recovery = result.recovery
+    assert recovery is not None  # QueryService always supplies it
+    return {
+        "schema_version": result.schema_version,
+        "as_of": _iso_date(result.as_of),
+        "lookback_days": result.lookback_days,
+        "requested_start": _iso_date(result.requested_start),
+        "requested_end": _iso_date(result.requested_end),
+        "coverage": _serialize_coverage_summary(coverage),
+        "complete_week_count": result.complete_week_count,
+        "by_category": {
+            category: {
+                "totals": _serialize_category_summary(entry.totals),
+                "weekly": _serialize_weekly_category(entry.weekly),
+            }
+            for category, entry in result.by_category.items()
+        },
+        "sustained_four_week_running": _serialize_sustained_four_week(
+            result.sustained_four_week_running
+        ),
+        "longest_run_windows": [
+            _serialize_longest_run_window(window) for window in result.longest_run_windows
+        ],
+        "recovery": _serialize_recovery_quality(recovery),
     }
 
 
@@ -351,6 +778,96 @@ def _serialize_goal(result: Any, *, include_route: bool = False) -> dict[str, ob
     return payload
 
 
+def _serialize_goal_v2(result: Any, *, include_route: bool = False) -> dict[str, object]:
+    """Serialize the versioned typed-goal contract.
+
+    Legacy race fields remain present. Raw GPX is always stripped; route
+    geometry is opt-in. ``schema_version`` is ``2.0`` so legacy clients
+    keep consuming the unchanged ``1.0`` goal payloads.
+    """
+    if isinstance(result, Goal):
+        payload: dict[str, object] = {
+            "schema_version": GOAL_V2_SCHEMA_VERSION,
+            "id": result.id,
+            "event": result.event,
+            "goal_type": result.goal_type,
+            "status": result.status,
+            "priority": result.priority,
+            "target_date": _iso_date(result.target_date),
+            "effective_start": _iso_date(result.effective_start),
+            "distance_m": result.distance_m,
+            "ascent_m": result.ascent_m,
+            "category": result.category,
+            "terrain": result.terrain,
+            "target_time_s": result.target_time_s,
+            "completion_objective": result.completion_objective,
+            "event_url": result.event_url,
+            "notes": result.notes,
+            "metric": result.metric,
+            "unit": result.unit,
+            "period": result.period,
+            "target_min": result.target_min,
+            "target_max": result.target_max,
+            "created_at": _iso_datetime(result.created_at),
+            "updated_at": _iso_datetime(result.updated_at),
+            "deleted_at": _iso_datetime(result.deleted_at),
+        }
+        if include_route and result.route is not None:
+            payload["gpx_route_geojson"] = result.route.route_geojson
+        return payload
+    payload = {k: v for k, v in result.items() if k not in ("gpx_xml", "route")}
+    if not include_route:
+        payload.pop("gpx_route_geojson", None)
+    payload.setdefault("schema_version", GOAL_V2_SCHEMA_VERSION)
+    return payload
+
+
+def _serialize_goal_progress(result: GoalProgressResult) -> dict[str, object]:
+    return {
+        "schema_version": GOAL_PROGRESS_SCHEMA_VERSION,
+        "goal_id": result.goal_id,
+        "event": result.event,
+        "goal_type": result.goal_type,
+        "goal_status": result.goal_status,
+        "priority": result.priority,
+        "category": result.category,
+        "terrain": result.terrain,
+        "notes": result.notes,
+        "metric": result.metric,
+        "unit": result.unit,
+        "period": result.period,
+        "target_min": result.target_min,
+        "target_max": result.target_max,
+        "target_comparison": result.target_comparison,
+        "target_date": _iso_date(result.target_date),
+        "days_until_target": result.days_until_target,
+        "distance_m": result.distance_m,
+        "ascent_m": result.ascent_m,
+        "target_time_s": result.target_time_s,
+        "completion_objective": result.completion_objective,
+        "event_url": result.event_url,
+        "as_of": _iso_date(result.as_of),
+        "timezone": result.timezone,
+        "period_start": _iso_date(result.period_start),
+        "period_end": _iso_date(result.period_end),
+        "period_is_open": result.period_is_open,
+        "total_days": result.total_days,
+        "elapsed_days": result.elapsed_days,
+        "remaining_days": result.remaining_days,
+        "is_period_complete": result.is_period_complete,
+        "actual": result.actual,
+        "actual_unit": result.actual_unit,
+        "coverage": {
+            "status": result.coverage.status,
+            "covered_days": result.coverage.covered_days,
+            "total_days": result.coverage.total_days,
+        },
+        "target_met": result.target_met,
+        "progress_status": result.progress_status,
+        "reasons": list(result.reasons),
+    }
+
+
 def _serialize_plan_target(target: Any) -> dict[str, object]:
     if isinstance(target, PlanTarget):
         return {
@@ -401,10 +918,14 @@ def _serialize_plan(result: Any) -> dict[str, object]:
     return payload
 
 
-def _serialize_feeling(result: Any) -> dict[str, object]:
+def _serialize_feeling(
+    result: Any,
+    *,
+    schema_version: str = GOAL_SCHEMA_VERSION,
+) -> dict[str, object]:
     if isinstance(result, SubjectiveFeeling):
         return {
-            "schema_version": GOAL_SCHEMA_VERSION,
+            "schema_version": schema_version,
             "id": result.id,
             "timestamp": _iso_datetime(result.timestamp),
             "energy": result.energy,
@@ -418,8 +939,79 @@ def _serialize_feeling(result: Any) -> dict[str, object]:
     ts = payload.get("timestamp")
     if isinstance(ts, datetime):
         payload["timestamp"] = ts.isoformat()
-    payload.setdefault("schema_version", GOAL_SCHEMA_VERSION)
+    payload["schema_version"] = schema_version
     return payload
+
+
+def _serialize_zone(zone: Any) -> dict[str, object]:
+    return {
+        "zone_type": zone.zone_type,
+        "method": zone.method,
+        "unit": zone.unit,
+        "lower_bound": zone.lower_bound,
+        "upper_bound": zone.upper_bound,
+        "source": zone.source,
+        "effective_date": _iso_date(zone.effective_date),
+        "description": zone.description,
+    }
+
+
+def _serialize_hrv_reference(reference: Any) -> dict[str, object]:
+    return {
+        "source": reference.source,
+        "unit": reference.unit,
+        "measurement_type": reference.measurement_type,
+        "reference_kind": reference.reference_kind,
+        "lower_bound": reference.lower_bound,
+        "upper_bound": reference.upper_bound,
+        "effective_date": _iso_date(reference.effective_date),
+        "description": reference.description,
+    }
+
+
+def _serialize_athlete_profile(profile: AthleteProfile) -> dict[str, object]:
+    coaching = profile.coaching_preferences
+    return {
+        "schema_version": COACHING_CONFIG_SCHEMA_VERSION,
+        "id": profile.id,
+        "version": profile.version,
+        "primary_sport": profile.primary_sport,
+        "secondary_sports": list(profile.secondary_sports),
+        "terrain_preferences": list(profile.terrain_preferences),
+        "preferred_long_run_days": list(profile.preferred_long_run_days),
+        "available_days": list(profile.available_days),
+        "availability": [
+            {
+                "day": window.day,
+                "min_duration_s": window.min_duration_s,
+                "max_duration_s": window.max_duration_s,
+            }
+            for window in profile.availability
+        ],
+        "strength_equipment": list(profile.strength_equipment),
+        "coaching_preferences": {
+            "conservative_progression": coaching.conservative_progression,
+            "planning_detail": coaching.planning_detail,
+        },
+        "zones": [_serialize_zone(zone) for zone in profile.zones],
+        "hrv_references": [
+            _serialize_hrv_reference(reference) for reference in profile.hrv_references
+        ],
+    }
+
+
+def _serialize_training_constraint(constraint: TrainingConstraint) -> dict[str, object]:
+    return {
+        "schema_version": COACHING_CONFIG_SCHEMA_VERSION,
+        "id": constraint.id,
+        "constraint_type": constraint.constraint_type,
+        "scope": constraint.scope,
+        "notes": constraint.notes,
+        "start_date": _iso_date(constraint.start_date),
+        "end_date": _iso_date(constraint.end_date),
+        "archived_at": _iso_datetime(constraint.archived_at),
+        "version": constraint.version,
+    }
 
 
 def _wrap_list(key: str, items: list[dict[str, object]]) -> dict[str, object]:
@@ -509,7 +1101,7 @@ class PacebaseServer:
 
 
 def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
-    """Register the original eight MVP read tools."""
+    """Register the original eight MVP read tools plus additive read tools."""
 
     @mcp.tool
     async def get_recent_activities(
@@ -648,13 +1240,17 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
 
     @mcp.tool
     async def get_training_summary(start: str, end: str) -> dict[str, object]:
-        """Return 7-day and 28-day category-aggregate training volume.
+        """Return legacy 7-day and 28-day category-aggregate volume.
 
-        ``activity_type`` is the raw provider value; ``category`` is the
-        derived sport category. Each window exposes a category breakdown
-        with per-category counts and metric aggregates. Numeric metrics
-        sum only reported values; aggregates without any contributing
-        sample report ``null`` (never ``0``).
+        Legacy behavior is unchanged: both windows are clipped to the
+        requested ``[start, end]`` range before calculation, so a short
+        request yields truncated rolling totals. The response fields are
+        unchanged. Use ``get_rolling_training_summary`` for full trailing
+        windows. ``activity_type`` is the raw provider value; ``category``
+        is the derived sport category. Each window exposes a category
+        breakdown with per-category counts and metric aggregates. Numeric
+        metrics sum only reported values; aggregates without any
+        contributing sample report ``null`` (never ``0``).
         """
         start_date = _parse_iso_date_param(start, "start")
         end_date = _parse_iso_date_param(end, "end")
@@ -710,6 +1306,102 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
         }
 
     @mcp.tool
+    async def get_period_training_summary(start: str, end: str) -> dict[str, object]:
+        """Return exact inclusive category totals for ``[start, end]``.
+
+        Unlike ``get_training_summary``, this does not return trailing
+        7/28-day windows, so the response cannot imply a truncated
+        rolling total. Coverage status distinguishes a covered zero from
+        missing source history.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        try:
+            result = await query_service.period_training_summary(start=start_date, end=end_date)
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        assert result.summary is not None
+        return {
+            "schema_version": result.schema_version,
+            **_serialize_period_summary(result.summary),
+        }
+
+    @mcp.tool
+    async def get_rolling_training_summary(
+        as_of: str | None = None,
+        windows: list[int] | None = None,
+    ) -> dict[str, object]:
+        """Return full trailing windows ending at ``as_of``.
+
+        ``windows`` defaults to ``[7, 28]``. Each window always contains
+        exactly that many athlete-local calendar days; no caller range
+        can truncate it. At most 10 distinct windows are accepted;
+        duplicate values and longer lists are rejected. Unknown source
+        coverage remains visible.
+        """
+        as_of_date = _optional_iso_date_param(as_of, "as_of")
+        try:
+            result = await query_service.rolling_training_summary(as_of=as_of_date, windows=windows)
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": result.schema_version,
+            "as_of": _iso_date(result.as_of),
+            "windows": [_serialize_period_summary(period) for period in result.windows],
+        }
+
+    @mcp.tool
+    async def get_training_history(
+        start: str,
+        end: str,
+        group_by: str = "calendar_week",
+    ) -> dict[str, object]:
+        """Return a Monday/week or calendar-month training time series.
+
+        Empty buckets are included. Boundary buckets carry
+        ``is_partial=True``; ``coverage_status`` separates zero
+        provider-recorded activities in clean covered source windows from
+        unknown or partially covered history.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        try:
+            result = await query_service.training_history(
+                start=start_date, end=end_date, group_by=group_by
+            )
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        return {
+            "schema_version": result.schema_version,
+            "start": _iso_date(result.start),
+            "end": _iso_date(result.end),
+            "group_by": result.group_by,
+            "periods": [_serialize_period_summary(period) for period in result.periods],
+        }
+
+    @mcp.tool
+    async def get_athlete_summary(
+        as_of: str | None = None,
+        lookback_days: int = 365,
+    ) -> dict[str, object]:
+        """Return a compact deterministic history summary.
+
+        Weekly statistics use only complete covered calendar weeks. The
+        sustained four-week value is the highest *consecutive* block, not
+        four separated best weeks. Longest-run windows are reported only
+        when fully covered. Recovery quality is reused without clinical
+        interpretation. No streams or raw activity lists are returned.
+        """
+        as_of_date = _optional_iso_date_param(as_of, "as_of")
+        try:
+            result = await query_service.athlete_summary(
+                as_of=as_of_date, lookback_days=lookback_days
+            )
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_athlete_summary(result)
+
+    @mcp.tool
     async def get_recovery_status(target_date: str | None = None) -> dict[str, object]:
         """Return recovery measurements, baselines, deviations, method."""
         if target_date is None:
@@ -740,13 +1432,52 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
         }
 
     @mcp.tool
+    async def get_recovery_quality(target_date: str | None = None) -> dict[str, object]:
+        """Return per-metric recovery evidence with explicit measurement provenance.
+
+        HRV values whose provider type is unknown are reported without a
+        baseline or deviation. Typed HRV baselines compare like types only.
+        Provides measurements and missingness, not medical interpretation.
+        Omit ``target_date`` to use the athlete-local assessment day.
+        """
+        if target_date is None:
+            day: date | None = None
+        else:
+            day = _parse_iso_date_param(target_date, "target_date")
+        try:
+            result = await query_service.recovery_quality(day=day)
+        except (ConfigurationError, NotFoundError, SourcePayloadError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_recovery_quality(result)
+
+    @mcp.tool
+    async def get_data_quality(as_of: str | None = None) -> dict[str, object]:
+        """Return as-of observation quality plus current sync metadata.
+
+        Observations are limited to the requested athlete-local day and
+        never use future records. Operational sync metadata is clearly
+        separated and always describes the current state, even when
+        ``as_of`` is historical. Missing values are reported, not zero.
+        """
+        if as_of is None:
+            day: date | None = None
+        else:
+            day = _parse_iso_date_param(as_of, "as_of")
+        try:
+            result = await query_service.data_quality(as_of=day)
+        except (ConfigurationError, NotFoundError, SourcePayloadError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_data_quality(result)
+
+    @mcp.tool
     async def get_trail_race_readiness(
         race_date: str, distance_m: float, elevation_gain_m: float
     ) -> dict[str, object]:
         """Return deterministic evidence and training context for an upcoming trail race.
 
-        Surfaces score components, probability band, and athlete-local
-        training context derived from a 90-day non-calibrated heuristic.
+        Surfaces score components and athlete-local training context derived
+        from a 90-day non-calibrated heuristic. The race must be 1–62 local
+        days ahead. Legacy probability fields are not finish probabilities.
         Provides evidence, not medical advice or training prescription.
         """
         race_day = _parse_iso_date_param(race_date, "race_date")
@@ -758,25 +1489,37 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
             )
         except ValueError as exc:
             raise _server_error(str(exc)) from exc
-        return {
-            "schema_version": result.schema_version,
-            "method": result.method,
-            "suitability": result.suitability,
-            "confidence": result.confidence,
-            "evidence_score": result.evidence_score,
-            "probability_lower_percent": result.probability_lower_percent,
-            "probability_upper_percent": result.probability_upper_percent,
-            "max_single_run_distance_m": result.max_single_run_distance_m,
-            "max_single_run_elevation_gain_m": result.max_single_run_elevation_gain_m,
-            "distance_ratio": result.distance_ratio,
-            "elevation_ratio": result.elevation_ratio,
-            "recent_distance_ratio": result.recent_distance_ratio,
-            "limiter": result.limiter,
-            "qualifying_run_count": result.qualifying_run_count,
-            "elevation_qualified_run_count": result.elevation_qualified_run_count,
-            "training_context": _serialize_training_context(result.training_context),
-            "missing_data": list(result.missing_data),
-        }
+        return _serialize_trail_readiness(
+            result,
+            schema_version=result.schema_version,
+            include_probability=True,
+        )
+
+    @mcp.tool
+    async def get_trail_race_evidence(
+        race_date: str, distance_m: float, elevation_gain_m: float
+    ) -> dict[str, object]:
+        """Return evidence-only trail race context for an upcoming race.
+
+        Same inputs and evidence as ``get_trail_race_readiness`` without
+        the deprecated probability fields. Use this versioned 1.0
+        contract for new consumers. Provides evidence, not medical advice
+        or training prescription.
+        """
+        race_day = _parse_iso_date_param(race_date, "race_date")
+        try:
+            result: TrailRaceReadinessResult = await query_service.trail_race_readiness(
+                race_date=race_day,
+                distance_m=distance_m,
+                elevation_gain_m=elevation_gain_m,
+            )
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_trail_readiness(
+            result,
+            schema_version="1.0",
+            include_probability=False,
+        )
 
     @mcp.tool
     async def get_training_readiness(target_date: str | None = None) -> dict[str, object]:
@@ -850,7 +1593,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
 
 
 def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLike) -> None:
-    """Register the 15 planning tools over a planning service."""
+    """Register the planning, typed-goal and athlete-state tools."""
 
     @mcp.tool
     async def create_goal(
@@ -945,6 +1688,136 @@ def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLik
             return _wrap_list("goals", items)
         items = [_serialize_goal(g) for g in result]
         return _wrap_list("goals", items)
+
+    @mcp.tool
+    async def create_goal_v2(
+        event: str,
+        goal_type: str = "race",
+        target_date: str | None = None,
+        distance_m: float | None = None,
+        ascent_m: float | None = None,
+        status: str = "active",
+        gpx_xml: str | None = None,
+        priority: str | None = None,
+        effective_start: str | None = None,
+        notes: str | None = None,
+        category: str | None = None,
+        terrain: str | None = None,
+        target_time_s: int | None = None,
+        completion_objective: str | None = None,
+        event_url: str | None = None,
+        metric: str | None = None,
+        unit: str | None = None,
+        period: str | None = None,
+        target_min: float | None = None,
+        target_max: float | None = None,
+    ) -> dict[str, object]:
+        """Create a typed goal (schema 2.0) on the existing goal identity.
+
+        Race goals keep the legacy fields. Volume/consistency goals add a
+        metric, unit, calendar period and target range. GPX values override
+        caller distance/ascent when supplied. Raw GPX is never returned.
+        """
+        parsed_date = _optional_iso_date_param(target_date, "target_date")
+        parsed_start = _optional_iso_date_param(effective_start, "effective_start")
+        try:
+            result = await planning_service.create_goal(
+                event=event,
+                target_date=parsed_date,
+                distance_m=distance_m,
+                ascent_m=ascent_m,
+                status=status,
+                gpx_xml=gpx_xml,
+                goal_type=goal_type,
+                priority=priority,
+                effective_start=parsed_start,
+                notes=notes,
+                category=category,
+                terrain=terrain,
+                target_time_s=target_time_s,
+                completion_objective=completion_objective,
+                event_url=event_url,
+                metric=metric,
+                unit=unit,
+                period=period,
+                target_min=target_min,
+                target_max=target_max,
+            )
+        except (TypeError, ValueError, NotFoundError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_goal_v2(result)
+
+    @mcp.tool
+    async def update_goal_v2(
+        goal_id: int,
+        patch: dict[str, object],
+    ) -> dict[str, object]:
+        """Patch typed goal fields; omitted keys stay, explicit null clears."""
+        try:
+            result = await planning_service.update_goal_typed(goal_id, patch=patch)
+        except (TypeError, ValueError, NotFoundError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_goal_v2(result)
+
+    @mcp.tool
+    async def get_goal_v2(goal_id: int, include_route: bool = False) -> dict[str, object]:
+        """Fetch a typed goal. Raw GPX never returned; GeoJSON is opt-in."""
+        try:
+            result = await planning_service.get_goal(goal_id, include_route=include_route)
+        except (TypeError, ValueError, NotFoundError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_goal_v2(result, include_route=include_route)
+
+    @mcp.tool
+    async def list_goals_v2(
+        status: str | None = None,
+        goal_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, object]:
+        """List typed goals with optional status/type filters. Limit 1..100."""
+        try:
+            _validate_pagination(limit, offset)
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        try:
+            result = await planning_service.list_goals(
+                status=status,
+                goal_type=goal_type,
+                limit=limit,
+                offset=offset,
+            )
+        except (TypeError, ValueError, NotFoundError) as exc:
+            raise _server_error(str(exc)) from exc
+        if isinstance(result, dict):
+            items = [_serialize_goal_v2(item) for item in result.get("goals", [])]
+        else:
+            items = [_serialize_goal_v2(item) for item in result]
+        return {"schema_version": GOAL_V2_SCHEMA_VERSION, "goals": items}
+
+    @mcp.tool
+    async def get_goal_progress(
+        goal_id: int,
+        as_of: str | None = None,
+        period_start: str | None = None,
+    ) -> dict[str, object]:
+        """Return deterministic progress for one athlete-local period.
+
+        Recursively covered periods expose elapsed/remaining days and a
+        target verdict only after the period and source coverage complete.
+        Open or unknown periods are not failures.
+        """
+        parsed_as_of = _optional_iso_date_param(as_of, "as_of")
+        parsed_period_start = _optional_iso_date_param(period_start, "period_start")
+        try:
+            result = await planning_service.get_goal_progress(
+                goal_id,
+                as_of=parsed_as_of,
+                period_start=parsed_period_start,
+            )
+        except (TypeError, ValueError, NotFoundError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_goal_progress(result)
 
     @mcp.tool
     async def create_training_plan(
@@ -1130,6 +2003,192 @@ def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLik
         items = [_serialize_feeling(f) for f in result]
         return _wrap_list("feelings", items)
 
+    @mcp.tool
+    async def record_subjective_feeling_v2(
+        energy: int | None = None,
+        sleep_quality: int | None = None,
+        soreness: int | None = None,
+        stress: int | None = None,
+        motivation: int | None = None,
+        note: str | None = None,
+        timestamp: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Record partial or complete subjective feedback.
+
+        Ratings are optional 1..5 integers and omitted/unknown values stay
+        null. At least one rating or a non-blank note is required. Higher
+        energy, sleep_quality and motivation mean more/better; higher
+        soreness and stress mean more/worse. Omitted timestamp uses
+        athlete-zone now. Reusing an idempotency_key with the same request
+        returns the original row and timestamp; a different request is a
+        conflict.
+        """
+        parsed_ts = _optional_iso_datetime_param(timestamp, "timestamp")
+        try:
+            result = await planning_service.record_subjective_feeling(
+                energy=energy,
+                sleep_quality=sleep_quality,
+                soreness=soreness,
+                stress=stress,
+                motivation=motivation,
+                note=note,
+                timestamp=parsed_ts,
+                idempotency_key=idempotency_key,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_feeling(result, schema_version=SUBJECTIVE_FEEDBACK_V2_SCHEMA_VERSION)
+
+    @mcp.tool
+    async def update_subjective_feeling_v2(
+        feeling_id: int,
+        patch: dict[str, object],
+    ) -> dict[str, object]:
+        """Patch a feeling with explicit null clears.
+
+        Omitted keys keep their value. A present null clears a rating or
+        note; the timestamp cannot be cleared. The result must still have
+        at least one rating or non-blank note.
+        """
+        parsed_patch = dict(patch)
+        if "timestamp" in parsed_patch:
+            raw_timestamp = parsed_patch["timestamp"]
+            if raw_timestamp is None:
+                raise _server_error("timestamp cannot be cleared")
+            if isinstance(raw_timestamp, datetime):
+                parsed_patch["timestamp"] = raw_timestamp
+            elif isinstance(raw_timestamp, str):
+                parsed_patch["timestamp"] = _parse_iso_datetime_param(raw_timestamp, "timestamp")
+            else:
+                raise _server_error(
+                    f"timestamp must be an ISO-8601 datetime, got {raw_timestamp!r}"
+                )
+        try:
+            result = await planning_service.update_subjective_feeling_patch(
+                feeling_id, patch=parsed_patch
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_feeling(result, schema_version=SUBJECTIVE_FEEDBACK_V2_SCHEMA_VERSION)
+
+    @mcp.tool
+    async def get_athlete_profile() -> dict[str, object]:
+        """Return the singleton athlete configuration.
+
+        The profile starts empty with ``version`` 0 and contains no
+        invented athlete values.
+        """
+        try:
+            result = await planning_service.get_athlete_profile()
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_athlete_profile(result)
+
+    @mcp.tool
+    async def update_athlete_profile(
+        patch: dict[str, object],
+        expected_version: int | None = None,
+    ) -> dict[str, object]:
+        """Apply a typed partial athlete-profile patch.
+
+        Omitted keys keep their value. A present ``null`` explicitly
+        clears an optional field or list. Unknown keys are rejected.
+        Supplying ``expected_version`` rejects stale writes.
+        """
+        try:
+            result = await planning_service.update_athlete_profile(
+                patch=patch, expected_version=expected_version
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_athlete_profile(result)
+
+    @mcp.tool
+    async def set_training_constraint(
+        constraint_type: str,
+        start_date: str,
+        end_date: str,
+        scope: str | None = None,
+        notes: str | None = None,
+    ) -> dict[str, object]:
+        """Create an explicit temporary constraint.
+
+        Dates are inclusive athlete-local calendar dates. Constraint
+        types are ``travel``, ``time``, ``load_restriction`` and
+        ``other``.
+        """
+        start = _parse_iso_date_param(start_date, "start_date")
+        end = _parse_iso_date_param(end_date, "end_date")
+        try:
+            result = await planning_service.create_training_constraint(
+                constraint_type=constraint_type,
+                start_date=start,
+                end_date=end,
+                scope=scope,
+                notes=notes,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_training_constraint(result)
+
+    @mcp.tool
+    async def list_training_constraints(
+        as_of: str | None = None,
+        include_archived: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, object]:
+        """List constraints covering an athlete-local ``as_of`` day.
+
+        ``as_of`` defaults to the configured timezone's current date.
+        Archived constraints are hidden unless requested.
+        """
+        try:
+            _validate_pagination(limit, offset)
+        except ValueError as exc:
+            raise _server_error(str(exc)) from exc
+        as_of_date = _optional_iso_date_param(as_of, "as_of")
+        try:
+            result = await planning_service.list_training_constraints(
+                as_of=as_of_date,
+                include_archived=include_archived,
+                limit=limit,
+                offset=offset,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _wrap_list("constraints", [_serialize_training_constraint(c) for c in result])
+
+    @mcp.tool
+    async def update_training_constraint(
+        constraint_id: int,
+        patch: dict[str, object],
+        expected_version: int | None = None,
+    ) -> dict[str, object]:
+        """Patch an unarchived constraint with explicit null clears."""
+        try:
+            result = await planning_service.update_training_constraint(
+                constraint_id, patch=patch, expected_version=expected_version
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_training_constraint(result)
+
+    @mcp.tool
+    async def archive_training_constraint(
+        constraint_id: int,
+        expected_version: int | None = None,
+    ) -> dict[str, object]:
+        """Archive a constraint without deleting its history."""
+        try:
+            result = await planning_service.archive_training_constraint(
+                constraint_id, expected_version=expected_version
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_training_constraint(result)
+
 
 def create_server(
     query_service: QueryService,
@@ -1137,8 +2196,9 @@ def create_server(
 ) -> PacebaseServer:
     """Create and configure the FastMCP server.
 
-    Registers the eight MVP read tools. When ``planning_service`` is
-    provided, additionally registers the 15 planning tools. Each tool
+    Registers the fifteen read tools. When ``planning_service`` is
+    provided, additionally registers the legacy planning, versioned typed-goal
+    and athlete-state tools. Each tool
     validates inputs and delegates once to its service. Tool errors
     translate domain validation/not-found into clear messages
     without database or traceback details.

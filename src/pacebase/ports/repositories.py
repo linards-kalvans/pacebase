@@ -10,6 +10,8 @@ from pacebase.domain.entities import (
     Activity,
     ActivityStream,
     DailyWellness,
+    DatasetCoverage,
+    DatasetSyncAttempt,
     RawPayload,
     RunStreams,
     SyncCursor,
@@ -41,6 +43,10 @@ class ActivityReader(Protocol):
         """Return total activity count."""
         ...
 
+    async def latest_activity_start_time(self, *, on_or_before: datetime) -> datetime | None:
+        """Return the newest activity start at or before an instant."""
+        ...
+
     async def stream_count(self, activity_id: int) -> int:
         """Return number of stored stream samples for one activity."""
         ...
@@ -70,6 +76,10 @@ class WellnessReader(Protocol):
         """Return total wellness record count."""
         ...
 
+    async def latest_wellness_date(self, *, on_or_before: date) -> date | None:
+        """Return the newest wellness date at or before an athlete-local day."""
+        ...
+
 
 @runtime_checkable
 class SyncStateReader(Protocol):
@@ -96,6 +106,26 @@ class SyncStateReader(Protocol):
         """
         ...
 
+    async def latest_dataset_attempt(
+        self, dataset: str, *, request_kind: str | None = None
+    ) -> DatasetSyncAttempt | None:
+        """Return the newest attempt for a dataset, optionally by request kind."""
+        ...
+
+    async def latest_clean_dataset_attempt(
+        self, dataset: str, *, request_kind: str | None = None
+    ) -> DatasetSyncAttempt | None:
+        """Return the newest clean completed attempt, optionally by request kind."""
+        ...
+
+    async def list_clean_coverage(self, dataset: str) -> Sequence[DatasetCoverage]:
+        """Return merged inclusive intervals covered by clean completed attempts.
+
+        Only ``outcome='clean'`` rows with a completion timestamp count.
+        Empty, overlapping, and adjacent requested windows are merged.
+        """
+        ...
+
 
 @runtime_checkable
 class SyncStateWriter(Protocol):
@@ -113,6 +143,29 @@ class SyncStateWriter(Protocol):
 
     async def set_cursor(self, dataset: str, value: str, synced_at: datetime | None = None) -> None:
         """Set or replace a dataset cursor."""
+        ...
+
+    async def start_dataset_attempt(
+        self,
+        *,
+        dataset: str,
+        request_kind: str,
+        requested_start: date,
+        requested_end: date,
+    ) -> DatasetSyncAttempt:
+        """Persist a started per-dataset attempt with its requested bounds."""
+        ...
+
+    async def finish_dataset_attempt(
+        self,
+        attempt_id: int,
+        outcome: str,
+        error_reason: str | None = None,
+    ) -> None:
+        """Record a terminal ``clean``/``partial``/``failed`` outcome.
+
+        ``error_reason`` is a fixed safe code, never raw exception text.
+        """
         ...
 
     async def raw_payload_count(self, entity_type: str, entity_external_id: str) -> int:

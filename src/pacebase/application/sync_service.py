@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -20,6 +21,7 @@ from pacebase.domain.entities import (
     SyncRun,
 )
 from pacebase.domain.errors import (
+    ConfigurationError,
     NotFoundError,
     SourceAuthenticationError,
     SourcePayloadError,
@@ -120,6 +122,7 @@ class SyncService:
         except (
             SourceAuthenticationError,
             SourceTransportError,
+            SourcePayloadError,
             NotFoundError,
         ) as exc:
             await self._repository.finish_sync_run(
@@ -127,44 +130,108 @@ class SyncService:
             )
             return SyncOutcome(exit_code=1)
 
+    async def reimport(self, start: date, end: date) -> SyncOutcome:
+        """Refresh one explicit inclusive athlete-local date range.
+
+        Reimport is an in-place upsert, not a mirror or prune: provider
+        identities are matched on ``(source, external_id)``, raw payloads
+        append, and activities outside the requested range are untouched.
+
+        Unlike :meth:`sync`, reimport never creates a sync run, never
+        advances dataset cursors and therefore never changes the
+        terminal-completion watermark used by scheduled syncs. This holds
+        for both successful and failed provider requests.
+        """
+        if start > end:
+            raise ConfigurationError(
+                f"reimport start ({start.isoformat()}) must be on or before end ({end.isoformat()})"
+            )
+        athlete_today = self._athlete_local_today()
+        if end > athlete_today:
+            raise ConfigurationError(
+                f"reimport end ({end.isoformat()}) is after athlete-local today "
+                f"({athlete_today.isoformat()})"
+            )
+
+        window = SyncDateWindow(oldest=start, newest=end)
+        try:
+            activities = await self._sync_dataset(
+                dataset="activities",
+                entity_type="activity",
+                window=window,
+                persist_cursor=False,
+                request_kind="reimport",
+            )
+            wellness = await self._sync_dataset(
+                dataset="wellness",
+                entity_type="wellness",
+                window=window,
+                persist_cursor=False,
+                request_kind="reimport",
+            )
+        except (
+            SourceAuthenticationError,
+            SourceTransportError,
+            SourcePayloadError,
+            NotFoundError,
+        ):
+            return SyncOutcome(exit_code=1)
+
+        item_error_count = activities.item_errors + wellness.item_errors
+        return SyncOutcome(
+            exit_code=2 if item_error_count > 0 else 0,
+            raw_payloads_written=activities.raw_written + wellness.raw_written,
+            activities_written=activities.projection_written,
+            wellness_written=wellness.projection_written,
+            streams_written=activities.streams_written,
+            item_error_count=item_error_count,
+        )
+
+    def _athlete_local_today(self) -> date:
+        """Return the athlete-local calendar date for request validation.
+
+        An explicitly injected planner stays deterministic; production
+        falls back to the configured timezone at call time.
+        """
+        if self._window_planner is not None:
+            return self._window_planner.today
+        from zoneinfo import ZoneInfo
+
+        tz = self._timezone if isinstance(self._timezone, ZoneInfo) else load_settings().timezone
+        return datetime.now(tz=tz).date()
+
     async def _plan_window(self) -> SyncDateWindow:
         """Plan the shared window from bootstrap setting or terminal baseline.
 
-        When ``window_planner`` was injected, it is reused with its
-        ``today`` anchor. Otherwise a planner is built on demand from
-        the current runtime settings so the athlete timezone and the
-        optional ``bootstrap_oldest`` propagate correctly.
+        An injected planner is used as-is and requires no settings
+        lookup. Without a planner, an explicitly supplied timezone is
+        enough for incremental windows; settings are loaded only when
+        the timezone or configured bootstrap date is actually needed.
         """
         from zoneinfo import ZoneInfo
 
         completed = await self._repository.latest_terminal_completed_at()
+        configured_tz = self._timezone if isinstance(self._timezone, ZoneInfo) else None
+
+        if self._window_planner is not None:
+            planner = self._window_planner
+            if completed is None:
+                return planner.plan_bootstrap(bootstrap_date=None)
+            return planner.plan_incremental(
+                now=completed,
+                timezone=configured_tz or ZoneInfo("UTC"),
+            )
+
+        if completed is not None and configured_tz is not None:
+            planner = DateWindowPlanner(today=datetime.now(tz=configured_tz).date())
+            return planner.plan_incremental(now=completed, timezone=configured_tz)
 
         settings = load_settings()
-        planner_tz: ZoneInfo
-        if self._window_planner is None:
-            planner_tz = (
-                self._timezone if isinstance(self._timezone, ZoneInfo) else settings.timezone
-            )
-            planner = DateWindowPlanner(today=datetime.now(tz=planner_tz).date())
-            bootstrap_date = settings.bootstrap_oldest
-        else:
-            planner = self._window_planner
-            bootstrap_date = None
-
-        if completed is None:
-            return planner.plan_bootstrap(bootstrap_date=bootstrap_date)
-
-        # Incremental window: convert terminal completion to the
-        # athlete's local date and subtract the overlap buffer.
-        incr_tz: ZoneInfo = ZoneInfo("UTC")
-        if isinstance(self._timezone, ZoneInfo):
-            incr_tz = self._timezone
-        elif self._window_planner is None:
-            incr_tz = settings.timezone
-        return planner.plan_incremental(
-            now=completed,
-            timezone=incr_tz,
-        )
+        planner_tz = configured_tz or settings.timezone
+        planner = DateWindowPlanner(today=datetime.now(tz=planner_tz).date())
+        if completed is not None:
+            return planner.plan_incremental(now=completed, timezone=planner_tz)
+        return planner.plan_bootstrap(bootstrap_date=settings.bootstrap_oldest)
 
     async def _sync_dataset(
         self,
@@ -172,77 +239,98 @@ class SyncService:
         dataset: str,
         entity_type: str,
         window: SyncDateWindow,
+        persist_cursor: bool = True,
+        request_kind: str = "scheduled",
     ) -> _DatasetOutcome:
         raw_written = 0
         projection_written = 0
         item_errors = 0
         streams_written = 0
 
-        if entity_type == "activity":
-            page_iter = self._source.activity_pages(window)
-        else:
-            page_iter = self._source.wellness_pages(window)
+        attempt = await self._repository.start_dataset_attempt(
+            dataset=dataset,
+            request_kind=request_kind,
+            requested_start=window.oldest,
+            requested_end=window.newest,
+        )
 
-        async for page in page_iter:
-            items = list(page.items)
-            raw_payloads = [
-                RawPayload(
-                    source="intervals",
-                    entity_type=entity_type,
-                    entity_external_id=str(item.get("id", "")),
-                    fetch_time=_utcnow(),
-                    payload_json=json.dumps(item, default=str),
-                    request_path=f"/{entity_type}s",
-                    request_cursor=page.next_cursor,
+        try:
+            if entity_type == "activity":
+                page_iter = self._source.activity_pages(window)
+            else:
+                page_iter = self._source.wellness_pages(window)
+
+            async for page in page_iter:
+                items = list(page.items)
+                raw_payloads = [
+                    RawPayload(
+                        source="intervals",
+                        entity_type=entity_type,
+                        entity_external_id=str(item.get("id", "")),
+                        fetch_time=_utcnow(),
+                        payload_json=json.dumps(item, default=str),
+                        request_path=f"/{entity_type}s",
+                        request_cursor=page.next_cursor,
+                    )
+                    for item in items
+                ]
+                raw_written += len(raw_payloads)
+
+                valid_activities: list[Activity] = []
+                valid_wellness: list[DailyWellness] = []
+                streams_map: dict[str, RunStreams] = {}
+
+                for item, raw in zip(items, raw_payloads):
+                    try:
+                        if entity_type == "activity":
+                            activity = map_activity(item, source="intervals")
+                            valid_activities.append(activity)
+                            if is_running_activity_type(activity.activity_type):
+                                streams = await self._source.run_streams(activity.external_id)
+                                if streams is not None:
+                                    streams_map[activity.external_id] = streams
+                        else:
+                            wellness = map_wellness(item, source="intervals")
+                            valid_wellness.append(wellness)
+                    except SourcePayloadError:
+                        item_errors += 1
+                    except ValueError, TypeError, KeyError, AttributeError:
+                        item_errors += 1
+
+                # Only persist a cursor when the provider supplied a real
+                # token. The literal ``page-complete`` sentinel must never
+                # land in storage: the date window drives the API request,
+                # not the cursor.
+                cursor_to_persist: SyncCursor | None = None
+                if persist_cursor and page.next_cursor is not None:
+                    cursor_to_persist = SyncCursor(
+                        dataset=dataset,
+                        last_cursor_value=page.next_cursor,
+                        last_synced_at=_utcnow(),
+                    )
+
+                await self._repository.persist_page(
+                    raw_payloads=raw_payloads,
+                    activities=valid_activities,
+                    wellness=valid_wellness,
+                    streams=streams_map,
+                    cursor=cursor_to_persist,
                 )
-                for item in items
-            ]
-            raw_written += len(raw_payloads)
 
-            valid_activities: list[Activity] = []
-            valid_wellness: list[DailyWellness] = []
-            streams_map: dict[str, RunStreams] = {}
-
-            for item, raw in zip(items, raw_payloads):
-                try:
-                    if entity_type == "activity":
-                        activity = map_activity(item, source="intervals")
-                        valid_activities.append(activity)
-                        if is_running_activity_type(activity.activity_type):
-                            streams = await self._source.run_streams(activity.external_id)
-                            if streams is not None:
-                                streams_map[activity.external_id] = streams
-                    else:
-                        wellness = map_wellness(item, source="intervals")
-                        valid_wellness.append(wellness)
-                except SourcePayloadError:
-                    item_errors += 1
-                except ValueError, TypeError, KeyError, AttributeError:
-                    item_errors += 1
-
-            # Only persist a cursor when the provider supplied a real
-            # token. The literal ``page-complete`` sentinel must never
-            # land in storage: the date window drives the API request,
-            # not the cursor.
-            cursor_to_persist: SyncCursor | None = None
-            if page.next_cursor is not None:
-                cursor_to_persist = SyncCursor(
-                    dataset=dataset,
-                    last_cursor_value=page.next_cursor,
-                    last_synced_at=_utcnow(),
-                )
-
-            await self._repository.persist_page(
-                raw_payloads=raw_payloads,
-                activities=valid_activities,
-                wellness=valid_wellness,
-                streams=streams_map,
-                cursor=cursor_to_persist,
+                projection_written += len(valid_activities) + len(valid_wellness)
+                streams_written += sum(len(s.hr) + len(s.pace) for s in streams_map.values())
+        except Exception as exc:
+            await self._repository.finish_dataset_attempt(
+                attempt.id or 0,
+                "failed",
+                error_reason=_dataset_failure_reason(exc),
             )
+            raise
 
-            projection_written += len(valid_activities) + len(valid_wellness)
-            streams_written += sum(len(s.hr) + len(s.pace) for s in streams_map.values())
-
+        await self._repository.finish_dataset_attempt(
+            attempt.id or 0,
+            "partial" if item_errors > 0 else "clean",
+        )
         return _DatasetOutcome(
             raw_written=raw_written,
             projection_written=projection_written,
@@ -259,9 +347,30 @@ class _DatasetOutcome:
     item_errors: int = 0
 
 
+def _dataset_failure_reason(exc: BaseException) -> str:
+    """Map an exception to a fixed, non-sensitive dataset failure reason.
+
+    Raw exception text is never persisted for per-dataset metadata.
+    """
+    if isinstance(exc, SourceAuthenticationError):
+        return "provider_auth"
+    if isinstance(exc, SourceTransportError):
+        return "provider_transport"
+    if isinstance(exc, SourcePayloadError):
+        return "provider_payload"
+    if isinstance(exc, NotFoundError):
+        return "provider_not_found"
+    if isinstance(exc, ConfigurationError):
+        return "configuration"
+    return "internal_error"
+
+
 def _safe_message(exc: BaseException) -> str:
-    """Return a redacted error message."""
+    """Return a truncated error message with the configured API key redacted."""
     msg = str(exc) or type(exc).__name__
+    secret = os.environ.get("INTERVALS_API_KEY")
+    if secret:
+        msg = msg.replace(secret, "***")
     return msg[:500]
 
 

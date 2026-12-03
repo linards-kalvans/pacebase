@@ -1,8 +1,10 @@
-"""MCP contract tests for the 15 new planning tools.
+"""MCP contract tests for the planning and durable-athlete-state tools.
 
-Architecture: all 15 tools are registered in the existing
+Architecture: all tools are registered in the existing
 ``adapters/mcp/server.py`` via ``create_server(query_service, planning_service)``.
-Combined server exposes 23 tools (8 original reads + 15 planning).
+Combined server exposes 43 tools (8 original reads + 7 additive reads +
+15 legacy planning tools + 5 versioned typed-goal tools + 6
+durable-athlete-state tools + 2 versioned partial-feedback tools).
 
 Uses a purpose-built fake PlanningService (no production service imports)
 so the test file collects even when the service module is missing (red phase).
@@ -14,8 +16,8 @@ Approved model:
 - SubjectiveFeeling: timestamp, scores 1..5, optional note. Hard delete.
 
 Covers:
-- Combined 23 tool names (8 original + 15 new)
-- Each of the 15 tools exposes both inputSchema and outputSchema
+- Combined 43 tool names (8 original + 7 additive + 15 legacy planning + 5 typed goals + 6 profile + 2 partial feedback)
+- Each planning/profile tool exposes both inputSchema and outputSchema
 - Behavior-level success invocations for all 15 tools (create/update/delete/get/list)
 - Delete responses are exactly ``{"id": X, "deleted": True}``
 - List responses are exactly ``{"schema_version": "1.0", goals|plans|feelings: [...]}``
@@ -357,7 +359,50 @@ NEW_FIFTEEN = {
     "list_subjective_feelings",
 }
 
-COMBINED_23 = ORIGINAL_EIGHT | NEW_FIFTEEN
+NEW_QUALITY_THREE = {
+    "get_recovery_quality",
+    "get_data_quality",
+    "get_trail_race_evidence",
+}
+
+NEW_HISTORY_FOUR = {
+    "get_period_training_summary",
+    "get_rolling_training_summary",
+    "get_training_history",
+    "get_athlete_summary",
+}
+
+NEW_GOAL_V2_FIVE = {
+    "create_goal_v2",
+    "update_goal_v2",
+    "get_goal_v2",
+    "list_goals_v2",
+    "get_goal_progress",
+}
+
+NEW_COACHING_SIX = {
+    "get_athlete_profile",
+    "update_athlete_profile",
+    "set_training_constraint",
+    "list_training_constraints",
+    "update_training_constraint",
+    "archive_training_constraint",
+}
+
+NEW_PARTIAL_FEEDBACK_TWO = {
+    "record_subjective_feeling_v2",
+    "update_subjective_feeling_v2",
+}
+
+COMBINED_43 = (
+    ORIGINAL_EIGHT
+    | NEW_FIFTEEN
+    | NEW_QUALITY_THREE
+    | NEW_HISTORY_FOUR
+    | NEW_GOAL_V2_FIVE
+    | NEW_COACHING_SIX
+    | NEW_PARTIAL_FEEDBACK_TWO
+)
 
 
 # ---------------------------------------------------------------------------
@@ -396,26 +441,26 @@ async def _invoke_tool(server: Any, tool_name: str, **kwargs: Any) -> dict[str, 
 
 
 # ---------------------------------------------------------------------------
-# Combined 23-tool registration
+# Combined 36-tool registration
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_combined_server_registers_all_23_tools() -> None:
-    """Combined server registers all 23 tools: 8 original + 15 new."""
+async def test_combined_server_registers_all_43_tools() -> None:
+    """Combined server registers all 43 current tools."""
     server = _make_server()
     tools = await server.list_tools()
     names = {t.name for t in tools}
-    assert names == COMBINED_23, f"Expected {sorted(COMBINED_23)}, got {sorted(names)}"
+    assert names == COMBINED_43, f"Expected {sorted(COMBINED_43)}, got {sorted(names)}"
 
 
 @pytest.mark.asyncio
 async def test_each_new_tool_has_input_and_output_schema() -> None:
-    """Each of the 15 new tools must expose both inputSchema and outputSchema."""
+    """Each planning and profile tool must expose input and output schemas."""
     server = _make_server()
     tools = await server.list_tools()
     by_name = {t.name: t for t in tools}
-    for name in NEW_FIFTEEN:
+    for name in NEW_FIFTEEN | NEW_GOAL_V2_FIVE | NEW_COACHING_SIX | NEW_PARTIAL_FEEDBACK_TWO:
         tool = by_name.get(name)
         assert tool is not None, f"Tool {name} missing"
         assert tool.inputSchema is not None, f"Tool {name} has no inputSchema"
