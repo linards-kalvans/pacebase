@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, tzinfo
 from typing import Any
 
+from pacebase.analytics.goals import PROGRESS_AFTER_DEADLINE
 from pacebase.analytics.history import PeriodSummary
 from pacebase.domain.entities import (
     Activity,
@@ -39,8 +40,10 @@ SCOPES: tuple[str, ...] = (SCOPE_DAILY, SCOPE_WEEKLY, SCOPE_SEASON, SCOPE_RACE)
 
 MAX_RECENT_SESSIONS = 10
 MAX_RECENT_FEELINGS = 7
+MAX_RECENT_ACTIVITY_FEEDBACK = 5
 MAX_ACTIVE_GOALS = 20
 MAX_UPCOMING_RACES = 10
+MAX_GOAL_PROGRESS = 5
 MAX_CONSTRAINTS = 20
 MAX_TODAY_WORKOUTS = 10
 MAX_UPCOMING_KEY_SESSIONS = 5
@@ -103,6 +106,7 @@ def serialize_profile(profile: AthleteProfile) -> dict[str, Any]:
             }
             for window in profile.availability[:MAX_PROFILE_AVAILABILITY]
         ],
+        "availability_truncated": len(profile.availability) > MAX_PROFILE_AVAILABILITY,
         "strength_equipment": list(profile.strength_equipment),
         "coaching_preferences": {
             "conservative_progression": prefs.conservative_progression,
@@ -146,6 +150,101 @@ def serialize_recovery(recovery: Any) -> dict[str, Any]:
     }
 
 
+def _serialize_baseline_quality(baseline: Any) -> dict[str, Any]:
+    """Serialize a per-metric baseline interval and sufficiency."""
+    return {
+        "method": baseline.method,
+        "start_date": iso_date(baseline.start_date),
+        "end_date": iso_date(baseline.end_date),
+        "sample_count": baseline.sample_count,
+        "mean": baseline.mean,
+        "sufficient": baseline.sufficient,
+    }
+
+
+def _serialize_recovery_metric(metric: Any, *, include_type: bool = False) -> dict[str, Any]:
+    """Serialize one metric's observation and baseline for the context.
+
+    ``metric_type``/``type_known`` are HRV-only; an explicit compatible
+    ``reference`` is included only when the analytics produced one.
+    """
+    payload: dict[str, Any] = {
+        "value": metric.value,
+        "unit": metric.unit,
+        "observed_date": iso_date(metric.observed_date),
+        "age_days": metric.age_days,
+        "baseline": _serialize_baseline_quality(metric.baseline),
+        "deviation": metric.deviation,
+        "freshness": metric.freshness,
+        "reasons": list(metric.reasons),
+    }
+    if include_type:
+        payload["metric_type"] = metric.metric_type
+        payload["type_known"] = metric.type_known
+        reference = metric.reference
+        if reference is not None:
+            payload["reference"] = {
+                "source": reference.source,
+                "unit": reference.unit,
+                "measurement_type": reference.measurement_type,
+                "reference_kind": reference.reference_kind,
+                "lower_bound": reference.lower_bound,
+                "upper_bound": reference.upper_bound,
+                "effective_date": iso_date(reference.effective_date),
+                "status": reference.status,
+                "description": reference.description,
+            }
+    return payload
+
+
+def serialize_recovery_quality(result: Any) -> dict[str, Any]:
+    """Compact the versioned per-metric recovery-quality evidence."""
+    return {
+        "schema_version": result.schema_version,
+        "as_of": iso_date(result.as_of),
+        "method": result.method,
+        "hrv": _serialize_recovery_metric(result.hrv, include_type=True),
+        "resting_hr": _serialize_recovery_metric(result.resting_hr),
+        "sleep": _serialize_recovery_metric(result.sleep),
+    }
+
+
+def serialize_data_quality(result: Any) -> dict[str, Any]:
+    """Compact as-of observations plus current sync status.
+
+    Full attempt metadata and coverage intervals stay in ``get_data_quality``;
+    the context only needs freshness, missingness and sync sufficiency.
+    """
+    observations: dict[str, Any] = {}
+    for name, observation in result.observations.items():
+        item: dict[str, Any] = {
+            "freshness": observation.freshness,
+            "age_days": observation.age_days,
+            "last_observed_date": iso_date(observation.last_observed_date),
+            "observed_record_count": observation.observed_record_count,
+            "warnings": list(observation.warnings),
+        }
+        if observation.dataset == "wellness":
+            item["covered_days"] = observation.covered_days
+            item["observed_days_within_coverage"] = observation.observed_days_within_coverage
+            item["gap_days"] = observation.gap_days
+        observations[name] = item
+    operational = {
+        name: {
+            "status": quality.status,
+            "covered_through": iso_date(quality.covered_through),
+        }
+        for name, quality in result.operational.items()
+    }
+    return {
+        "schema_version": result.schema_version,
+        "as_of": iso_date(result.as_of),
+        "observations": observations,
+        "operational": operational,
+        "operational_metadata_is_current": result.operational_metadata_is_current,
+    }
+
+
 def serialize_feeling(feeling: SubjectiveFeeling) -> dict[str, Any]:
     return {
         "id": feeling.id,
@@ -159,6 +258,32 @@ def serialize_feeling(feeling: SubjectiveFeeling) -> dict[str, Any]:
     }
 
 
+def serialize_activity_feedback(view: Any) -> dict[str, Any]:
+    """Serialize one activity-linked feedback record without raw streams.
+
+    ``provider_perceived_effort`` is the stored provider value, reported
+    separately from the locally authored ``session_rpe``; nothing is invented.
+    """
+    feedback = view.feedback
+    return {
+        "id": feedback.id,
+        "activity_source": feedback.activity_source,
+        "external_activity_id": feedback.external_activity_id,
+        "planned_workout_id": feedback.planned_workout_id,
+        "is_untracked": feedback.is_untracked,
+        "session_rpe": feedback.session_rpe,
+        "perceived_difficulty": feedback.perceived_difficulty,
+        "enjoyment": feedback.enjoyment,
+        "discomfort_notes": feedback.discomfort_notes,
+        "notes": feedback.notes,
+        "created_at": _iso_datetime(feedback.created_at),
+        "updated_at": _iso_datetime(feedback.updated_at),
+        "recorded_activity_found": view.recorded_activity_found,
+        "planned_workout_found": view.planned_workout_found,
+        "provider_perceived_effort": view.provider_perceived_effort,
+    }
+
+
 def serialize_goal(goal: Goal, *, as_of: date) -> dict[str, Any]:
     days_until = (goal.target_date - as_of).days if goal.target_date is not None else None
     return {
@@ -167,7 +292,9 @@ def serialize_goal(goal: Goal, *, as_of: date) -> dict[str, Any]:
         "goal_type": goal.goal_type,
         "status": goal.status,
         "priority": goal.priority,
+        "applicability": goal_applicability(goal, as_of=as_of),
         "target_date": iso_date(goal.target_date),
+        "effective_start": iso_date(goal.effective_start),
         "days_until_target": days_until,
         "distance_m": goal.distance_m,
         "ascent_m": goal.ascent_m,
@@ -184,25 +311,86 @@ def serialize_goal(goal: Goal, *, as_of: date) -> dict[str, Any]:
     }
 
 
+def _serialize_goal_coverage(coverage: Any) -> dict[str, Any]:
+    return {
+        "status": coverage.status,
+        "covered_days": coverage.covered_days,
+        "total_days": coverage.total_days,
+    }
+
+
+def _serialize_progress_detail(result: Any) -> dict[str, Any]:
+    """Serialize progress-specific fields, including coverage/missingness."""
+    return {
+        "progress_status": result.progress_status,
+        "target_comparison": result.target_comparison,
+        "period_start": iso_date(result.period_start),
+        "period_end": iso_date(result.period_end),
+        "period_is_open": result.period_is_open,
+        "total_days": result.total_days,
+        "elapsed_days": result.elapsed_days,
+        "remaining_days": result.remaining_days,
+        "is_period_complete": result.is_period_complete,
+        "actual": result.actual,
+        "actual_unit": result.actual_unit,
+        "coverage": _serialize_goal_coverage(result.coverage),
+        "target_met": result.target_met,
+        "reasons": list(result.reasons),
+    }
+
+
 def serialize_goal_progress(result: Any) -> dict[str, Any]:
     """Serialize deterministic goal progress evidence, never a verdict claim."""
     return {
         "goal_id": result.goal_id,
         "event": result.event,
         "goal_type": result.goal_type,
-        "progress_status": result.progress_status,
-        "target_comparison": result.target_comparison,
         "target_date": iso_date(result.target_date),
         "days_until_target": result.days_until_target,
-        "period_start": iso_date(result.period_start),
-        "period_end": iso_date(result.period_end),
-        "period_is_open": result.period_is_open,
-        "elapsed_days": result.elapsed_days,
-        "remaining_days": result.remaining_days,
-        "actual": result.actual,
-        "actual_unit": result.actual_unit,
-        "target_met": result.target_met,
-        "reasons": list(result.reasons),
+        **_serialize_progress_detail(result),
+    }
+
+
+def _goal_applicability(goal: Goal, progress: Any | None, *, as_of: date) -> str:
+    """Classify a measurable goal as future, current or expired."""
+    if goal.effective_start is not None and goal.effective_start > as_of:
+        return "future"
+    if goal.target_date is not None and goal.target_date < as_of:
+        return "expired"
+    if progress is not None and progress.progress_status == PROGRESS_AFTER_DEADLINE:
+        return "expired"
+    return "current"
+
+
+def goal_applicability(goal: Goal, *, as_of: date) -> str:
+    """Metadata-only classification usable before progress is fetched."""
+    return _goal_applicability(goal, None, as_of=as_of)
+
+
+@dataclass(frozen=True, kw_only=True)
+class GoalProgressEntry:
+    """A measurable goal paired with its fetched as-of progress evidence."""
+
+    goal: Goal
+    progress: Any
+
+
+def serialize_goal_progress_entry(entry: GoalProgressEntry, *, as_of: date) -> dict[str, Any]:
+    """Serialize one bounded measurable-goal progress entry."""
+    goal = entry.goal
+    return {
+        "goal_id": goal.id,
+        "event": goal.event,
+        "goal_type": goal.goal_type,
+        "metric": goal.metric,
+        "unit": goal.unit,
+        "period": goal.period,
+        "target_min": goal.target_min,
+        "target_max": goal.target_max,
+        "effective_start": iso_date(goal.effective_start),
+        "target_date": iso_date(goal.target_date),
+        "applicability": _goal_applicability(goal, entry.progress, as_of=as_of),
+        "progress": _serialize_progress_detail(entry.progress),
     }
 
 
@@ -274,6 +462,7 @@ def serialize_week(week: PlanWeek, *, include_workouts: bool) -> dict[str, Any]:
             serialize_workout(workout) for workout in week.workouts[:MAX_WEEK_WORKOUTS]
         ]
         payload["workout_count"] = len(week.workouts)
+        payload["workouts_truncated"] = len(week.workouts) > MAX_WEEK_WORKOUTS
     return payload
 
 
@@ -380,6 +569,7 @@ def serialize_athlete_summary(result: Any) -> dict[str, Any]:
                 "end_date": iso_date(window.end_date),
                 "coverage_status": window.coverage_status,
                 "qualified": window.qualified,
+                "reason": window.reason,
                 "longest_distance_m": window.longest_distance_m,
                 "longest_duration_s": window.longest_duration_s,
                 "longest_elevation_gain_m": window.longest_elevation_gain_m,
@@ -401,6 +591,7 @@ def serialize_adherence(payload: dict[str, Any]) -> dict[str, Any]:
         "provider_coverage": payload["provider_coverage"],
         "by_category": payload["by_category"],
         "weeks": payload["weeks"][:MAX_ADHERENCE_WEEKS],
+        "weeks_truncated": len(payload["weeks"]) > MAX_ADHERENCE_WEEKS,
         "warnings": payload["warnings"],
     }
 
@@ -416,7 +607,10 @@ class CoachingContextSections:
     athlete: AthleteProfile | None = None
     constraints: Sequence[TrainingConstraint] = ()
     recovery: Any | None = None
+    recovery_quality: Any | None = None
+    data_quality: Any | None = None
     feelings: Sequence[SubjectiveFeeling] = ()
+    activity_feedback: Sequence[Any] = ()
     rolling_windows: Sequence[PeriodSummary] = ()
     calendar_week: PeriodSummary | None = None
     recent_sessions: Sequence[Activity] = ()
@@ -424,6 +618,8 @@ class CoachingContextSections:
     athlete_summary: Any | None = None
     active_goals: Sequence[Goal] = ()
     upcoming_races: Sequence[Goal] = ()
+    goal_progress: Sequence[GoalProgressEntry] = ()
+    goal_progress_truncated: bool = False
     selected_goal: Goal | None = None
     selected_goal_progress: Any | None = None
     plan: TrainingPlan | None = None
@@ -483,6 +679,15 @@ def _goals_section(*, sections: CoachingContextSections, as_of: date, scope: str
         ],
         "upcoming_races_truncated": len(sections.upcoming_races) > MAX_UPCOMING_RACES,
     }
+    if scope in {SCOPE_DAILY, SCOPE_WEEKLY}:
+        entries = list(sections.goal_progress)
+        goals["progress"] = [
+            serialize_goal_progress_entry(entry, as_of=as_of)
+            for entry in entries[:MAX_GOAL_PROGRESS]
+        ]
+        goals["progress_truncated"] = (
+            sections.goal_progress_truncated or len(entries) > MAX_GOAL_PROGRESS
+        )
     if sections.selected_goal is not None:
         goals["selected"] = serialize_goal(sections.selected_goal, as_of=as_of)
     return goals
@@ -627,6 +832,16 @@ def build_coaching_context(
         "recovery": (
             serialize_recovery(sections.recovery) if sections.recovery is not None else None
         ),
+        "recovery_quality": (
+            serialize_recovery_quality(sections.recovery_quality)
+            if sections.recovery_quality is not None
+            else None
+        ),
+        "data_quality": (
+            serialize_data_quality(sections.data_quality)
+            if sections.data_quality is not None
+            else None
+        ),
         "subjective_feedback": {
             "latest": (serialize_feeling(sections.feelings[0]) if sections.feelings else None),
             "recent": [
@@ -634,6 +849,13 @@ def build_coaching_context(
                 for feeling in _bounded(sections.feelings, MAX_RECENT_FEELINGS)
             ],
             "recent_truncated": len(sections.feelings) > MAX_RECENT_FEELINGS,
+        },
+        "activity_feedback": {
+            "recent": [
+                serialize_activity_feedback(view)
+                for view in _bounded(sections.activity_feedback, MAX_RECENT_ACTIVITY_FEEDBACK)
+            ],
+            "recent_truncated": (len(sections.activity_feedback) > MAX_RECENT_ACTIVITY_FEEDBACK),
         },
         "training": _training_section(sections=sections, scope=scope, tz=tz),
         "goals": _goals_section(sections=sections, as_of=as_of, scope=scope),

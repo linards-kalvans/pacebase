@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from functools import wraps
+from typing import Any, cast
 
 import aiosqlite
 
@@ -471,21 +473,93 @@ def _row_to_training_constraint(row: aiosqlite.Row) -> TrainingConstraint:
     )
 
 
+class _ReentrantLock:
+    """An asyncio lock that the owning task can re-enter.
+
+    SQLite permits one transaction per connection. Writes hold the lock for
+    their whole transaction; reads take the same lock so they never observe a
+    writer's uncommitted rows. A write method that calls a read method
+    (``get_plan`` while still inside its own transaction) re-enters instead of
+    deadlocking.
+    """
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._owner: asyncio.Task[Any] | None = None
+        self._depth = 0
+
+    async def __aenter__(self) -> None:
+        task = asyncio.current_task()
+        if task is not None and self._owner is task:
+            self._depth += 1
+            return
+        await self._lock.acquire()
+        self._owner = task
+        self._depth = 1
+
+    async def __aexit__(self, *exc: object) -> None:
+        self._depth -= 1
+        if self._depth == 0:
+            self._owner = None
+            self._lock.release()
+
+
+def _serialized_write[F: Callable[..., Awaitable[Any]]](method: F) -> F:
+    """Serialize a write that owns its own transaction on the shared connection.
+
+    Every repository operation shares one ``aiosqlite`` connection, and SQLite
+    allows only one transaction per connection. Holding the connection-level
+    lock for the whole method prevents a second writer from starting a
+    transaction inside the first one or committing its uncommitted rows.
+    """
+
+    @wraps(method)
+    async def wrapper(self: SQLiteRepository, *args: Any, **kwargs: Any) -> Any:
+        async with self._db_lock:
+            return await method(self, *args, **kwargs)
+
+    return cast(F, wrapper)
+
+
+def _transactional_write[F: Callable[..., Awaitable[Any]]](method: F) -> F:
+    """Serialize a write and wrap it in one explicit rollback-safe transaction."""
+
+    @wraps(method)
+    async def wrapper(self: SQLiteRepository, *args: Any, **kwargs: Any) -> Any:
+        async with self._write_transaction():
+            return await method(self, *args, **kwargs)
+
+    return cast(F, wrapper)
+
+
+def _serialized_read[F: Callable[..., Awaitable[Any]]](method: F) -> F:
+    """Run a read only while no writer's transaction is open on the connection."""
+
+    @wraps(method)
+    async def wrapper(self: SQLiteRepository, *args: Any, **kwargs: Any) -> Any:
+        async with self._db_lock:
+            return await method(self, *args, **kwargs)
+
+    return cast(F, wrapper)
+
+
 class SQLiteRepository:
     """Async SQLite-backed repository implementing all reader and writer protocols."""
 
     def __init__(self, db: aiosqlite.Connection) -> None:
         self._db = db
         self._db.row_factory = aiosqlite.Row
-        # SQLite allows one write transaction per connection. Serialize
-        # revision applies so concurrent writers wait instead of colliding on
-        # "cannot start a transaction within a transaction".
-        self._revision_write_lock = asyncio.Lock()
+        # SQLite allows one transaction per connection. All reads and writes
+        # serialize on this lock so concurrent services sharing the CLI
+        # connection cannot interleave BEGIN/COMMIT, commit another write's
+        # uncommitted rows, or read a partially applied write.
+        self._db_lock = _ReentrantLock()
 
     # ------------------------------------------------------------------
     # Read methods
     # ------------------------------------------------------------------
 
+    @_serialized_read
     async def get_activity(self, external_id: str) -> Activity | None:
         cursor = await self._db.execute(
             "SELECT * FROM activities WHERE external_id = ? ORDER BY id LIMIT 1",
@@ -496,6 +570,7 @@ class SQLiteRepository:
             return None
         return _row_to_activity(row)
 
+    @_serialized_read
     async def get_activity_by_id(self, activity_id: int) -> Activity | None:
         cursor = await self._db.execute("SELECT * FROM activities WHERE id = ?", (activity_id,))
         row = await cursor.fetchone()
@@ -503,6 +578,7 @@ class SQLiteRepository:
             return None
         return _row_to_activity(row)
 
+    @_serialized_read
     async def get_activity_by_source(self, source: str, external_id: str) -> Activity | None:
         """Return one activity by its stable provider identity."""
         cursor = await self._db.execute(
@@ -514,6 +590,7 @@ class SQLiteRepository:
             return None
         return _row_to_activity(row)
 
+    @_serialized_read
     async def list_range(self, start: datetime, end: datetime) -> Sequence[Activity]:
         cursor = await self._db.execute(
             "SELECT * FROM activities WHERE start_time >= ? AND start_time <= ? "
@@ -523,6 +600,7 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_activity(r) for r in rows]
 
+    @_serialized_read
     async def list_range_bounded(
         self,
         start: datetime,
@@ -547,6 +625,7 @@ class SQLiteRepository:
         truncated = len(rows) > limit
         return ([_row_to_activity(r) for r in rows[:limit]], truncated)
 
+    @_serialized_read
     async def list_recent(self, since: datetime, sport: str | None = None) -> Sequence[Activity]:
         if sport is None:
             cursor = await self._db.execute(
@@ -562,11 +641,13 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_activity(r) for r in rows]
 
+    @_serialized_read
     async def activity_count(self) -> int:
         cursor = await self._db.execute("SELECT COUNT(*) FROM activities")
         row = await cursor.fetchone()
         return int(row[0]) if row else 0
 
+    @_serialized_read
     async def latest_activity_start_time(self, *, on_or_before: datetime) -> datetime | None:
         cursor = await self._db.execute(
             "SELECT start_time FROM activities WHERE start_time <= ? "
@@ -578,6 +659,7 @@ class SQLiteRepository:
             return None
         return datetime.fromisoformat(row["start_time"])
 
+    @_serialized_read
     async def stream_count(self, activity_id: int) -> int:
         cursor = await self._db.execute(
             "SELECT COUNT(*) FROM activity_streams WHERE activity_id = ?",
@@ -586,6 +668,7 @@ class SQLiteRepository:
         row = await cursor.fetchone()
         return int(row[0]) if row else 0
 
+    @_serialized_read
     async def get_streams(self, activity_id: int) -> list[ActivityStream]:
         cursor = await self._db.execute(
             "SELECT * FROM activity_streams WHERE activity_id = ? ORDER BY id",
@@ -594,6 +677,7 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_stream(r) for r in rows]
 
+    @_serialized_read
     async def get_wellness(self, day: date) -> DailyWellness | None:
         cursor = await self._db.execute(
             "SELECT * FROM daily_wellness WHERE date = ?", (day.isoformat(),)
@@ -603,6 +687,7 @@ class SQLiteRepository:
             return None
         return _row_to_wellness(row)
 
+    @_serialized_read
     async def list_wellness_range(self, start: date, end: date) -> Sequence[DailyWellness]:
         cursor = await self._db.execute(
             "SELECT * FROM daily_wellness WHERE date >= ? AND date <= ? ORDER BY date DESC",
@@ -611,6 +696,7 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_wellness(r) for r in rows]
 
+    @_serialized_read
     async def list_wellness_recent(self, since: date) -> Sequence[DailyWellness]:
         cursor = await self._db.execute(
             "SELECT * FROM daily_wellness WHERE date >= ? ORDER BY date DESC",
@@ -619,11 +705,13 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_wellness(r) for r in rows]
 
+    @_serialized_read
     async def wellness_count(self) -> int:
         cursor = await self._db.execute("SELECT COUNT(*) FROM daily_wellness")
         row = await cursor.fetchone()
         return int(row[0]) if row else 0
 
+    @_serialized_read
     async def latest_wellness_date(self, *, on_or_before: date) -> date | None:
         cursor = await self._db.execute(
             "SELECT date FROM daily_wellness WHERE date <= ? ORDER BY date DESC LIMIT 1",
@@ -634,6 +722,7 @@ class SQLiteRepository:
             return None
         return date.fromisoformat(row["date"])
 
+    @_serialized_read
     async def get_cursor(self, dataset: str) -> SyncCursor | None:
         cursor = await self._db.execute("SELECT * FROM sync_cursors WHERE dataset = ?", (dataset,))
         row = await cursor.fetchone()
@@ -641,10 +730,12 @@ class SQLiteRepository:
             return None
         return _row_to_cursor(row)
 
+    @_serialized_read
     async def cursor_value(self, dataset: str) -> str | None:
         cur = await self.get_cursor(dataset)
         return cur.last_cursor_value if cur else None
 
+    @_serialized_read
     async def get_sync_run(self, run_id: int) -> SyncRun | None:
         cursor = await self._db.execute("SELECT * FROM sync_runs WHERE id = ?", (run_id,))
         row = await cursor.fetchone()
@@ -652,6 +743,7 @@ class SQLiteRepository:
             return None
         return _row_to_sync_run(row)
 
+    @_serialized_read
     async def latest_terminal_completed_at(self) -> datetime | None:
         """Return the most recent terminal (succeeded/partial-failure) completion.
 
@@ -673,6 +765,7 @@ class SQLiteRepository:
             return None
         return datetime.fromisoformat(raw)
 
+    @_serialized_read
     async def latest_dataset_attempt(
         self, dataset: str, *, request_kind: str | None = None
     ) -> DatasetSyncAttempt | None:
@@ -688,6 +781,7 @@ class SQLiteRepository:
             return None
         return _row_to_dataset_attempt(row)
 
+    @_serialized_read
     async def latest_clean_dataset_attempt(
         self, dataset: str, *, request_kind: str | None = None
     ) -> DatasetSyncAttempt | None:
@@ -706,6 +800,7 @@ class SQLiteRepository:
             return None
         return _row_to_dataset_attempt(row)
 
+    @_serialized_read
     async def list_clean_coverage(self, dataset: str) -> Sequence[DatasetCoverage]:
         cursor = await self._db.execute(
             "SELECT requested_start, requested_end FROM dataset_sync_attempts "
@@ -727,6 +822,7 @@ class SQLiteRepository:
                 merged.append((start, end))
         return [DatasetCoverage(dataset=dataset, start=start, end=end) for start, end in merged]
 
+    @_serialized_read
     async def raw_payload_count(self, entity_type: str, entity_external_id: str) -> int:
         cursor = await self._db.execute(
             "SELECT COUNT(*) FROM raw_payloads WHERE entity_type = ? AND entity_external_id = ?",
@@ -739,17 +835,50 @@ class SQLiteRepository:
     # Write methods
     # ------------------------------------------------------------------
 
+    @asynccontextmanager
+    async def _write_transaction_locked(self) -> AsyncIterator[None]:
+        """Run one transaction while the caller already holds the write lock."""
+        await self._begin_write()
+        try:
+            yield
+            await self._db.commit()
+        except BaseException:
+            await self._db.rollback()
+            raise
+
+    async def _begin_write(self) -> None:
+        """Start a write transaction, rolling back if ``BEGIN`` is interrupted.
+
+        The ``BEGIN`` is awaited before the caller's transaction ``try`` block.
+        Cancellation can be delivered after SQLite has started the transaction
+        but before the await returns, so an unguarded ``BEGIN`` can leave the
+        shared connection poisoned. The connection lock is held here, so this
+        rollback can only belong to this write, never another writer's.
+        """
+        try:
+            await self._db.execute("BEGIN IMMEDIATE")
+        except BaseException:
+            await self._db.rollback()
+            raise
+
+    @asynccontextmanager
+    async def _write_transaction(self) -> AsyncIterator[None]:
+        """Serialize a write and own exactly one transaction on the connection."""
+        async with self._db_lock, self._write_transaction_locked():
+            yield
+
+    @_transactional_write
     async def start_sync_run(self) -> SyncRun:
         now = datetime.now().astimezone()
         cursor = await self._db.execute(
             "INSERT INTO sync_runs (started_at, status) VALUES (?, ?)",
             (_iso(now), "started"),
         )
-        await self._db.commit()
         run_id = cursor.lastrowid
         assert run_id is not None
         return SyncRun(id=run_id, started_at=now, status="started")
 
+    @_transactional_write
     async def finish_sync_run(
         self, run_id: int, status: str, error_summary: str | None = None
     ) -> None:
@@ -758,8 +887,8 @@ class SQLiteRepository:
             "UPDATE sync_runs SET completed_at = ?, status = ?, error_summary = ? WHERE id = ?",
             (_iso(now), status, error_summary, run_id),
         )
-        await self._db.commit()
 
+    @_transactional_write
     async def set_cursor(self, dataset: str, value: str, synced_at: datetime | None = None) -> None:
         ts = _iso(synced_at) if synced_at is not None else _iso(datetime.now().astimezone())
         await self._db.execute(
@@ -770,8 +899,8 @@ class SQLiteRepository:
             "last_synced_at = excluded.last_synced_at",
             (dataset, value, ts),
         )
-        await self._db.commit()
 
+    @_transactional_write
     async def start_dataset_attempt(
         self,
         *,
@@ -800,7 +929,6 @@ class SQLiteRepository:
                 _iso(attempt.attempted_at),
             ),
         )
-        await self._db.commit()
         assert cursor.lastrowid is not None
         return DatasetSyncAttempt(
             id=cursor.lastrowid,
@@ -811,6 +939,7 @@ class SQLiteRepository:
             attempted_at=attempt.attempted_at,
         )
 
+    @_transactional_write
     async def finish_dataset_attempt(
         self,
         attempt_id: int,
@@ -825,8 +954,8 @@ class SQLiteRepository:
             "SET completed_at = ?, outcome = ?, error_reason = ? WHERE id = ?",
             (_iso(now), outcome, error_reason, attempt_id),
         )
-        await self._db.commit()
 
+    @_serialized_write
     async def persist_page(
         self,
         *,
@@ -837,7 +966,7 @@ class SQLiteRepository:
         cursor: SyncCursor | None,
     ) -> None:
         """Atomically persist a page: raw, projections, streams, cursor."""
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             for raw in raw_payloads:
                 await self._db.execute(
@@ -905,7 +1034,7 @@ class SQLiteRepository:
                 )
 
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -1052,6 +1181,7 @@ class SQLiteRepository:
             )
         return normalized, True
 
+    @_serialized_write
     async def apply_migrations(self) -> None:
         """Apply pending schema migrations. Convenience for the CLI."""
         from pacebase.adapters.sqlite.database import run_migrations
@@ -1062,6 +1192,7 @@ class SQLiteRepository:
     # Planning — goals, plans, feelings
     # ------------------------------------------------------------------
 
+    @_transactional_write
     async def save_goal(self, goal: Goal) -> Goal:
         """Persist a goal, assigning ``id`` on first save."""
         now = goal.created_at or datetime.now(tz=UTC)
@@ -1105,7 +1236,6 @@ class SQLiteRepository:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 values,
             )
-            await self._db.commit()
             assert cursor.lastrowid is not None
             return Goal(
                 id=cursor.lastrowid,
@@ -1170,9 +1300,9 @@ class SQLiteRepository:
                 goal.id,
             ),
         )
-        await self._db.commit()
         return goal
 
+    @_serialized_read
     async def get_goal(self, goal_id: int) -> Goal | None:
         cursor = await self._db.execute("SELECT * FROM goals WHERE id = ?", (goal_id,))
         row = await cursor.fetchone()
@@ -1180,6 +1310,7 @@ class SQLiteRepository:
             return None
         return _row_to_goal(row)
 
+    @_serialized_read
     async def list_goals(
         self,
         *,
@@ -1205,6 +1336,37 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_goal(r) for r in rows]
 
+    @_serialized_read
+    async def list_upcoming_race_goals(
+        self,
+        *,
+        as_of: date,
+        limit: int,
+        offset: int = 0,
+    ) -> list[Goal]:
+        """Return active race goals on or after ``as_of`` in date order.
+
+        Results are ordered by ``(target_date, id)`` so the first page holds
+        the soonest races regardless of insertion order, instead of scanning
+        the ID-ordered mixed goal list. The requested ``limit`` is applied
+        as-is, so callers pass ``limit + 1`` when they need a truncation
+        indicator. ``offset`` paginates the same stable ordering.
+        """
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValueError(f"limit must be a positive integer, got {limit!r}")
+        if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+            raise ValueError(f"offset must be a non-negative integer, got {offset!r}")
+        cursor = await self._db.execute(
+            "SELECT * FROM goals WHERE deleted_at IS NULL "
+            "AND status = 'active' AND goal_type = 'race' "
+            "AND target_date IS NOT NULL AND target_date >= ? "
+            "ORDER BY target_date, id LIMIT ? OFFSET ?",
+            (as_of.isoformat(), int(limit), int(offset)),
+        )
+        rows = await cursor.fetchall()
+        return [_row_to_goal(r) for r in rows]
+
+    @_transactional_write
     async def soft_delete_goal(self, goal_id: int) -> None:
         """Mark a goal as soft-deleted. Historic plan links remain."""
         now = _iso(datetime.now(tz=UTC))
@@ -1212,8 +1374,8 @@ class SQLiteRepository:
             "UPDATE goals SET deleted_at = ?, updated_at = ? WHERE id = ?",
             (now, now, goal_id),
         )
-        await self._db.commit()
 
+    @_serialized_read
     async def goal_is_deleted(self, goal_id: int) -> bool:
         cursor = await self._db.execute("SELECT deleted_at FROM goals WHERE id = ?", (goal_id,))
         row = await cursor.fetchone()
@@ -1221,6 +1383,7 @@ class SQLiteRepository:
             return False
         return row["deleted_at"] is not None
 
+    @_serialized_write
     async def save_plan(
         self,
         plan: TrainingPlan,
@@ -1238,7 +1401,7 @@ class SQLiteRepository:
         now = datetime.now(tz=UTC)
         created_at = plan.created_at or now
         updated_at = plan.updated_at or now
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             if plan.id is None:
                 if expected_version is not None:
@@ -1332,7 +1495,7 @@ class SQLiteRepository:
                 )
 
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -1340,6 +1503,7 @@ class SQLiteRepository:
         assert saved is not None
         return saved
 
+    @_serialized_read
     async def get_plan(self, plan_id: int) -> TrainingPlan | None:
         cursor = await self._db.execute("SELECT * FROM plans WHERE id = ?", (plan_id,))
         row = await cursor.fetchone()
@@ -1350,6 +1514,7 @@ class SQLiteRepository:
         blocks = await self._fetch_plan_blocks(plan_id)
         return _row_to_plan(row, weeks=weeks, goal_ids=goal_ids, blocks=blocks)
 
+    @_serialized_read
     async def list_plans(
         self,
         *,
@@ -1377,6 +1542,7 @@ class SQLiteRepository:
             plans.append(_row_to_plan(row, weeks=weeks, goal_ids=goal_ids, blocks=blocks))
         return plans
 
+    @_serialized_write
     async def delete_plan(
         self,
         plan_id: int,
@@ -1390,7 +1556,7 @@ class SQLiteRepository:
         status are re-read inside the delete transaction so a concurrent v2
         update or lifecycle change cannot be silently erased.
         """
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             cursor = await self._db.execute(
                 "SELECT structure_version, version, status, audited FROM plans WHERE id = ?",
@@ -1427,7 +1593,7 @@ class SQLiteRepository:
             if delete_cursor.rowcount == 0:
                 raise ConflictError(f"plan id={plan_id} changed during the legacy delete")
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -1463,13 +1629,14 @@ class SQLiteRepository:
     # Versioned v2 plan structure and lifecycle
     # ------------------------------------------------------------------
 
+    @_serialized_write
     async def create_plan_v2(self, plan: TrainingPlan) -> TrainingPlan:
         """Create a v2 plan with blocks, weeks, objectives and workouts atomically."""
         now = datetime.now(tz=UTC)
         created_at = plan.created_at or now
         updated_at = plan.updated_at or now
         status = plan.status or "draft"
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             cursor = await self._db.execute(
                 "INSERT INTO plans "
@@ -1545,7 +1712,7 @@ class SQLiteRepository:
                 ),
             )
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -1732,6 +1899,7 @@ class SQLiteRepository:
                 (plan_id, int(goal_id)),
             )
 
+    @_serialized_write
     async def update_plan_v2(
         self,
         plan: TrainingPlan,
@@ -1748,7 +1916,7 @@ class SQLiteRepository:
         plan_id = int(plan.id)
         now = datetime.now(tz=UTC)
         updated_at = plan.updated_at or now
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             guard = await self._db.execute("SELECT audited FROM plans WHERE id = ?", (plan_id,))
             guard_row = await guard.fetchone()
@@ -1761,7 +1929,7 @@ class SQLiteRepository:
                 plan, expected_version=expected_version, updated_at=updated_at
             )
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -1769,6 +1937,7 @@ class SQLiteRepository:
         assert saved is not None
         return saved
 
+    @_serialized_write
     async def apply_plan_revision(
         self,
         plan: TrainingPlan,
@@ -1790,18 +1959,17 @@ class SQLiteRepository:
         fail as a normal stale/conflict error instead of a raw operational
         error.
         """
-        async with self._revision_write_lock:
-            return await self._apply_plan_revision_locked(
-                plan,
-                expected_version=expected_version,
-                reason=reason,
-                actor=actor,
-                source=source,
-                idempotency_key=idempotency_key,
-                request_fingerprint=request_fingerprint,
-                changes=changes,
-                warnings=warnings,
-            )
+        return await self._apply_plan_revision_locked(
+            plan,
+            expected_version=expected_version,
+            reason=reason,
+            actor=actor,
+            source=source,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
+            changes=changes,
+            warnings=warnings,
+        )
 
     async def _apply_plan_revision_locked(
         self,
@@ -1827,7 +1995,7 @@ class SQLiteRepository:
         plan_id = int(plan.id)
         now = datetime.now(tz=UTC)
         updated_at = now
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             if idempotency_key is not None:
                 existing_cursor = await self._db.execute(
@@ -1896,7 +2064,7 @@ class SQLiteRepository:
         except sqlite3.IntegrityError as exc:
             await self._db.rollback()
             raise ConflictError("plan revision conflicts with existing data") from exc
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -1907,6 +2075,7 @@ class SQLiteRepository:
         assert revision_row is not None
         return _row_to_plan_revision(revision_row, include_snapshot=True)
 
+    @_serialized_read
     async def get_plan_revision(self, plan_id: int, revision: int) -> PlanRevision | None:
         cursor = await self._db.execute(
             "SELECT * FROM plan_revisions WHERE plan_id = ? AND revision = ?",
@@ -1917,6 +2086,7 @@ class SQLiteRepository:
             return None
         return _row_to_plan_revision(row, include_snapshot=True)
 
+    @_serialized_read
     async def get_plan_revision_by_idempotency_key(
         self, plan_id: int, idempotency_key: str
     ) -> PlanRevision | None:
@@ -1929,6 +2099,7 @@ class SQLiteRepository:
             return None
         return _row_to_plan_revision(row, include_snapshot=True)
 
+    @_serialized_read
     async def list_plan_revisions(
         self,
         plan_id: int,
@@ -1988,6 +2159,7 @@ class SQLiteRepository:
             ),
         )
 
+    @_serialized_write
     async def set_plan_status(
         self,
         plan_id: int,
@@ -1998,7 +2170,7 @@ class SQLiteRepository:
     ) -> TrainingPlan:
         """Atomically change lifecycle status and audit audited plans."""
         now = datetime.now(tz=UTC)
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             cursor = await self._db.execute(
                 "SELECT version, status FROM plans WHERE id = ?", (plan_id,)
@@ -2054,7 +2226,7 @@ class SQLiteRepository:
                 now=now,
             )
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -2062,6 +2234,7 @@ class SQLiteRepository:
         assert saved is not None
         return saved
 
+    @_serialized_read
     async def get_active_plan(self) -> TrainingPlan | None:
         cursor = await self._db.execute("SELECT * FROM plans WHERE status = 'active' LIMIT 1")
         row = await cursor.fetchone()
@@ -2073,6 +2246,7 @@ class SQLiteRepository:
         blocks = await self._fetch_plan_blocks(plan_id)
         return _row_to_plan(row, weeks=weeks, goal_ids=goal_ids, blocks=blocks)
 
+    @_serialized_read
     async def list_planned_workouts(
         self,
         *,
@@ -2122,6 +2296,7 @@ class SQLiteRepository:
             )
         return workouts
 
+    @_serialized_read
     async def get_planned_workout(self, workout_id: int) -> PlannedWorkout | None:
         """Return one planned workout with its parent plan and week metadata."""
         cursor = await self._db.execute(
@@ -2140,6 +2315,7 @@ class SQLiteRepository:
             week_start=_parse_iso_date(row["week_start"]),
         )
 
+    @_serialized_read
     async def find_workout_for_activity(
         self, activity_source: str, external_activity_id: str
     ) -> PlannedWorkout | None:
@@ -2160,6 +2336,7 @@ class SQLiteRepository:
             week_start=_parse_iso_date(row["week_start"]),
         )
 
+    @_serialized_read
     async def find_workouts_for_activities(
         self, identities: Sequence[tuple[str, str]]
     ) -> dict[tuple[str, str], PlannedWorkout]:
@@ -2416,6 +2593,7 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_training_block(row) for row in rows]
 
+    @_serialized_write
     async def set_plan_goal_links(self, plan_id: int, goal_ids: Sequence[int]) -> None:
         """Replace the goal links for a plan. Failed inserts roll back.
 
@@ -2425,7 +2603,7 @@ class SQLiteRepository:
         guard is re-read inside the write transaction so a concurrent audit
         cannot race a direct link replacement.
         """
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             cursor = await self._db.execute("SELECT audited FROM plans WHERE id = ?", (plan_id,))
             plan_row = await cursor.fetchone()
@@ -2452,10 +2630,11 @@ class SQLiteRepository:
                     (plan_id, int(goal_id)),
                 )
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
+    @_serialized_read
     async def get_plan_goal_links(self, plan_id: int) -> list[int]:
         cursor = await self._db.execute(
             "SELECT goal_id FROM plan_goal_links WHERE plan_id = ? ORDER BY goal_id",
@@ -2488,6 +2667,7 @@ class SQLiteRepository:
             weeks.append(_row_to_plan_week(wrow, targets=targets, workouts=workouts))
         return weeks
 
+    @_serialized_write
     async def save_feeling(
         self,
         feeling: SubjectiveFeeling,
@@ -2514,40 +2694,39 @@ class SQLiteRepository:
             )
         now = feeling.created_at or datetime.now(tz=UTC)
         updated_at = feeling.updated_at or now
-        if feeling.id is None:
-            feeling_id = await self._insert_feeling(feeling, now=now, updated_at=updated_at)
-            await self._db.commit()
-            return SubjectiveFeeling(
-                id=feeling_id,
-                timestamp=feeling.timestamp,
-                energy=feeling.energy,
-                sleep_quality=feeling.sleep_quality,
-                soreness=feeling.soreness,
-                stress=feeling.stress,
-                motivation=feeling.motivation,
-                note=feeling.note,
-                created_at=now,
-                updated_at=updated_at,
+        async with self._write_transaction_locked():
+            if feeling.id is None:
+                feeling_id = await self._insert_feeling(feeling, now=now, updated_at=updated_at)
+                return SubjectiveFeeling(
+                    id=feeling_id,
+                    timestamp=feeling.timestamp,
+                    energy=feeling.energy,
+                    sleep_quality=feeling.sleep_quality,
+                    soreness=feeling.soreness,
+                    stress=feeling.stress,
+                    motivation=feeling.motivation,
+                    note=feeling.note,
+                    created_at=now,
+                    updated_at=updated_at,
+                )
+            await self._db.execute(
+                "UPDATE subjective_feelings SET timestamp = ?, energy = ?, sleep_quality = ?, "
+                "soreness = ?, stress = ?, motivation = ?, note = ?, created_at = ?, "
+                "updated_at = ? WHERE id = ?",
+                (
+                    _iso(feeling.timestamp),
+                    feeling.energy,
+                    feeling.sleep_quality,
+                    feeling.soreness,
+                    feeling.stress,
+                    feeling.motivation,
+                    feeling.note,
+                    _iso(feeling.created_at),
+                    _iso(feeling.updated_at),
+                    feeling.id,
+                ),
             )
-        await self._db.execute(
-            "UPDATE subjective_feelings SET timestamp = ?, energy = ?, sleep_quality = ?, "
-            "soreness = ?, stress = ?, motivation = ?, note = ?, created_at = ?, "
-            "updated_at = ? WHERE id = ?",
-            (
-                _iso(feeling.timestamp),
-                feeling.energy,
-                feeling.sleep_quality,
-                feeling.soreness,
-                feeling.stress,
-                feeling.motivation,
-                feeling.note,
-                _iso(feeling.created_at),
-                _iso(feeling.updated_at),
-                feeling.id,
-            ),
-        )
-        await self._db.commit()
-        return feeling
+            return feeling
 
     async def _insert_feeling(
         self,
@@ -2582,7 +2761,7 @@ class SQLiteRepository:
         idempotency_key: str,
         request_fingerprint: str,
     ) -> SubjectiveFeeling:
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             cursor = await self._db.execute(
                 "SELECT request_fingerprint, feeling_id "
@@ -2622,10 +2801,11 @@ class SQLiteRepository:
                 created_at=now,
                 updated_at=updated_at,
             )
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
+    @_serialized_read
     async def get_feeling(self, feeling_id: int) -> SubjectiveFeeling | None:
         cursor = await self._db.execute(
             "SELECT * FROM subjective_feelings WHERE id = ?", (feeling_id,)
@@ -2635,6 +2815,7 @@ class SQLiteRepository:
             return None
         return _row_to_feeling(row)
 
+    @_serialized_read
     async def list_feelings(
         self,
         *,
@@ -2661,9 +2842,9 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_feeling(r) for r in rows]
 
+    @_transactional_write
     async def delete_feeling(self, feeling_id: int) -> None:
         await self._db.execute("DELETE FROM subjective_feelings WHERE id = ?", (feeling_id,))
-        await self._db.commit()
 
     # ------------------------------------------------------------------
     # Locally authored activity feedback
@@ -2681,6 +2862,7 @@ class SQLiteRepository:
         "AND a.external_id = f.external_activity_id"
     )
 
+    @_serialized_write
     async def save_activity_feedback(
         self,
         feedback: ActivityFeedback,
@@ -2708,7 +2890,7 @@ class SQLiteRepository:
                 raise ValueError("idempotency keys apply only to new feedback")
             if not request_fingerprint:
                 raise ValueError("request_fingerprint is required with an idempotency key")
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             if feedback.id is None and idempotency_key is not None:
                 replay = await self._activity_feedback_replay(
@@ -2762,7 +2944,7 @@ class SQLiteRepository:
                 raise NotFoundError(f"activity feedback {feedback_id} not found")
             await self._db.commit()
             return view
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
 
@@ -2894,9 +3076,11 @@ class SQLiteRepository:
             return None
         return _row_to_activity_feedback_view(row)
 
+    @_serialized_read
     async def get_activity_feedback(self, feedback_id: int) -> ActivityFeedbackView | None:
         return await self._get_activity_feedback_view(feedback_id)
 
+    @_serialized_read
     async def list_activity_feedback(
         self,
         *,
@@ -2931,6 +3115,7 @@ class SQLiteRepository:
     # Athlete profile and temporary constraints
     # ------------------------------------------------------------------
 
+    @_serialized_read
     async def get_athlete_profile(self) -> AthleteProfile | None:
         """Return the singleton profile and its effective-dated configuration."""
         cursor = await self._db.execute("SELECT * FROM athlete_profile WHERE id = 1")
@@ -2948,6 +3133,7 @@ class SQLiteRepository:
         hrv_references = [_row_to_hrv_reference(r) for r in await refs_cursor.fetchall()]
         return _row_to_athlete_profile(row, zones=zones, hrv_references=hrv_references)
 
+    @_serialized_write
     async def save_athlete_profile(
         self,
         profile: AthleteProfile,
@@ -2961,7 +3147,7 @@ class SQLiteRepository:
         defaulted by the repository.
         """
         now = datetime.now(tz=UTC)
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             cursor = await self._db.execute("SELECT version FROM athlete_profile WHERE id = 1")
             row = await cursor.fetchone()
@@ -3054,7 +3240,7 @@ class SQLiteRepository:
                     ),
                 )
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
         saved = await self.get_athlete_profile()
@@ -3062,6 +3248,7 @@ class SQLiteRepository:
             raise NotFoundError("athlete profile id=1 not found")
         return saved
 
+    @_serialized_read
     async def get_training_constraint(self, constraint_id: int) -> TrainingConstraint | None:
         cursor = await self._db.execute(
             "SELECT * FROM training_constraints WHERE id = ?", (constraint_id,)
@@ -3071,6 +3258,7 @@ class SQLiteRepository:
             return None
         return _row_to_training_constraint(row)
 
+    @_serialized_write
     async def save_training_constraint(
         self,
         constraint: TrainingConstraint,
@@ -3082,7 +3270,7 @@ class SQLiteRepository:
         start_date = constraint.start_date
         end_date = constraint.end_date
         assert start_date is not None and end_date is not None
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             if constraint.id is None:
                 cursor = await self._db.execute(
@@ -3135,7 +3323,7 @@ class SQLiteRepository:
                     ),
                 )
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
         saved = await self.get_training_constraint(constraint_id)
@@ -3143,6 +3331,7 @@ class SQLiteRepository:
             raise NotFoundError(f"training constraint id={constraint_id} not found")
         return saved
 
+    @_serialized_write
     async def archive_training_constraint(
         self,
         constraint_id: int,
@@ -3151,7 +3340,7 @@ class SQLiteRepository:
     ) -> TrainingConstraint:
         """Archive a constraint, preserving it and bumping its version once."""
         now = datetime.now(tz=UTC)
-        await self._db.execute("BEGIN IMMEDIATE")
+        await self._begin_write()
         try:
             cursor = await self._db.execute(
                 "SELECT version, archived_at FROM training_constraints WHERE id = ?",
@@ -3173,7 +3362,7 @@ class SQLiteRepository:
                     (_iso(now), current_version + 1, _iso(now), constraint_id),
                 )
             await self._db.commit()
-        except Exception:
+        except BaseException:
             await self._db.rollback()
             raise
         saved = await self.get_training_constraint(constraint_id)
@@ -3181,6 +3370,7 @@ class SQLiteRepository:
             raise NotFoundError(f"training constraint id={constraint_id} not found")
         return saved
 
+    @_serialized_read
     async def list_training_constraints(
         self,
         *,

@@ -11,6 +11,12 @@ import pytest
 
 from pacebase.adapters.mcp.server import create_server  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.repositories import SQLiteRepository  # type: ignore[import-untyped]
+from pacebase.application import (  # type: ignore[import-untyped]
+    coaching_context_service as context_module,
+)
+from pacebase.application.activity_feedback_service import (  # type: ignore[import-untyped]
+    ActivityFeedbackService,
+)
 from pacebase.application.coaching_context_service import (  # type: ignore[import-untyped]
     CoachingContextService,
 )
@@ -19,6 +25,8 @@ from pacebase.application.plan_adherence_service import (  # type: ignore[import
 )
 from pacebase.application.planning_service import PlanningService  # type: ignore[import-untyped]
 from pacebase.application.query_service import QueryService  # type: ignore[import-untyped]
+from pacebase.domain.activity_feedback import ActivityFeedback  # type: ignore[import-untyped]
+from pacebase.domain.entities import DailyWellness  # type: ignore[import-untyped]
 
 AS_OF = date(2026, 12, 10)
 WEEK_START = date(2026, 12, 7)
@@ -43,6 +51,7 @@ def _make_server(
     *,
     tz: ZoneInfo = UTC,
     today: date = AS_OF,
+    with_feedback: bool = True,
 ) -> tuple[Any, PlanningService, PlanAdherenceService]:
     query = QueryService(repository=repository, tz=tz)
     planning = PlanningService(
@@ -50,16 +59,19 @@ def _make_server(
         gpx_parser=_NoGpxParser(),
         tz=tz,
         clock=_FixedClock(today),
+        progress_source=query,
     )
     adherence = PlanAdherenceService(
         planning_service=planning,
         query_service=query,
         tz=tz,
     )
+    feedback = ActivityFeedbackService(repository=repository) if with_feedback else None
     context = CoachingContextService(
         planning_service=planning,
         query_service=query,
         plan_adherence_service=adherence,
+        activity_feedback_service=feedback,
         tz=tz,
     )
     server = create_server(
@@ -69,6 +81,45 @@ def _make_server(
         coaching_context_service=context,
     )
     return server, planning, adherence
+
+
+def _make_controlled_server(
+    repository: SQLiteRepository,
+    *,
+    tz: ZoneInfo = UTC,
+    today: date = AS_OF,
+    with_feedback: bool = True,
+) -> tuple[Any, PlanningService, PlanAdherenceService, QueryService]:
+    """Like ``_make_server`` but pins the query clock for readiness windows."""
+    query = QueryService(repository=repository, tz=tz)
+    query._today = lambda: today  # type: ignore[method-assign]
+    planning = PlanningService(
+        repository=repository,
+        gpx_parser=_NoGpxParser(),
+        tz=tz,
+        clock=_FixedClock(today),
+        progress_source=query,
+    )
+    adherence = PlanAdherenceService(
+        planning_service=planning,
+        query_service=query,
+        tz=tz,
+    )
+    feedback = ActivityFeedbackService(repository=repository) if with_feedback else None
+    context = CoachingContextService(
+        planning_service=planning,
+        query_service=query,
+        plan_adherence_service=adherence,
+        activity_feedback_service=feedback,
+        tz=tz,
+    )
+    server = create_server(
+        query,
+        planning_service=planning,
+        plan_adherence_service=adherence,
+        coaching_context_service=context,
+    )
+    return server, planning, adherence, query
 
 
 async def _tool(server: Any, name: str) -> Any:
@@ -96,6 +147,7 @@ async def _create_goal(
     unit: str | None = None,
     period: str | None = None,
     target_min: float | None = None,
+    effective_start: date | None = None,
 ) -> int:
     goal = await planning.create_goal(
         event=event,
@@ -109,6 +161,7 @@ async def _create_goal(
         unit=unit,
         period=period,
         target_min=target_min,
+        effective_start=effective_start,
     )
     assert goal.id is not None
     return goal.id
@@ -249,6 +302,8 @@ async def test_coaching_context_registered_and_no_plan_daily(
         "active_truncated": False,
         "upcoming_races": [],
         "upcoming_races_truncated": False,
+        "progress": [],
+        "progress_truncated": False,
     }
 
 
@@ -718,29 +773,28 @@ async def test_adherence_failure_is_graceful(
 
 
 @pytest.mark.asyncio
-async def test_goal_progress_not_queried_outside_race_scope(
+async def test_race_goal_progress_not_queried_outside_race_scope(
     migrated_db: SQLiteRepository,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     server, planning, _adherence = _make_server(migrated_db)
     goal_id = await _create_goal(
         planning,
-        event="Volume goal",
-        goal_type="volume",
-        metric="run_distance",
-        unit="m",
-        period="calendar_week",
-        target_min=30000,
+        event="Race goal",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
     )
 
     async def _fail(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("goal progress must not be queried outside race scope")
+        raise AssertionError("race progress must not be queried outside race scope")
 
     monkeypatch.setattr(planning, "get_goal_progress", _fail)
 
     daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat(), goal_id=goal_id)
 
     assert daily["goals"]["selected"]["id"] == goal_id
+    assert daily["goals"]["progress"] == []
 
 
 @pytest.mark.asyncio
@@ -773,3 +827,1032 @@ async def test_invalid_inputs_and_historical_as_of_limitations(
 
     future = await _invoke(server, scope="daily", target_date="2026-12-11")
     assert "future_target_date" in future["limitations"]
+
+
+# ---------------------------------------------------------------------------
+# Phase 1/2 corrective pass: composed quality evidence
+# ---------------------------------------------------------------------------
+
+
+async def _seed_wellness(repository: SQLiteRepository, days: Sequence[DailyWellness]) -> None:
+    await repository.persist_page(
+        raw_payloads=[],
+        activities=[],
+        wellness=list(days),
+        streams={},
+        cursor=None,
+    )
+
+
+async def _clean_dataset_attempt(
+    repository: SQLiteRepository,
+    dataset: str,
+    *,
+    start: date,
+    end: date,
+) -> None:
+    attempt = await repository.start_dataset_attempt(
+        dataset=dataset,
+        request_kind="scheduled",
+        requested_start=start,
+        requested_end=end,
+    )
+    await repository.finish_dataset_attempt(attempt.id or 0, "clean")
+
+
+@pytest.mark.asyncio
+async def test_context_composes_compact_recovery_quality_and_data_quality(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await planning.update_athlete_profile(
+        patch={
+            "hrv_references": [
+                {
+                    "source": "manual",
+                    "unit": "ms",
+                    "measurement_type": "sdnn",
+                    "reference_kind": "nightly",
+                    "lower_bound": 50,
+                    "upper_bound": 70,
+                    "effective_date": (AS_OF - timedelta(days=1)).isoformat(),
+                }
+            ]
+        }
+    )
+    await _clean_dataset_attempt(
+        migrated_db, "wellness", start=AS_OF - timedelta(days=10), end=AS_OF
+    )
+    await _clean_dataset_attempt(
+        migrated_db, "activities", start=AS_OF - timedelta(days=10), end=AS_OF
+    )
+    wellness = [
+        DailyWellness(
+            date=AS_OF - timedelta(days=offset),
+            resting_hr=50 if offset == 0 else 51,
+            hrv=80 if offset == 0 else 60,
+            hrv_type="sdnn",
+            sleep_duration=7.5 if offset == 0 else 7.8,
+        )
+        for offset in range(16)
+    ]
+    await _seed_wellness(migrated_db, wellness)
+
+    payload = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+
+    # Legacy recovery stays present and unchanged in shape.
+    assert payload["recovery"]["schema_version"] == "1.0"
+    assert "insufficient_data" in payload["recovery"]
+
+    recovery_quality = payload["recovery_quality"]
+    assert recovery_quality["schema_version"] == "1.0"
+    assert recovery_quality["as_of"] == AS_OF.isoformat()
+    assert recovery_quality["method"] == "mean_non_null_28d"
+    hrv = recovery_quality["hrv"]
+    assert hrv["value"] == 80
+    assert hrv["metric_type"] == "sdnn"
+    assert hrv["type_known"] is True
+    assert hrv["baseline"]["sample_count"] == 15
+    assert hrv["baseline"]["mean"] == pytest.approx(60.0)
+    assert hrv["baseline"]["sufficient"] is True
+    assert hrv["deviation"] == pytest.approx(20.0)
+    assert hrv["reference"]["status"] == "above"
+    assert hrv["reference"]["measurement_type"] == "sdnn"
+    assert "metric_type" not in recovery_quality["resting_hr"]
+
+    data_quality = payload["data_quality"]
+    assert data_quality["schema_version"] == "1.0"
+    assert data_quality["as_of"] == AS_OF.isoformat()
+    assert data_quality["operational_metadata_is_current"] is True
+    wellness_quality = data_quality["observations"]["wellness"]
+    assert wellness_quality["freshness"] == "fresh"
+    assert wellness_quality["age_days"] == 0
+    assert wellness_quality["last_observed_date"] == AS_OF.isoformat()
+    assert wellness_quality["observed_record_count"] == 16
+    assert data_quality["operational"]["wellness"]["status"] == "clean"
+    assert data_quality["operational"]["wellness"]["covered_through"] == AS_OF.isoformat()
+    assert data_quality["observations"]["activities"]["freshness"] == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_context_recovery_quality_reports_stale_sparse_and_missing_metrics(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, _planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await _seed_wellness(
+        migrated_db,
+        [
+            DailyWellness(
+                date=AS_OF - timedelta(days=10),
+                resting_hr=None,
+                hrv=70,
+                hrv_type="sdnn",
+                sleep_duration=0.0,
+            ),
+            DailyWellness(
+                date=AS_OF - timedelta(days=11),
+                resting_hr=None,
+                hrv=65,
+                hrv_type="sdnn",
+                sleep_duration=None,
+            ),
+        ],
+    )
+
+    payload = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recovery_quality = payload["recovery_quality"]
+
+    hrv = recovery_quality["hrv"]
+    assert hrv["value"] == 70
+    assert hrv["freshness"] == "stale"
+    assert hrv["age_days"] == 10
+    assert hrv["baseline"]["sample_count"] == 1
+    assert hrv["baseline"]["sufficient"] is False
+    assert hrv["reasons"] == ["insufficient_baseline"]
+
+    # Missing metric stays null, never zero.
+    resting_hr = recovery_quality["resting_hr"]
+    assert resting_hr["value"] is None
+    assert resting_hr["freshness"] == "missing"
+    assert resting_hr["reasons"] == ["no_observations"]
+
+    # An explicit zero observation is preserved as zero, not converted to null.
+    sleep = recovery_quality["sleep"]
+    assert sleep["value"] == 0.0
+    assert sleep["age_days"] == 10
+
+
+@pytest.mark.asyncio
+async def test_context_recovery_quality_ignores_incompatible_hrv_reference(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await planning.update_athlete_profile(
+        patch={
+            "hrv_references": [
+                {
+                    "source": "manual",
+                    "unit": "ms",
+                    "measurement_type": "rmssd",
+                    "reference_kind": "rolling_7d",
+                    "lower_bound": 50,
+                    "upper_bound": 70,
+                    "effective_date": (AS_OF - timedelta(days=1)).isoformat(),
+                },
+                {
+                    "source": "manual",
+                    "unit": "ms",
+                    "measurement_type": "sdnn",
+                    "reference_kind": "nightly",
+                    "lower_bound": 50,
+                    "upper_bound": 70,
+                    "effective_date": (AS_OF + timedelta(days=1)).isoformat(),
+                },
+                {
+                    "source": "manual",
+                    "unit": "bpm",
+                    "measurement_type": "sdnn",
+                    "reference_kind": "nightly",
+                    "lower_bound": 50,
+                    "upper_bound": 70,
+                    "effective_date": (AS_OF - timedelta(days=1)).isoformat(),
+                },
+            ]
+        }
+    )
+    await _seed_wellness(
+        migrated_db,
+        [
+            DailyWellness(
+                date=AS_OF - timedelta(days=offset),
+                hrv=60,
+                hrv_type="sdnn",
+            )
+            for offset in range(16)
+        ],
+    )
+
+    payload = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+
+    hrv = payload["recovery_quality"]["hrv"]
+    assert hrv["type_known"] is True
+    assert hrv["metric_type"] == "sdnn"
+    assert "reference" not in hrv
+
+
+@pytest.mark.asyncio
+async def test_context_data_quality_reports_incomplete_activity_coverage(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, _planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await _clean_dataset_attempt(
+        migrated_db,
+        "activities",
+        start=AS_OF - timedelta(days=30),
+        end=AS_OF - timedelta(days=5),
+    )
+
+    payload = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    data_quality = payload["data_quality"]
+
+    assert data_quality["operational"]["activities"]["status"] == "clean"
+    assert (
+        data_quality["operational"]["activities"]["covered_through"]
+        == (AS_OF - timedelta(days=5)).isoformat()
+    )
+    activity_observation = data_quality["observations"]["activities"]
+    assert activity_observation["freshness"] == "stale"
+    assert activity_observation["age_days"] is None
+    assert "coverage_does_not_reach_as_of" in activity_observation["warnings"]
+
+    # No wellness attempt metadata: sync state is unknown, not an invented clean.
+    assert data_quality["operational"]["wellness"]["status"] == "unknown"
+    assert data_quality["operational"]["wellness"]["covered_through"] is None
+
+
+# ---------------------------------------------------------------------------
+# Phase 1/2 corrective pass: race readiness applicability
+# ---------------------------------------------------------------------------
+
+
+async def _insert_runs(
+    repository: SQLiteRepository, runs: Sequence[tuple[str, float, float]]
+) -> None:
+    await _insert_activities(
+        repository,
+        tuple(
+            (
+                index,
+                "intervals",
+                external_id,
+                "Run",
+                start_time,
+                2400,
+                distance,
+                elevation,
+            )
+            for index, (external_id, start_time, distance, elevation) in enumerate(runs, start=1)
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_race_readiness_withheld_when_elevation_unknown(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    race_id = await _create_goal(
+        planning,
+        event="Unknown elevation race",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
+    )
+    # Record terrain separately; ascent stays unknown on purpose.
+    await planning.update_goal_typed(race_id, patch={"terrain": "trail"})
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+
+    readiness = race["preparation"]["readiness"]
+    assert readiness["available"] is False
+    assert readiness["reason"] == "race_elevation_missing"
+    assert readiness["applicability"]["method_applicable"] is True
+    assert "elevation_unknown" in readiness["applicability"]["caveats"]
+    assert "race_elevation_missing" in race["limitations"]
+    assert "probability_lower_percent" not in readiness
+    assert "probability_upper_percent" not in readiness
+
+
+@pytest.mark.asyncio
+async def test_race_readiness_applies_explicit_zero_elevation_as_flat(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await _insert_runs(
+        migrated_db,
+        [
+            ("run-1", (AS_OF - timedelta(days=10)).isoformat() + "T06:00:00+00:00", 10000.0, 50.0),
+            ("run-2", (AS_OF - timedelta(days=20)).isoformat() + "T06:00:00+00:00", 15000.0, 80.0),
+            ("run-3", (AS_OF - timedelta(days=30)).isoformat() + "T06:00:00+00:00", 12000.0, 60.0),
+        ],
+    )
+    race_id = await _create_goal(
+        planning,
+        event="Flat explicit race",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
+    )
+    await planning.update_goal_typed(race_id, patch={"terrain": "trail", "category": "running"})
+    # Explicitly zero elevation, distinct from unknown.
+    await planning.update_goal_typed(race_id, patch={"ascent_m": 0})
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+
+    assert race["goals"]["selected"]["ascent_m"] == 0.0
+    readiness = race["preparation"]["readiness"]
+    assert readiness["available"] is True
+    assert readiness["method"] == "trail_readiness_v1_90d_non_calibrated"
+    assert readiness["elevation_ratio"] == 1.0
+    assert readiness["score_semantics"] == "heuristic_evidence_not_probability"
+    assert "probability_lower_percent" not in readiness
+    assert "probability_upper_percent" not in readiness
+
+
+@pytest.mark.asyncio
+async def test_race_readiness_withheld_for_non_trail_terrain(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    race_id = await _create_goal(
+        planning,
+        event="Road race",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
+    )
+    await planning.update_goal_typed(race_id, patch={"terrain": "road", "ascent_m": 300})
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+
+    readiness = race["preparation"]["readiness"]
+    assert readiness["available"] is False
+    assert readiness["reason"] == "race_terrain_inapplicable"
+    assert readiness["applicability"]["method_applicable"] is False
+    assert "terrain_not_trail" in readiness["applicability"]["caveats"]
+    assert "race_terrain_inapplicable" in race["limitations"]
+
+
+@pytest.mark.asyncio
+async def test_race_readiness_qualified_when_terrain_unspecified(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await _insert_runs(
+        migrated_db,
+        [
+            ("run-1", (AS_OF - timedelta(days=10)).isoformat() + "T06:00:00+00:00", 10000.0, 300.0),
+            ("run-2", (AS_OF - timedelta(days=20)).isoformat() + "T06:00:00+00:00", 15000.0, 400.0),
+            ("run-3", (AS_OF - timedelta(days=30)).isoformat() + "T06:00:00+00:00", 12000.0, 350.0),
+        ],
+    )
+    race_id = await _create_goal(
+        planning,
+        event="Unspecified terrain race",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
+    )
+    await planning.update_goal_typed(
+        race_id,
+        patch={"terrain": None, "ascent_m": 1500, "category": "running"},
+    )
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+
+    readiness = race["preparation"]["readiness"]
+    assert readiness["available"] is True
+    assert readiness["applicability"]["method_applicable"] is True
+    assert readiness["applicability"]["caveats"] == ["terrain_unspecified"]
+    assert "race_terrain_unspecified" in race["limitations"]
+    assert "probability_lower_percent" not in readiness
+    assert "probability_upper_percent" not in readiness
+
+
+@pytest.mark.asyncio
+async def test_race_readiness_qualifies_mixed_trail_and_road_terrain(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await _insert_runs(
+        migrated_db,
+        [
+            ("run-1", (AS_OF - timedelta(days=10)).isoformat() + "T06:00:00+00:00", 10000.0, 300.0),
+            ("run-2", (AS_OF - timedelta(days=20)).isoformat() + "T06:00:00+00:00", 15000.0, 400.0),
+            ("run-3", (AS_OF - timedelta(days=30)).isoformat() + "T06:00:00+00:00", 12000.0, 350.0),
+        ],
+    )
+    race_id = await _create_goal(
+        planning,
+        event="Mixed surface race",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
+    )
+    await planning.update_goal_typed(
+        race_id,
+        patch={"terrain": "trail/road", "ascent_m": 1500, "category": "running"},
+    )
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+
+    readiness = race["preparation"]["readiness"]
+    assert readiness["available"] is True
+    assert readiness["applicability"]["method_applicable"] is True
+    assert readiness["applicability"]["caveats"] == ["terrain_mixed"]
+    assert "race_terrain_mixed" in race["limitations"]
+
+
+@pytest.mark.asyncio
+async def test_race_readiness_withheld_for_non_running_category(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    race_id = await _create_goal(
+        planning,
+        event="Trail ride race",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
+    )
+    await planning.update_goal_typed(
+        race_id,
+        patch={"terrain": "trail", "ascent_m": 800, "category": "cycling"},
+    )
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+
+    readiness = race["preparation"]["readiness"]
+    assert readiness["available"] is False
+    assert readiness["reason"] == "race_category_inapplicable"
+    assert readiness["applicability"]["method_applicable"] is False
+    assert readiness["applicability"]["caveats"] == ["sport_category_not_running"]
+    assert "race_category_inapplicable" in race["limitations"]
+
+
+@pytest.mark.asyncio
+async def test_race_readiness_qualifies_unspecified_sport_category(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await _insert_runs(
+        migrated_db,
+        [
+            ("run-1", (AS_OF - timedelta(days=10)).isoformat() + "T06:00:00+00:00", 10000.0, 300.0),
+            ("run-2", (AS_OF - timedelta(days=20)).isoformat() + "T06:00:00+00:00", 15000.0, 400.0),
+            ("run-3", (AS_OF - timedelta(days=30)).isoformat() + "T06:00:00+00:00", 12000.0, 350.0),
+        ],
+    )
+    race_id = await _create_goal(
+        planning,
+        event="Unknown sport race",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
+    )
+    await planning.update_goal_typed(race_id, patch={"terrain": "trail", "ascent_m": 1500})
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+
+    readiness = race["preparation"]["readiness"]
+    assert readiness["available"] is True
+    assert readiness["applicability"]["method_applicable"] is True
+    assert "sport_category_unspecified" in readiness["applicability"]["caveats"]
+    assert "race_sport_category_unspecified" in race["limitations"]
+
+
+@pytest.mark.asyncio
+async def test_context_quality_sections_degrade_to_null_on_data_errors(
+    migrated_db: SQLiteRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server, _planning, _adherence, query = _make_controlled_server(migrated_db)
+
+    async def _fail(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("quality data invalid")
+
+    monkeypatch.setattr(query, "recovery_quality", _fail)
+    monkeypatch.setattr(query, "data_quality", _fail)
+
+    payload = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+
+    assert payload["recovery_quality"] is None
+    assert payload["data_quality"] is None
+    assert "recovery_quality" in payload["missing"]
+    assert "data_quality" in payload["missing"]
+    assert "recovery_quality_unavailable" in payload["warnings"]
+    assert "data_quality_unavailable" in payload["warnings"]
+    # Legacy recovery remains available rather than failing the whole call.
+    assert payload["recovery"]["schema_version"] == "1.0"
+
+
+@pytest.mark.asyncio
+async def test_context_quality_sections_do_not_swallow_programming_errors(
+    migrated_db: SQLiteRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    server, _planning, _adherence, query = _make_controlled_server(migrated_db)
+
+    async def _boom(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("unexpected quality bug")
+
+    monkeypatch.setattr(query, "recovery_quality", _boom)
+
+    with pytest.raises(RuntimeError, match="unexpected quality bug"):
+        await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+
+
+# ---------------------------------------------------------------------------
+# Phase 1/2 corrective pass: truthful truncation, goal progress, feedback
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_upcoming_races_are_queried_independently_sorted_and_truncated(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence = _make_server(migrated_db)
+    # Push race goals beyond the mixed active-goal page (ordered by ID).
+    for index in range(20):
+        await _create_goal(
+            planning,
+            event=f"Volume {index}",
+            goal_type="volume",
+            metric="run_distance",
+            unit="m",
+            period="calendar_week",
+            target_min=30000,
+        )
+    offsets = [11, 1, 6, 3, 9, 2, 8, 4, 10, 5, 7]
+    for index, offset in enumerate(offsets):
+        await _create_goal(
+            planning,
+            event=f"Race {index}",
+            goal_type="race",
+            target_date=AS_OF + timedelta(days=offset),
+            distance_m=10000,
+        )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+
+    # The mixed active page is truncated truthfully, and all race goals are
+    # found even though they sort after the first 21 active goals by ID.
+    assert daily["goals"]["active_truncated"] is True
+    assert len(daily["goals"]["upcoming_races"]) == 10
+    assert daily["goals"]["upcoming_races_truncated"] is True
+    expected = [(AS_OF + timedelta(days=offset)).isoformat() for offset in range(1, 11)]
+    assert [race["target_date"] for race in daily["goals"]["upcoming_races"]] == expected
+
+
+@pytest.mark.asyncio
+async def test_constraint_and_feeling_truncation_flags_are_truthful(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence = _make_server(migrated_db)
+    for index in range(21):
+        await planning.create_training_constraint(
+            constraint_type="other",
+            start_date=AS_OF - timedelta(days=1),
+            end_date=AS_OF + timedelta(days=1),
+            notes=f"constraint-{index}",
+        )
+    for index in range(8):
+        await planning.record_subjective_feeling(
+            energy=3,
+            note=f"feeling-{index}",
+        )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+
+    assert daily["athlete"]["constraints_truncated"] is True
+    assert len(daily["athlete"]["active_constraints"]) == 20
+    assert daily["subjective_feedback"]["recent_truncated"] is True
+    assert len(daily["subjective_feedback"]["recent"]) == 7
+
+
+@pytest.mark.asyncio
+async def test_profile_availability_truncation_flag_is_truthful(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence = _make_server(migrated_db)
+    days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    await planning.update_athlete_profile(
+        patch={
+            "availability": [
+                {"day": day, "min_duration_s": 1800, "max_duration_s": 3600}
+                for day in [*days, "monday"]
+            ]
+        }
+    )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    profile = daily["athlete"]["profile"]
+
+    assert len(profile["availability"]) == 7
+    assert profile["availability_truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_goal_progress_included_for_volume_and_consistency_with_qualifiers(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence = _make_server(migrated_db)
+    await _create_goal(
+        planning,
+        event="Current volume",
+        goal_type="volume",
+        metric="run_distance",
+        unit="m",
+        period="calendar_week",
+        target_min=30000,
+    )
+    await _create_goal(
+        planning,
+        event="Current consistency",
+        goal_type="consistency",
+        metric="run_session_count",
+        unit="count",
+        period="calendar_week",
+        target_min=3,
+    )
+    await _create_goal(
+        planning,
+        event="Future block",
+        goal_type="volume",
+        metric="run_distance",
+        unit="m",
+        period="once",
+        target_min=10000,
+        target_date=AS_OF + timedelta(days=20),
+        effective_start=AS_OF + timedelta(days=10),
+    )
+    await _create_goal(
+        planning,
+        event="Expired block",
+        goal_type="volume",
+        metric="run_distance",
+        unit="m",
+        period="once",
+        target_min=10000,
+        target_date=AS_OF - timedelta(days=2),
+        effective_start=AS_OF - timedelta(days=20),
+    )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    progress = {entry["event"]: entry for entry in daily["goals"]["progress"]}
+
+    assert daily["goals"]["progress_truncated"] is False
+    assert set(progress) == {
+        "Current volume",
+        "Current consistency",
+        "Future block",
+        "Expired block",
+    }
+
+    current = progress["Current volume"]
+    assert current["applicability"] == "current"
+    assert current["effective_start"] is None
+    for key in ("status", "covered_days", "total_days"):
+        assert key in current["progress"]["coverage"]
+    assert "reasons" in current["progress"]
+
+    consistency = progress["Current consistency"]
+    assert consistency["applicability"] == "current"
+    assert consistency["metric"] == "run_session_count"
+
+    future = progress["Future block"]
+    assert future["applicability"] == "future"
+    assert future["effective_start"] == (AS_OF + timedelta(days=10)).isoformat()
+    assert future["progress"]["progress_status"] == "not_started"
+
+    expired = progress["Expired block"]
+    assert expired["applicability"] == "expired"
+    assert expired["target_date"] == (AS_OF - timedelta(days=2)).isoformat()
+    assert "coverage" in expired["progress"]
+
+    # Effective start and classification are present on ordinary goal records.
+    active = {goal["event"]: goal for goal in daily["goals"]["active"]}
+    assert active["Future block"]["effective_start"] == (AS_OF + timedelta(days=10)).isoformat()
+    assert active["Current volume"]["applicability"] == "current"
+    assert active["Future block"]["applicability"] == "future"
+    assert active["Expired block"]["applicability"] == "expired"
+
+    weekly = await _invoke(server, scope="weekly", target_date=AS_OF.isoformat())
+    assert len(weekly["goals"]["progress"]) == 4
+    season = await _invoke(server, scope="season", target_date=AS_OF.isoformat())
+    assert "progress" not in season["goals"]
+
+
+@pytest.mark.asyncio
+async def test_activity_feedback_is_bounded_and_serialized_without_raw_streams(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, _planning, _adherence = _make_server(migrated_db)
+    await _insert_activities(
+        migrated_db,
+        tuple(
+            (
+                index,
+                "intervals",
+                f"feedback-{index}",
+                "Run",
+                f"2026-12-{index:02d}T06:00:00+00:00",
+                2400,
+                8000.0,
+                50.0,
+            )
+            for index in range(1, 7)
+        ),
+    )
+    feedback_service = ActivityFeedbackService(repository=migrated_db)
+    for index in range(1, 7):
+        await feedback_service.record_activity_feedback(
+            activity_source="intervals",
+            external_activity_id=f"feedback-{index}",
+            session_rpe=index,
+            perceived_difficulty=3,
+            enjoyment=4,
+            discomfort_notes=f"discomfort-{index}",
+            notes=f"note-{index}",
+        )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recent = daily["activity_feedback"]["recent"]
+
+    assert len(recent) == 5
+    assert daily["activity_feedback"]["recent_truncated"] is True
+    assert {entry["session_rpe"] for entry in recent} == {2, 3, 4, 5, 6}
+    for entry in recent:
+        assert entry["recorded_activity_found"] is True
+        assert entry["is_untracked"] is False
+        assert entry["provider_perceived_effort"] is None
+        assert entry["discomfort_notes"].startswith("discomfort-")
+        assert entry["notes"].startswith("note-")
+    serialized = repr(daily["activity_feedback"])
+    for forbidden in ("stream", "gpx", "route"):
+        assert forbidden not in serialized
+
+
+@pytest.mark.asyncio
+async def test_activity_feedback_respects_as_of_and_reports_missing_service(
+    migrated_db: SQLiteRepository,
+) -> None:
+    await _insert_activities(
+        migrated_db,
+        (
+            (1, "intervals", "fb-before", "Run", "2026-12-05T06:00:00+00:00", 2400, 8000.0, 50.0),
+            (2, "intervals", "fb-after", "Run", "2026-12-12T06:00:00+00:00", 2400, 8000.0, 50.0),
+        ),
+    )
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            activity_source="intervals",
+            external_activity_id="fb-before",
+            session_rpe=4,
+            notes="before as_of",
+            created_at=datetime(2026, 12, 5, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 5, tzinfo=UTC),
+        )
+    )
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            activity_source="intervals",
+            external_activity_id="fb-after",
+            session_rpe=8,
+            notes="after as_of",
+            created_at=datetime(2026, 12, 12, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 12, tzinfo=UTC),
+        )
+    )
+    server, _planning, _adherence = _make_server(migrated_db)
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recent = daily["activity_feedback"]["recent"]
+
+    assert [entry["external_activity_id"] for entry in recent] == ["fb-before"]
+    assert recent[0]["session_rpe"] == 4
+    assert recent[0]["created_at"].startswith("2026-12-05")
+    assert daily["activity_feedback"]["recent_truncated"] is False
+
+    # A missing feedback service is explicit, not indistinguishable from "no records".
+    no_feedback_server, _p, _a = _make_server(migrated_db, with_feedback=False)
+    no_feedback = await _invoke(no_feedback_server, scope="daily", target_date=AS_OF.isoformat())
+    assert no_feedback["activity_feedback"]["recent"] == []
+    assert "activity_feedback" in no_feedback["missing"]
+    assert "activity_feedback_unavailable" in no_feedback["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_upcoming_races_ignore_more_than_500_earlier_goals_and_reversed_ids(
+    migrated_db: SQLiteRepository,
+) -> None:
+    # 501 past race goals with earlier IDs must not be scanned or selected.
+    past_date = (AS_OF - timedelta(days=1)).isoformat()
+    await migrated_db._db.executemany(
+        "INSERT INTO goals (id, event, target_date, status, created_at, updated_at, goal_type) "
+        "VALUES (?, ?, ?, 'active', '2026-01-01T00:00:00+00:00', "
+        "'2026-01-01T00:00:00+00:00', 'race')",
+        [(index, f"Past race {index}", past_date) for index in range(1, 502)],
+    )
+    await migrated_db._db.commit()
+
+    server, planning, _adherence = _make_server(migrated_db)
+    # IDs increase while target dates decrease: ID order is the reverse of date order.
+    for offset in (30, 20, 10):
+        await _create_goal(
+            planning,
+            event=f"Upcoming {offset}",
+            goal_type="race",
+            target_date=AS_OF + timedelta(days=offset),
+            distance_m=10000,
+        )
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+
+    expected = [(AS_OF + timedelta(days=offset)).isoformat() for offset in (10, 20, 30)]
+    assert [entry["target_date"] for entry in race["goals"]["upcoming_races"]] == expected
+    assert race["goals"]["upcoming_races_truncated"] is False
+    # The earliest race by date is selected even though it has the highest ID.
+    assert race["goals"]["selected"]["event"] == "Upcoming 10"
+    assert race["goals"]["selected"]["id"] == 504
+
+
+@pytest.mark.asyncio
+async def test_upcoming_races_exact_limit_truncation(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence = _make_server(migrated_db)
+    for offset in range(1, 11):
+        await _create_goal(
+            planning,
+            event=f"Exact race {offset}",
+            goal_type="race",
+            target_date=AS_OF + timedelta(days=offset),
+            distance_m=10000,
+        )
+
+    exact = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    assert len(exact["goals"]["upcoming_races"]) == 10
+    assert exact["goals"]["upcoming_races_truncated"] is False
+
+    await _create_goal(
+        planning,
+        event="Exact race 11",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=11),
+        distance_m=10000,
+    )
+    over = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    assert len(over["goals"]["upcoming_races"]) == 10
+    assert over["goals"]["upcoming_races_truncated"] is True
+    assert [entry["target_date"] for entry in over["goals"]["upcoming_races"]] == [
+        (AS_OF + timedelta(days=offset)).isoformat() for offset in range(1, 11)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_current_measurable_goals_are_prioritized_over_future_and_expired(
+    migrated_db: SQLiteRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(context_module, "MAX_GOAL_PROGRESS", 2)
+    server, planning, _adherence = _make_server(migrated_db)
+    await _create_goal(
+        planning,
+        event="Expired block",
+        goal_type="volume",
+        metric="run_distance",
+        unit="m",
+        period="once",
+        target_min=1000,
+        target_date=AS_OF - timedelta(days=2),
+        effective_start=AS_OF - timedelta(days=20),
+    )
+    await _create_goal(
+        planning,
+        event="Future block",
+        goal_type="volume",
+        metric="run_distance",
+        unit="m",
+        period="once",
+        target_min=1000,
+        target_date=AS_OF + timedelta(days=20),
+        effective_start=AS_OF + timedelta(days=10),
+    )
+    await _create_goal(
+        planning,
+        event="Current week",
+        goal_type="volume",
+        metric="run_distance",
+        unit="m",
+        period="calendar_week",
+        target_min=3000,
+    )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    events = [entry["event"] for entry in daily["goals"]["progress"]]
+
+    assert events == ["Current week", "Future block"]
+    assert daily["goals"]["progress_truncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_race_readiness_qualifies_unrecognized_terrain(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence, _query = _make_controlled_server(migrated_db)
+    await _insert_runs(
+        migrated_db,
+        [
+            ("run-1", (AS_OF - timedelta(days=10)).isoformat() + "T06:00:00+00:00", 10000.0, 300.0),
+            ("run-2", (AS_OF - timedelta(days=20)).isoformat() + "T06:00:00+00:00", 15000.0, 400.0),
+            ("run-3", (AS_OF - timedelta(days=30)).isoformat() + "T06:00:00+00:00", 12000.0, 350.0),
+        ],
+    )
+    race_id = await _create_goal(
+        planning,
+        event="Unrecognized surface race",
+        goal_type="race",
+        target_date=AS_OF + timedelta(days=30),
+        distance_m=42000,
+    )
+    await planning.update_goal_typed(
+        race_id,
+        patch={"terrain": "forest", "ascent_m": 1500, "category": "running"},
+    )
+
+    race = await _invoke(server, scope="race", target_date=AS_OF.isoformat())
+    readiness = race["preparation"]["readiness"]
+
+    assert readiness["available"] is True
+    assert readiness["applicability"]["method_applicable"] is True
+    assert "terrain_unrecognized" in readiness["applicability"]["caveats"]
+    assert "race_terrain_unrecognized" in race["limitations"]
+
+
+@pytest.mark.asyncio
+async def test_goal_progress_reflects_realistic_provider_coverage(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence = _make_server(migrated_db)
+    await _clean_dataset_attempt(
+        migrated_db, "activities", start=AS_OF - timedelta(days=10), end=AS_OF
+    )
+    await _insert_activities(
+        migrated_db,
+        (
+            (
+                1,
+                "intervals",
+                "coverage-1",
+                "Run",
+                (AS_OF - timedelta(days=7)).isoformat() + "T06:00:00+00:00",
+                2400,
+                6000.0,
+                40.0,
+            ),
+            (
+                2,
+                "intervals",
+                "coverage-2",
+                "Run",
+                (AS_OF - timedelta(days=2)).isoformat() + "T06:00:00+00:00",
+                2400,
+                2000.0,
+                20.0,
+            ),
+        ),
+    )
+    await _create_goal(
+        planning,
+        event="Completed block",
+        goal_type="volume",
+        metric="run_distance",
+        unit="m",
+        period="once",
+        target_min=5000,
+        target_date=AS_OF - timedelta(days=3),
+        effective_start=AS_OF - timedelta(days=10),
+    )
+    await _create_goal(
+        planning,
+        event="Week volume",
+        goal_type="volume",
+        metric="run_distance",
+        unit="m",
+        period="calendar_week",
+        target_min=5000,
+    )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    progress = {entry["event"]: entry["progress"] for entry in daily["goals"]["progress"]}
+
+    completed = progress["Completed block"]
+    assert completed["progress_status"] == "period_complete"
+    assert completed["coverage"] == {
+        "status": "complete",
+        "covered_days": 8,
+        "total_days": 8,
+    }
+    assert completed["actual"] == 6000.0
+    assert completed["target_met"] is True
+
+    week = progress["Week volume"]
+    assert week["coverage"] == {
+        "status": "complete",
+        "covered_days": 4,
+        "total_days": 4,
+    }
+    assert week["actual"] == 2000.0
+    assert week["target_met"] is None
+    assert week["progress_status"] == "in_progress"

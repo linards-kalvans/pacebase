@@ -6,9 +6,9 @@ data-quality and evidence-only trail-readiness reads, and four
 calendar-history reads. When a planning service is provided, the
 factory additionally registers the 15 legacy planning tools (5 goals +
 5 plans + 5 feelings), 6 durable-athlete-state tools, 5 versioned
-typed-goal tools, 2 versioned partial-feedback tools and 8 versioned
+typed-goal tools, 2 versioned partial-feedback tools and 9 versioned
 v2 plan-lifecycle tools and 4 auditable-revision tools, so the combined
-server exposes 55 tools.
+server exposes 56 tools.
 
 Tool errors translate domain validation and not-found into a clear
 ``RuntimeError`` message — never database or traceback details.
@@ -128,6 +128,7 @@ PLANNING_TOOL_NAMES: frozenset[str] = frozenset(
         "update_training_plan_v2",
         "activate_training_plan",
         "archive_training_plan",
+        "complete_training_plan",
         "get_active_training_plan",
         "get_planned_workouts",
         "validate_plan_revision",
@@ -284,6 +285,8 @@ class _PlanningServiceLike(Protocol):
     ) -> Any: ...
 
     async def archive_training_plan(self, plan_id: int, *, expected_version: int) -> Any: ...
+
+    async def complete_training_plan(self, plan_id: int, *, expected_version: int) -> Any: ...
 
     async def get_active_training_plan(
         self, *, as_of: date | None = None, include_weeks: bool = False
@@ -2494,7 +2497,7 @@ def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLik
 
         Omitted patch keys keep their current value; an explicit null clears an
         optional field. Stable ids supplied on blocks/weeks/targets/workouts are
-        preserved. Lifecycle status is changed only by activate/archive.
+        preserved. Lifecycle status is changed only by activate/complete/archive.
         """
         try:
             plan = await planning_service.update_training_plan_v2(
@@ -2535,6 +2538,27 @@ def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLik
         """Archive a plan and preserve its structure and history."""
         try:
             plan = await planning_service.archive_training_plan(
+                plan_id, expected_version=expected_version
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        payload = _serialize_plan_v2(plan)
+        payload["warnings"] = _plan_v2_warnings(plan)
+        return payload
+
+    @mcp.tool
+    async def complete_training_plan(plan_id: int, expected_version: int) -> dict[str, object]:
+        """Complete an active plan without archiving or superseding it.
+
+        Completion is a distinct one-way lifecycle transition from archival.
+        It requires an active, audited plan. Unaudited legacy plans are
+        rejected rather than completed without an audit revision. A stale
+        version, a non-active plan, or a repeated completion fails without
+        partially mutating the plan; audited plans record the change as an
+        immutable lifecycle revision.
+        """
+        try:
+            plan = await planning_service.complete_training_plan(
                 plan_id, expected_version=expected_version
             )
         except (TypeError, ValueError, NotFoundError, ConflictError) as exc:

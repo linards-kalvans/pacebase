@@ -30,13 +30,16 @@ Plan responses use `schema_version: "2.0"`.
 | `update_training_plan_v2(plan_id, expected_version, patch)` | Applies a version-checked audited update. Omitted fields remain unchanged; explicit null clears an optional field. Structural replacement requires both `blocks` and `weeks` and preserves supplied valid IDs. Status changes use lifecycle tools. |
 | `activate_training_plan(plan_id, expected_version, replace_active=False)` | Activates atomically. Another active plan causes a conflict unless replacement is explicitly requested, in which case it is archived in the same transaction. |
 | `archive_training_plan(plan_id, expected_version)` | Archives without deleting the plan or its history. |
+| `complete_training_plan(plan_id, expected_version)` | Completes an active audited plan with an atomic lifecycle revision. |
 | `get_active_training_plan(as_of=None, include_weeks=False, week_limit=12)` | Returns a current active plan or null. Detail is bounded to 1–52 weeks; truncation is warned. A non-current date returns null and `historical_activation_unknown`, not a reconstructed historical active plan. |
 | `get_planned_workouts(start, end, plan_id=None, status=None, limit=500)` | Returns workouts in an inclusive local-date range of at most 366 days, with limit 1–1000. Dated workouts match by date; undated flexible workouts match overlapping weeks and include `week_start`. |
 
 At most one plan is active. The exposed lifecycle operations allow activation
 from a legacy null status or draft, and archival from null, draft, active, or
-completed. Archived plans cannot transition or be edited. Although `completed`
-is a recognized status, these tools do not expose a completion transition.
+completed. Completion requires an active audited plan; unaudited legacy plans
+are rejected rather than silently completed without an audit. Stale and repeated
+completion fail. Completed and archived plans cannot be edited; completed plans
+may be archived. Completion is distinct from archival and replacement.
 The active-plan response warns `no_active_plan` when absent; full plan reads
 also warn for an empty plan or a legacy null lifecycle status.
 
@@ -135,6 +138,23 @@ if check["valid"]:
 Activation increments the version; validation does not reserve it. If another
 write intervenes, reload the plan and validate again before applying.
 
+To complete an active audited plan, send the ID and current version returned
+by the server:
+
+```json
+{"name":"complete_training_plan","arguments":{"plan_id":1,"expected_version":2}}
+```
+
+The structured result is a full schema `2.0` plan. For example, its fields
+include the following (other plan fields are omitted here):
+
+```json
+{"schema_version":"2.0","id":1,"status":"completed","version":3}
+```
+
+IDs and versions are illustrative; read the actual returned values. Inspect
+revision history with `list_plan_revisions` or `get_plan_revision`.
+
 ## Activity feedback
 
 Activity feedback is local athlete/client-authored state, stored separately from
@@ -216,6 +236,14 @@ is destructive. The legacy update and delete paths reject v2 structure plans;
 repository guards also reject bypassing history or deleting audited plans.
 Use v2 reads for the extended structure and archive rather than delete for
 history-preserving lifecycle management.
+
+Connection-level locking serializes repository reads with writes and prevents
+overlapping transactions on the shared connection. Write transactions use
+`BEGIN IMMEDIATE`, rollback on failure or cancellation, and recheck relevant
+version and lifecycle guards inside the transaction. Migrations likewise take
+the write lock and re-read `user_version` per step, reject newer unsupported
+schemas, and roll back interrupted steps. A five-second SQLite busy timeout
+allows concurrent processes to wait; it does not replace a backup.
 
 ## Matching, adherence, and context
 

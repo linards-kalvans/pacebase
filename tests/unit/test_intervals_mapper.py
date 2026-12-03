@@ -243,6 +243,126 @@ def test_map_wellness_explicit_sdnn_wins_without_truthiness_fallback() -> None:
     assert wellness.hrv_type == "sdnn"
 
 
+def test_map_wellness_current_api_camel_case_sdnn_provenance() -> None:
+    """The current Wellness API field ``hrvSDNN`` records a known SDNN type."""
+    payload = {
+        "id": "2026-08-11",
+        "restingHR": 52,
+        "hrv": 78,
+        "hrvSDNN": 64,
+        "sleepSecs": 27000,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 64
+    assert wellness.hrv_type == "sdnn"
+    assert wellness.resting_hr == 52
+    assert wellness.sleep_duration == 7.5
+
+
+def test_map_wellness_camel_case_sdnn_zero_is_preserved() -> None:
+    """An explicit zero ``hrvSDNN`` is still a reported SDNN measurement."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": 0,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 0
+    assert wellness.hrv_type == "sdnn"
+
+
+def test_map_wellness_camel_case_sdnn_null_falls_back_to_unlabeled_hrv() -> None:
+    """A null ``hrvSDNN`` must not claim a type for the generic ``hrv`` value."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": None,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 90
+    assert wellness.hrv_type is None
+
+
+def test_map_wellness_current_api_sdnn_alias_wins_over_legacy_alias() -> None:
+    """Current camelCase ``hrvSDNN`` takes precedence over legacy ``hrv_sdnn``."""
+    payload = {
+        "id": "2026-08-11",
+        "hrvSDNN": 64,
+        "hrv_sdnn": 70,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 64
+    assert wellness.hrv_type == "sdnn"
+
+
+def test_map_wellness_null_camel_sdnn_falls_back_to_legacy_alias() -> None:
+    """A null camelCase alias falls back to the legacy alias, not generic ``hrv``."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": None,
+        "hrv_sdnn": 70,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 70
+    assert wellness.hrv_type == "sdnn"
+
+
+def test_map_wellness_blank_camel_sdnn_falls_back_to_legacy_alias() -> None:
+    """A blank camelCase alias is absent; a valid legacy alias keeps SDNN provenance."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": "",
+        "hrv_sdnn": 70,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 70
+    assert wellness.hrv_type == "sdnn"
+
+
+def test_map_wellness_malformed_camel_sdnn_raises_without_silent_fallback() -> None:
+    """Malformed numeric aliases stay errors; never borrow a type from another value."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": "not-a-number",
+        "hrv_sdnn": 70,
+    }
+
+    with pytest.raises(SourcePayloadError) as exc_info:
+        map_wellness(payload, source="intervals")
+
+    assert exc_info.value.external_id == "2026-08-11"  # type: ignore[attr-defined]
+
+
+def test_map_wellness_null_sdnn_aliases_keep_generic_hrv_untyped() -> None:
+    """Null provenance on both aliases must not type the generic ``hrv`` value."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": None,
+        "hrv_sdnn": None,
+    }
+
+    wellness = map_wellness(payload, source="intervals")
+
+    assert wellness.hrv == 90
+    assert wellness.hrv_type is None
+
+
 def test_map_wellness_unlabeled_zero_hrv_is_not_treated_as_missing() -> None:
     payload = {
         "id": "2026-08-11",

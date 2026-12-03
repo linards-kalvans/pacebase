@@ -8,19 +8,24 @@ from pathlib import Path
 
 import aiosqlite
 
+from pacebase.domain.errors import SchemaVersionError
+
 
 @asynccontextmanager
 async def open_database(path: Path) -> AsyncIterator[aiosqlite.Connection]:
     """Open an SQLite connection with recommended pragmas.
 
     Foreign keys are enforced; WAL journal mode is enabled for
-    concurrent reads during long-running syncs.
+    concurrent reads during long-running syncs. The busy timeout lets a
+    starting process wait for another process's migration or write lock
+    instead of failing with ``SQLITE_BUSY``.
     """
     db = await aiosqlite.connect(path)
     try:
         await db.execute("PRAGMA foreign_keys = ON")
         await db.execute("PRAGMA journal_mode = WAL")
         await db.execute("PRAGMA synchronous = NORMAL")
+        await db.execute("PRAGMA busy_timeout = 5000")
         yield db
     finally:
         await db.close()
@@ -31,23 +36,24 @@ SCHEMA_VERSION = 10
 Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
 
 
-async def _apply_migration(
-    db: aiosqlite.Connection,
-    version: int,
-    apply: Migration,
-) -> None:
-    """Apply one migration and its version bump atomically.
+async def _read_user_version(db: aiosqlite.Connection) -> int:
+    cursor = await db.execute("PRAGMA user_version")
+    row = await cursor.fetchone()
+    return int(row[0]) if row else 0
 
-    A failed step rolls back both the schema changes and the
-    ``user_version`` bump, so a retry can safely start from the last
-    known-good schema.
+
+async def _begin_immediate(db: aiosqlite.Connection) -> None:
+    """Start a migration transaction, rolling back if ``BEGIN`` is interrupted.
+
+    Cancellation can arrive after SQLite started the transaction but before
+    the await returns. Rolling back here prevents a poisoned connection from
+    making the next migration or write fail with "cannot start a transaction
+    within a transaction". The caller owns this connection for startup, so the
+    rollback cannot affect another writer's transaction.
     """
-    await db.execute("BEGIN IMMEDIATE")
     try:
-        await apply(db)
-        await db.execute(f"PRAGMA user_version = {version}")
-        await db.commit()
-    except Exception:
+        await db.execute("BEGIN IMMEDIATE")
+    except BaseException:
         await db.rollback()
         raise
 
@@ -55,9 +61,17 @@ async def _apply_migration(
 async def run_migrations(db: aiosqlite.Connection) -> None:
     """Apply pending schema migrations transactionally and idempotently.
 
-    Each migration step bumps ``PRAGMA user_version`` in the same
-    transaction as its DDL, so the database never advertises a version
-    whose schema was rolled back.
+    Every migration step re-reads ``PRAGMA user_version`` after taking
+    SQLite's ``BEGIN IMMEDIATE`` write lock. A process that starts
+    concurrently therefore waits for the running migration to commit and then
+    observes the updated version instead of replaying migrations against an
+    already-migrated schema.
+
+    Each step bumps ``user_version`` in the same transaction as its DDL, so
+    the database never advertises a version whose schema was rolled back, and
+    a failed step leaves the last successfully migrated version intact. A
+    database written by a newer build is rejected rather than opened with an
+    unknown schema.
     """
     from pacebase.adapters.sqlite.schema import apply_initial_schema
     from pacebase.adapters.sqlite.schema_v2 import apply_v2_schema
@@ -69,10 +83,6 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
     from pacebase.adapters.sqlite.schema_v8 import apply_v8_schema
     from pacebase.adapters.sqlite.schema_v9 import apply_v9_schema
     from pacebase.adapters.sqlite.schema_v10 import apply_v10_schema
-
-    cursor = await db.execute("PRAGMA user_version")
-    row = await cursor.fetchone()
-    current = int(row[0]) if row else 0
 
     migrations: tuple[tuple[int, Migration], ...] = (
         (1, apply_initial_schema),
@@ -86,7 +96,37 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
         (9, apply_v9_schema),
         (10, apply_v10_schema),
     )
+    if migrations[-1][0] != SCHEMA_VERSION:
+        raise RuntimeError(
+            f"SCHEMA_VERSION {SCHEMA_VERSION} does not match the latest migration "
+            f"version {migrations[-1][0]}"
+        )
+
+    await db.execute("PRAGMA busy_timeout = 5000")
+    # Fast path: a committed version is complete because every step bumps it in
+    # the same transaction as its DDL. A stale read (an in-flight migration on
+    # another connection) falls through to the locked per-step recheck below.
+    current = await _read_user_version(db)
+    if current > SCHEMA_VERSION:
+        raise SchemaVersionError(
+            f"database schema version {current} is newer than supported "
+            f"version {SCHEMA_VERSION}; upgrade pacebase before opening it"
+        )
+    if current == SCHEMA_VERSION:
+        return
     for version, apply in migrations:
-        if current < version:
-            await _apply_migration(db, version, apply)
-            current = version
+        await _begin_immediate(db)
+        try:
+            current = await _read_user_version(db)
+            if current > SCHEMA_VERSION:
+                raise SchemaVersionError(
+                    f"database schema version {current} is newer than supported "
+                    f"version {SCHEMA_VERSION}; upgrade pacebase before opening it"
+                )
+            if current < version:
+                await apply(db)
+                await db.execute(f"PRAGMA user_version = {version}")
+            await db.commit()
+        except BaseException:
+            await db.rollback()
+            raise

@@ -91,13 +91,15 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
         tz=cfg.timezone,
     )
 
+    activity_feedback_service = ActivityFeedbackService(repository=repository)
+
     return Runtime(
         settings=cfg,
         repository=repository,
         sync_service=sync_service,
         query_service=query_service,
         planning_service=planning_service,
-        activity_feedback_service=ActivityFeedbackService(repository=repository),
+        activity_feedback_service=activity_feedback_service,
         workout_matching_service=WorkoutMatchingService(
             repository=repository,
             planning_service=planning_service,
@@ -108,6 +110,7 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
             planning_service=planning_service,
             query_service=query_service,
             plan_adherence_service=adherence_service,
+            activity_feedback_service=activity_feedback_service,
             tz=cfg.timezone,
         ),
         session_load_service=SessionLoadService(

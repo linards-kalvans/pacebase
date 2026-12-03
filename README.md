@@ -10,8 +10,8 @@ Pacebase pulls training and wellness data from Intervals.icu, persists
 immutable raw payloads with provenance, normalizes them into indexed
 SQLite tables, computes deterministic recovery and volume analytics at
 read time, and serves fitness-domain reads and local state writes over
-FastMCP stdio. The normal CLI runtime registers 66 tools: 15 always-available
-reads, 40 tools gated by the planning service, 4 activity feedback tools, and
+FastMCP stdio. The normal CLI runtime registers 67 tools: 15 always-available
+reads, 41 tools gated by the planning service, 4 activity feedback tools, and
 4 deterministic workout matching and explicit link tools, plus one each for
 adherence, coaching context, and versioned session-load projection.
 
@@ -118,10 +118,10 @@ listener is started. The factory accepts optional `planning_service`,
 `activity_feedback_service`, `workout_matching_service`,
 `plan_adherence_service`, `coaching_context_service`, and
 `session_load_service` arguments — when omitted the server exposes only the
-fifteen read tools below; the CLI runtime supplies all six, for 66 tools in
+fifteen read tools below; the CLI runtime supplies all six, for 67 tools in
 total. The planning
 service gates the planning, typed-goal, athlete-state, partial-feedback,
-lifecycle, and revision tools (forty). The activity feedback service adds the
+lifecycle, and revision tools (forty-one). The activity feedback service adds the
 four local feedback tools described below; the matching service adds
 deterministic match suggestions and explicit activity-link tools.
 The remaining services each register one read tool:
@@ -134,7 +134,9 @@ Weekly context includes today's workouts, upcoming key sessions and capped
 weekly targets. Adherence distinguishes observed values from exact weekly
 target actuals when provider coverage or manual completion history is
 uncertain. Session-load projections report ambiguous flexible-workout overlap
-instead of inferring activity matches.
+instead of inferring activity matches. Context also adds recovery quality,
+data freshness, recent local activity feedback and bounded goal progress.
+Historical requests do not reconstruct prior edits to local state.
 
 ### Read tools (always available)
 
@@ -260,7 +262,7 @@ Each metric takes its latest non-null measurement and averages only its
 earlier non-null measurements within that same interval. A missing value
 or baseline is `null`, as is the deviation when either is unavailable.
 HRV is in ms, resting heart rate in bpm, and sleep in hours. The current
-Intervals projection marks explicit `hrv_sdnn` as SDNN; generic `hrv` and
+Intervals projection marks explicit `hrvSDNN` or `hrv_sdnn` as SDNN; generic `hrv` and
 legacy rows remain type-unknown. Use `get_recovery_quality` for type-safe
 baselines and references instead of assuming all values are RMSSD.
 The legacy `sample_count` is the maximum of the per-metric counts, each

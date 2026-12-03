@@ -39,3 +39,7 @@ class NotFoundError(Exception):
 
 class ConflictError(Exception):
     """An optimistic-concurrency version check failed."""
+
+
+class SchemaVersionError(Exception):
+    """The database schema is newer than this build supports."""

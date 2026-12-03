@@ -12,6 +12,7 @@ from pacebase.domain.entities import (
     DailyWellness,
     DatasetCoverage,
     DatasetSyncAttempt,
+    Goal,
     RawPayload,
     RunStreams,
     SyncCursor,
@@ -182,6 +183,24 @@ class SyncStateWriter(Protocol):
         cursor: SyncCursor | None,
     ) -> None:
         """Atomically persist one page and advance the cursor."""
+        ...
+
+
+@runtime_checkable
+class GoalReader(Protocol):
+    """Bounded, date-ordered access to active race goals."""
+
+    async def list_upcoming_race_goals(
+        self,
+        *,
+        as_of: date,
+        limit: int,
+        offset: int = 0,
+    ) -> list[Goal]:
+        """Return active race goals on or after ``as_of`` ordered by date then id.
+
+        Callers pass ``limit + 1`` when they need to detect truncation.
+        """
         ...
 
 

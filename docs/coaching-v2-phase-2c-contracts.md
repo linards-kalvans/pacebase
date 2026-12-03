@@ -14,14 +14,27 @@ ISO local dates and the scopes `daily`, `weekly`, `season`, and `race`.
 provided, must be a positive integer and identify an existing goal. The
 response has `schema_version: "1.0"`, `scope`, `as_of`, `timezone`, `units`,
 `athlete`, `recovery`, `subjective_feedback`, `training`, `goals`, `plan`,
-`warnings`, `limitations`, and `missing`. Distances and ascent are in metres,
+`recovery_quality`, `data_quality`, `activity_feedback`, `warnings`,
+`limitations`, and `missing`. Distances and ascent are in metres,
 durations in seconds, and session counts are counts.
 
 All scopes include rolling 7- and 28-day training summaries, calendar-week
 to date, current-known active goals and upcoming races, current-known active
 plan identity, profile, constraints, recovery, and subjective feelings. Missing
 sections use null or empty values and applicable codes; recovery itself can
-report insufficient data. These feelings are not activity feedback records.
+report insufficient data. Recovery quality adds per-metric freshness, baseline
+and HRV type evidence without replacing legacy recovery. Data quality separates
+as-of observations from current operational sync status, explicitly marked by
+`operational_metadata_is_current`. Dedicated quality tools provide full detail.
+Subjective feelings and activity feedback are separate records.
+
+Activity feedback includes at most five recent records, with local RPE and
+provider perceived effort separate. Records created after the athlete-local
+end of `as_of` are excluded; at most 200 newest records are scanned, with
+`activity_feedback_scan_truncated` if the scan cannot establish completeness.
+Values and links are current stored values, not versions reconstructed as of
+the date. Unavailable feedback and expected quality-data errors are reported
+through missing and warning codes.
 
 | Scope | Additional payload |
 |---|---|
@@ -40,7 +53,7 @@ GPX XML, and full nested plans. Profile zones and HRV references are counts,
 not full details. Use dedicated tools for drill-down.
 
 Lists are capped: recent sessions 10, feelings 7, active goals 20, upcoming
-races 10, constraints 20, today's workouts 10, upcoming key sessions 5,
+races 10, activity feedback 5, goal progress 5, constraints 20, today's workouts 10, upcoming key sessions 5,
 workouts per displayed week 20, blocks 12, plan weeks 16, week targets 10,
 history periods 12, and adherence weeks 6. The separate `weekly_targets` list
 in daily and weekly scopes is also capped at 10 and has a
@@ -50,11 +63,21 @@ queries already request their cap, so a false truncation flag does not prove
 that additional source records do not exist. Truncation flags and warnings
 apply where emitted, not uniformly to every list.
 
+Daily and weekly `goals.progress` contains active volume and consistency
+goals, ranked current, future, then expired, with applicability and progress
+coverage. It scans at most 300 per type; `progress_truncated` also indicates
+an incomplete scan, not just a list exceeding five. Active goals and progress
+are current-known state, not historical snapshots.
+
 An explicit `goal_id` selects that goal in any scope. Without it, race scope
-selects the earliest upcoming active race from the fetched goals. Race
-readiness is unavailable without an eligible race, a positive distance, or
-when the race is in the past or more than 62 days away; the result gives a
-reason. Readiness uses the existing readiness service, not a new verdict.
+selects the earliest active upcoming race, ordered by target date then ID;
+`upcoming_races_truncated` detects an extra result. Race readiness requires a
+current-day assessment, an eligible running/trail race, positive distance and
+known ascent. Non-running or exclusively non-trail categories are rejected;
+unknown or mixed terrain and unspecified category carry applicability caveats.
+Unknown ascent is not treated as zero. Past dates and dates beyond 62 days
+are unavailable; the underlying readiness service also rejects same-day
+races. Responses give a reason and use the existing heuristic, not a verdict.
 
 ### Historical limitation
 
@@ -119,6 +142,33 @@ For example, call `get_coaching_context` with
 `get_plan_adherence` with
 `{"plan_id":1,"start":"2026-12-07","end":"2026-12-13","as_of":"2026-12-09"}`.
 Use the actual returned plan ID.
+
+For an MCP integrator, the following is a request and a representative
+**excerpt** from its structured tool result, not a complete response:
+
+```json
+{"name":"get_coaching_context","arguments":{"scope":"daily"}}
+```
+
+```json
+{
+  "schema_version": "1.0",
+  "scope": "daily",
+  "activity_feedback": {"recent": [], "recent_truncated": false},
+  "goals": {
+    "active": [],
+    "active_truncated": false,
+    "upcoming_races": [],
+    "upcoming_races_truncated": false,
+    "progress": [],
+    "progress_truncated": false
+  }
+}
+```
+
+The full result also contains the quality, training, plan and diagnostic
+sections described above. Empty lists here illustrate a database without those
+records; they do not prove provider coverage.
 
 ## Session-load projection
 

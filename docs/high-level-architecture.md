@@ -807,14 +807,22 @@ for the legacy aggregate flag, units, and SQLite snapshot procedure.
 
 When the factory receives a ``planning_service`` argument
 (``create_server(query_service, planning_service)``), it registers
-40 additional planning/state tools, for 55 total. These include the legacy
+41 additional planning/state tools, for 56 total. These include the legacy
 goals, plans and feelings below, typed goals, profile, constraints, plan
 lifecycle and revisions. The CLI supplies all optional services: four feedback
 tools, four matching/link tools, and one each for adherence, context and
-session load, yielding 66 tools. See the
+session load, yielding 67 tools. See the
 [Phase 1](coaching-v2-phase-1-contracts.md),
 [Phase 2](coaching-v2-phase-2-contracts.md), and
 [Phase 2c](coaching-v2-phase-2c-contracts.md) references for actual contracts.
+
+The context read composes additive recovery and data-quality evidence, local
+activity feedback, bounded goal progress and ordered upcoming races. Its
+historical date bounds observations but does not reconstruct prior local
+state. Race readiness is withheld when its trail method is inapplicable or
+required route evidence is missing. Completion of an active audited plan is
+an explicit version-checked lifecycle transition; closed plans cannot be
+edited. See the contract references for exact limitations.
 
 ### Goals (5 tools)
 

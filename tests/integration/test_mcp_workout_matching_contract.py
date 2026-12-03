@@ -160,6 +160,89 @@ async def test_find_match_link_unlink_roundtrip_over_mcp(
 
 
 @pytest.mark.asyncio
+async def test_completed_plan_keeps_read_matching_but_blocks_late_mutations(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning = _make_server(migrated_db)
+    plan = await _seed(planning, migrated_db)
+    workout_id = plan.weeks[0].workouts[0].id
+    assert workout_id is not None
+
+    activated = await _invoke(
+        server,
+        "activate_training_plan",
+        plan_id=plan.id,
+        expected_version=plan.version,
+    )
+    completed_workout = await _invoke(
+        server,
+        "update_workout_status",
+        workout_id=workout_id,
+        status="completed",
+        expected_version=activated["version"],
+        untracked=True,
+        reason="manual completion before plan completion",
+    )
+    assert completed_workout["workout"]["status"] == "completed"
+
+    completed_plan = await _invoke(
+        server,
+        "complete_training_plan",
+        plan_id=plan.id,
+        expected_version=completed_workout["plan_version"],
+    )
+    assert completed_plan["status"] == "completed"
+
+    found = await _invoke(
+        server,
+        "find_workout_activity_matches",
+        start="2026-12-07",
+        end="2026-12-13",
+        limit=10,
+    )
+    assert found["candidates"][0]["workout"]["id"] == workout_id
+
+    link_tool = await _tool(server, "link_workout_activity")
+    with pytest.raises(RuntimeError, match="completed or archived plans cannot be revised"):
+        await link_tool.run(
+            {
+                "workout_id": workout_id,
+                "activity_source": "intervals",
+                "external_activity_id": "run-1",
+                "expected_version": completed_plan["version"],
+                "reason": "late link after completion",
+            }
+        )
+
+    correction_tool = await _tool(server, "revise_training_plan")
+    with pytest.raises(RuntimeError, match="completed or archived plans cannot be revised"):
+        await correction_tool.run(
+            {
+                "plan_id": plan.id,
+                "expected_version": completed_plan["version"],
+                "changes": {
+                    "operations": [
+                        {
+                            "op": "correct_completed_workout",
+                            "workout_id": workout_id,
+                            "patch": {"duration_min_s": 2500},
+                        }
+                    ]
+                },
+                "reason": "late correction after completion",
+            }
+        )
+
+    stored = await migrated_db.get_planned_workout(workout_id)
+    assert stored is not None
+    assert stored.status == "completed"
+    assert stored.activity_source is None
+    plan_after = await planning.get_training_plan_v2(plan.id)
+    assert plan_after.status == "completed"
+    assert plan_after.version == completed_plan["version"]
+
+
+@pytest.mark.asyncio
 async def test_manual_untracked_completion_over_mcp(
     migrated_db: SQLiteRepository,
 ) -> None:

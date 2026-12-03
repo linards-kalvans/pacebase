@@ -184,13 +184,20 @@ def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
         sleep_hours = None  # malformed → None (preserve None semantic)
 
     # Preserve provenance: ``hrv`` is unlabeled (type unknown), while
-    # ``hrv_sdnn`` explicitly identifies an SDNN measurement. Never
-    # fall back between the two with truthiness — a zero is still a
-    # reported value, and mixing types would corrupt later comparisons.
+    # ``hrvSDNN`` (current API) and ``hrv_sdnn`` (legacy) explicitly
+    # identify an SDNN measurement. Never fall back between the two with
+    # truthiness — a zero is still a reported value, and mixing types
+    # would corrupt later comparisons. Blank aliases count as absent;
+    # other malformed values remain errors rather than borrowing a type.
     hrv_value: int | None = None
     hrv_type: str | None = None
-    if payload.get("hrv_sdnn") is not None:
-        hrv_value = _optional_int(payload.get("hrv_sdnn"), external_id=external_id)
+    sdnn_raw = payload.get("hrvSDNN")
+    if sdnn_raw is None or sdnn_raw == "":
+        sdnn_raw = payload.get("hrv_sdnn")
+    if sdnn_raw == "":
+        sdnn_raw = None
+    if sdnn_raw is not None:
+        hrv_value = _optional_int(sdnn_raw, external_id=external_id)
         hrv_type = "sdnn"
     elif payload.get("hrv") is not None:
         hrv_value = _optional_int(payload.get("hrv"), external_id=external_id)

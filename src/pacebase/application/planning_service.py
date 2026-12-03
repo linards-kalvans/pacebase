@@ -91,6 +91,13 @@ class _PlanningRepository(Protocol):
         limit: int = 50,
         offset: int = 0,
     ) -> list[Goal]: ...
+    async def list_upcoming_race_goals(
+        self,
+        *,
+        as_of: date,
+        limit: int,
+        offset: int = 0,
+    ) -> list[Goal]: ...
     async def soft_delete_goal(self, goal_id: int) -> None: ...
     async def goal_is_deleted(self, goal_id: int) -> bool: ...
 
@@ -2269,6 +2276,26 @@ class PlanningService:
         )
         return list(await self._repository.list_goals(**kwargs))
 
+    async def list_upcoming_race_goals(
+        self,
+        *,
+        as_of: date,
+        limit: int,
+        offset: int = 0,
+    ) -> list[Goal]:
+        """Return active race goals on or after ``as_of`` in date then ID order.
+
+        ``limit`` and ``offset`` are forwarded unchanged so callers can request
+        ``limit + 1`` when they need a truncation indicator.
+        """
+        return list(
+            await self._repository.list_upcoming_race_goals(
+                as_of=as_of,
+                limit=limit,
+                offset=offset,
+            )
+        )
+
     async def get_goal_progress(
         self,
         goal_id: int,
@@ -2472,7 +2499,8 @@ class PlanningService:
         Omitted keys keep their current value; an explicit ``null`` clears an
         optional field. Existing stable ids on blocks/weeks/targets/workouts
         are preserved. Lifecycle status is changed only through
-        ``activate_training_plan`` / ``archive_training_plan``.
+        ``activate_training_plan`` / ``complete_training_plan`` /
+        ``archive_training_plan``.
         """
         existing = await self._require_plan(plan_id)
         if existing.status in {"completed", "archived"}:
@@ -2622,6 +2650,31 @@ class PlanningService:
             plan_id, "archived", expected_version=expected_version
         )
 
+    async def complete_training_plan(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+    ) -> TrainingPlan:
+        """Complete an active plan without archiving or superseding it.
+
+        Completion is a distinct one-way lifecycle transition. It requires the
+        caller's expected version and an audited plan; unaudited legacy plans
+        are rejected rather than completed without an audit revision. A stale or
+        repeated completion fails without mutating the plan.
+        """
+        existing = await self._require_plan(plan_id)
+        self._ensure_plan_transition(existing.status, "completed")
+        if not existing.audited:
+            raise ValueError(
+                f"plan id={plan_id} is unaudited; completion requires an audited plan so "
+                "the lifecycle change is recorded in revision history. Archive this plan "
+                "or complete an audited plan instead."
+            )
+        return await self._repository.set_plan_status(
+            plan_id, "completed", expected_version=expected_version
+        )
+
     async def get_active_training_plan(
         self,
         *,
@@ -2696,7 +2749,14 @@ class PlanningService:
         confirmation. A missing plan still surfaces as ``NotFoundError``.
         """
         existing = await self._require_plan(plan_id)
+        blocking_errors: list[str] = []
+        if existing.status in {"completed", "archived"}:
+            blocking_errors.append(
+                f"plan id={plan_id} is {existing.status}; completed or archived plans "
+                "cannot be revised"
+            )
         operations, errors = _normalise_revision_operations(changes, existing)
+        errors = blocking_errors + errors
         warnings: list[str] = []
         proposed: TrainingPlan | None = None
         corrected_states: dict[int, tuple[int | None, date | None, dict[str, Any]]] = {}

@@ -14,6 +14,7 @@ reconstructed; limitation codes make that explicit.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, timedelta, tzinfo
@@ -22,12 +23,18 @@ from typing import Any, Protocol
 from pacebase.analytics.coaching_context import (
     MAX_ACTIVE_GOALS,
     MAX_CONSTRAINTS,
+    MAX_GOAL_PROGRESS,
     MAX_PLAN_WEEKS,
+    MAX_RECENT_ACTIVITY_FEEDBACK,
     MAX_RECENT_FEELINGS,
+    MAX_UPCOMING_RACES,
     SCOPES,
     CoachingContextSections,
+    GoalProgressEntry,
     build_coaching_context,
+    goal_applicability,
 )
+from pacebase.analytics.trail_readiness import RACE_METHOD
 from pacebase.domain.entities import (
     Activity,
     AthleteProfile,
@@ -46,8 +53,21 @@ WEEKLY_HISTORY_WINDOW_DAYS = 84
 UPCOMING_KEY_SESSION_WINDOW_DAYS = 21
 MAX_TARGET_DATE_OFFSET_DAYS = 3650
 SEASON_LOOKBEHIND_WEEKS = 4
+_MEASURABLE_GOAL_PAGE_SIZE = 100
+_MAX_MEASURABLE_GOAL_SCAN = 300
+_FEEDBACK_PAGE_SIZE = 50
+_MAX_FEEDBACK_SCAN = 200
 _KEY_WORKOUT_TYPES = frozenset({"intervals", "threshold", "hills", "trail", "race", "long"})
 _TODAY_WORKOUT_STATUSES = frozenset({"planned", "completed", "modified", "skipped"})
+# Trail readiness is a trail-running heuristic. These explicit surface tokens
+# mark a competition where the method does not apply; any other/unknown
+# terrain remains applicable but is qualified in the response.
+_NON_TRAIL_TERRAIN_TOKENS = frozenset(
+    {"road", "track", "pavement", "asphalt", "treadmill", "indoor"}
+)
+_TRAIL_TERRAIN_TOKENS = frozenset(
+    {"trail", "mountain", "fell", "ultra", "vertical", "hilly", "hill"}
+)
 
 
 class _CoachingContextPlanner(Protocol):
@@ -77,6 +97,14 @@ class _CoachingContextPlanner(Protocol):
         offset: int = 0,
     ) -> Sequence[Goal]: ...
 
+    async def list_upcoming_race_goals(
+        self,
+        *,
+        as_of: date,
+        limit: int,
+        offset: int = 0,
+    ) -> Sequence[Goal]: ...
+
     async def get_goal(self, goal_id: int, *, include_route: bool = False) -> Goal: ...
 
     async def get_goal_progress(self, goal_id: int, *, as_of: date | None = None) -> Any: ...
@@ -103,6 +131,10 @@ class _CoachingContextQuery(Protocol):
 
     async def recovery_status(self, *, day: date | None = None) -> Any: ...
 
+    async def recovery_quality(self, *, day: date | None = None) -> Any: ...
+
+    async def data_quality(self, *, as_of: date | None = None) -> Any: ...
+
     async def trail_race_readiness(
         self, *, race_date: date, distance_m: float, elevation_gain_m: float
     ) -> Any: ...
@@ -118,6 +150,18 @@ class _CoachingContextAdherence(Protocol):
         revision: int | None = None,
         as_of: date | None = None,
     ) -> Any: ...
+
+
+class _CoachingContextFeedback(Protocol):
+    async def list_activity_feedback(
+        self,
+        *,
+        activity_source: str | None = None,
+        external_activity_id: str | None = None,
+        planned_workout_id: int | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Sequence[Any]: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -195,11 +239,13 @@ class CoachingContextService:
         planning_service: _CoachingContextPlanner,
         query_service: _CoachingContextQuery,
         plan_adherence_service: _CoachingContextAdherence,
+        activity_feedback_service: _CoachingContextFeedback | None = None,
         tz: tzinfo,
     ) -> None:
         self._planning = planning_service
         self._query = query_service
         self._adherence = plan_adherence_service
+        self._feedback = activity_feedback_service
         self._tz = tz
 
     async def get_coaching_context(
@@ -241,18 +287,28 @@ class CoachingContextService:
 
         athlete = await self._athlete_profile(missing)
         constraints = list(
-            await self._planning.list_training_constraints(as_of=as_of, limit=MAX_CONSTRAINTS)
+            await self._planning.list_training_constraints(as_of=as_of, limit=MAX_CONSTRAINTS + 1)
         )
         recovery = await self._query.recovery_status(day=as_of)
+        recovery_quality = await self._recovery_quality_or_none(
+            as_of, missing=missing, warnings=warnings
+        )
+        data_quality = await self._data_quality_or_none(as_of, missing=missing, warnings=warnings)
         feelings = list(
             await self._planning.list_subjective_feelings(
                 end=datetime.combine(as_of, time.max, tzinfo=self._tz),
-                limit=MAX_RECENT_FEELINGS,
+                limit=MAX_RECENT_FEELINGS + 1,
             )
         )
-        goals = list(await self._planning.list_goals(status="active", limit=MAX_ACTIVE_GOALS))
-        upcoming_races = self._upcoming_races(goals, as_of=as_of)
-        selected_goal, goal_progress, selected_missing = await self._selected_goal(
+        activity_feedback = await self._recent_activity_feedback(
+            as_of=as_of, missing=missing, warnings=warnings
+        )
+        goals = list(await self._planning.list_goals(status="active", limit=MAX_ACTIVE_GOALS + 1))
+        upcoming_races = await self._upcoming_races(as_of=as_of)
+        goal_progress, goal_progress_truncated = await self._measurable_goal_progress(
+            scope=scope, as_of=as_of, missing=missing, warnings=warnings
+        )
+        selected_goal, selected_goal_progress, selected_missing = await self._selected_goal(
             goal_id=goal_id,
             scope=scope,
             as_of=as_of,
@@ -310,7 +366,10 @@ class CoachingContextService:
             athlete=athlete,
             constraints=constraints,
             recovery=recovery,
+            recovery_quality=recovery_quality,
+            data_quality=data_quality,
             feelings=feelings,
+            activity_feedback=activity_feedback,
             rolling_windows=rolling.windows,
             calendar_week=calendar_week,
             recent_sessions=recent_sessions,
@@ -318,8 +377,10 @@ class CoachingContextService:
             athlete_summary=athlete_summary,
             active_goals=goals,
             upcoming_races=upcoming_races,
+            goal_progress=goal_progress,
+            goal_progress_truncated=goal_progress_truncated,
             selected_goal=selected_goal,
-            selected_goal_progress=goal_progress,
+            selected_goal_progress=selected_goal_progress,
             plan=plan,
             plan_weeks=scope_weeks,
             plan_blocks=list(plan.blocks) if plan is not None else (),
@@ -358,15 +419,192 @@ class CoachingContextService:
             missing.add("athlete_profile")
             return None
 
-    def _upcoming_races(self, goals: Sequence[Goal], *, as_of: date) -> list[Goal]:
-        races = [
-            goal
-            for goal in goals
-            if goal.goal_type == "race"
-            and goal.target_date is not None
-            and goal.target_date >= as_of
-        ]
-        return sorted(races, key=lambda goal: (goal.target_date, goal.id or 0))
+    async def _recovery_quality_or_none(
+        self,
+        as_of: date,
+        *,
+        missing: set[str],
+        warnings: set[str],
+    ) -> Any:
+        """Compose recovery quality, degrading to null on expected data errors.
+
+        Only data-contract errors become a missing section; programming errors
+        still propagate so defects are not silently hidden.
+        """
+        try:
+            return await self._query.recovery_quality(day=as_of)
+        except TypeError, ValueError, NotFoundError:
+            missing.add("recovery_quality")
+            warnings.add("recovery_quality_unavailable")
+            return None
+
+    async def _data_quality_or_none(
+        self,
+        as_of: date,
+        *,
+        missing: set[str],
+        warnings: set[str],
+    ) -> Any:
+        """Compose as-of data quality, degrading to null on expected data errors."""
+        try:
+            return await self._query.data_quality(as_of=as_of)
+        except TypeError, ValueError, NotFoundError:
+            missing.add("data_quality")
+            warnings.add("data_quality_unavailable")
+            return None
+
+    async def _upcoming_races(self, *, as_of: date) -> list[Goal]:
+        """Return active upcoming race goals in date then ID order.
+
+        The repository query already filters active upcoming races and orders
+        by ``(target_date, id)``, so the first row is the earliest race
+        regardless of insertion order. One extra row is requested so the
+        serializer can report truncation truthfully without a scan cap.
+        """
+        return list(
+            await self._planning.list_upcoming_race_goals(
+                as_of=as_of,
+                limit=MAX_UPCOMING_RACES + 1,
+            )
+        )
+
+    async def _measurable_goal_progress(
+        self,
+        *,
+        scope: str,
+        as_of: date,
+        missing: set[str],
+        warnings: set[str],
+    ) -> tuple[list[GoalProgressEntry], bool]:
+        """Fetch bounded progress for active volume and consistency goals.
+
+        Goals are scanned across both types, then ranked current-first so a
+        bounded daily/weekly view does not drop an applicable current goal in
+        favour of future or expired ones. Missing data errors degrade to codes.
+        """
+        if scope not in {"daily", "weekly"}:
+            return [], False
+        candidates: list[Goal] = []
+        scan_incomplete = False
+        for goal_type in ("volume", "consistency"):
+            offset = 0
+            scanned = 0
+            exhausted = False
+            while scanned < _MAX_MEASURABLE_GOAL_SCAN:
+                page = list(
+                    await self._planning.list_goals(
+                        status="active",
+                        goal_type=goal_type,
+                        limit=_MEASURABLE_GOAL_PAGE_SIZE,
+                        offset=offset,
+                    )
+                )
+                if not page:
+                    exhausted = True
+                    break
+                scanned += len(page)
+                offset += len(page)
+                candidates.extend(page)
+                if len(page) < _MEASURABLE_GOAL_PAGE_SIZE:
+                    exhausted = True
+                    break
+            if not exhausted:
+                remainder = list(
+                    await self._planning.list_goals(
+                        status="active",
+                        goal_type=goal_type,
+                        limit=1,
+                        offset=offset,
+                    )
+                )
+                if remainder:
+                    scan_incomplete = True
+
+        unique: list[Goal] = []
+        seen: set[int] = set()
+        for goal in candidates:
+            if goal.id is None or goal.id in seen:
+                continue
+            seen.add(goal.id)
+            unique.append(goal)
+
+        rank = {"current": 0, "future": 1, "expired": 2}
+        unique.sort(
+            key=lambda goal: (
+                rank[goal_applicability(goal, as_of=as_of)],
+                goal.effective_start or as_of,
+                goal.id or 0,
+            )
+        )
+        truncated = scan_incomplete or len(unique) > MAX_GOAL_PROGRESS
+        unique = unique[:MAX_GOAL_PROGRESS]
+
+        entries: list[GoalProgressEntry] = []
+        for goal in unique:
+            assert goal.id is not None
+            try:
+                progress = await self._planning.get_goal_progress(goal.id, as_of=as_of)
+            except TypeError, ValueError, NotFoundError:
+                missing.add("goal_progress")
+                warnings.add("goal_progress_unavailable")
+                continue
+            entries.append(GoalProgressEntry(goal=goal, progress=progress))
+        return entries, truncated
+
+    async def _recent_activity_feedback(
+        self,
+        *,
+        as_of: date,
+        missing: set[str],
+        warnings: set[str],
+    ) -> list[Any]:
+        """Return bounded recent activity feedback at or before ``as_of``.
+
+        The repository is ordered newest-first and has no date predicate, so
+        pages are filtered by the as-of end instant and bounded by a scan cap.
+        Historical context must never include feedback created after its day.
+        """
+        if self._feedback is None:
+            missing.add("activity_feedback")
+            warnings.add("activity_feedback_unavailable")
+            return []
+        cutoff = datetime.combine(as_of, time.max, tzinfo=self._tz)
+        collected: list[Any] = []
+        offset = 0
+        scanned = 0
+        exhausted = False
+        try:
+            while scanned < _MAX_FEEDBACK_SCAN:
+                page = list(
+                    await self._feedback.list_activity_feedback(
+                        limit=_FEEDBACK_PAGE_SIZE,
+                        offset=offset,
+                    )
+                )
+                if not page:
+                    exhausted = True
+                    break
+                scanned += len(page)
+                offset += len(page)
+                for view in page:
+                    created = view.feedback.created_at
+                    if created is not None and created > cutoff:
+                        continue
+                    collected.append(view)
+                    if len(collected) > MAX_RECENT_ACTIVITY_FEEDBACK:
+                        break
+                if len(collected) > MAX_RECENT_ACTIVITY_FEEDBACK:
+                    break
+                if len(page) < _FEEDBACK_PAGE_SIZE:
+                    exhausted = True
+                    break
+        except TypeError, ValueError, NotFoundError:
+            missing.add("activity_feedback")
+            warnings.add("activity_feedback_unavailable")
+            return []
+        if not exhausted and len(collected) <= MAX_RECENT_ACTIVITY_FEEDBACK:
+            warnings.add("activity_feedback_scan_truncated")
+        return collected
 
     async def _selected_goal(
         self,
@@ -538,6 +776,54 @@ class CoachingContextService:
             return None
         return result.payload
 
+    def _readiness_applicability(self, goal: Goal) -> tuple[bool, tuple[str, ...]]:
+        """Return whether the trail-readiness method applies to this race.
+
+        A non-running sport category or a purely non-trail surface makes the
+        trail-specific method inapplicable. Unknown sport category, unknown
+        terrain, unrecognized terrain and mixed trail/road surfaces stay
+        applicable but are qualified rather than silently assumed.
+        """
+        category = goal.category.strip().lower() if isinstance(goal.category, str) else None
+        if category is not None and category != "running":
+            return False, ("sport_category_not_running",)
+
+        caveats: list[str] = []
+        if category is None:
+            caveats.append("sport_category_unspecified")
+
+        tokens = {
+            token
+            for token in re.split(r"[^a-z0-9]+", (goal.terrain or "").strip().lower())
+            if token
+        }
+        non_trail = tokens & _NON_TRAIL_TERRAIN_TOKENS
+        trail = tokens & _TRAIL_TERRAIN_TOKENS
+        if non_trail and trail:
+            caveats.append("terrain_mixed")
+        elif non_trail:
+            return False, (*caveats, "terrain_not_trail")
+        elif not tokens:
+            caveats.append("terrain_unspecified")
+        elif not trail:
+            caveats.append("terrain_unrecognized")
+        return True, tuple(caveats)
+
+    def _readiness_applicability_payload(
+        self,
+        goal: Goal,
+        *,
+        applicable: bool,
+        caveats: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        return {
+            "method": RACE_METHOD,
+            "sport_category": goal.category,
+            "terrain": goal.terrain,
+            "method_applicable": applicable,
+            "caveats": sorted({caveat for caveat in caveats if caveat}),
+        }
+
     async def _race_readiness(
         self,
         *,
@@ -577,11 +863,41 @@ class CoachingContextService:
         if goal.distance_m is None or goal.distance_m <= 0:
             limitations.add("race_distance_missing")
             return {"available": False, "reason": "race_distance_missing"}
+
+        applicable, applicability_caveats = self._readiness_applicability(goal)
+        if not applicable:
+            if "sport_category_not_running" in applicability_caveats:
+                reason = "race_category_inapplicable"
+            else:
+                reason = "race_terrain_inapplicable"
+            limitations.add(reason)
+            return {
+                "available": False,
+                "reason": reason,
+                "applicability": self._readiness_applicability_payload(
+                    goal, applicable=False, caveats=applicability_caveats
+                ),
+            }
+        if goal.ascent_m is None:
+            # Unknown elevation is not a flat course: withhold the vertical
+            # evidence instead of substituting an implicit zero.
+            limitations.add("race_elevation_missing")
+            return {
+                "available": False,
+                "reason": "race_elevation_missing",
+                "applicability": self._readiness_applicability_payload(
+                    goal,
+                    applicable=True,
+                    caveats=[*applicability_caveats, "elevation_unknown"],
+                ),
+            }
+        for caveat in applicability_caveats:
+            limitations.add(f"race_{caveat}")
         try:
             result = await self._query.trail_race_readiness(
                 race_date=goal.target_date,
                 distance_m=goal.distance_m,
-                elevation_gain_m=goal.ascent_m or 0.0,
+                elevation_gain_m=goal.ascent_m,
             )
         except ValueError:
             limitations.add("readiness_unavailable")
@@ -589,6 +905,10 @@ class CoachingContextService:
         return {
             "available": True,
             "method": result.method,
+            "applicability": self._readiness_applicability_payload(
+                goal, applicable=True, caveats=applicability_caveats
+            ),
+            "score_semantics": "heuristic_evidence_not_probability",
             "suitability": result.suitability,
             "confidence": result.confidence,
             "evidence_score": result.evidence_score,
