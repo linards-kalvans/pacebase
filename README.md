@@ -396,10 +396,16 @@ code (0 clean, 1 provider failure, 2 partial or invalid range). A new source-onl
 bootstrap cannot reconstruct local goals, GPX, plans, profile or feelings.
 Logical coaching-only export/import is not implemented.
 
-Runtime startup automatically migrates SQLite through schema v10. Take a
-validated snapshot before upgrading; rollback means stopping writers and
-restoring a verified pre-upgrade backup with the previous application version,
-not running a downgrade migration. Changes after the snapshot are not retained.
+Runtime startup automatically migrates SQLite through schema v11. Schema v11
+repairs the dataset attempt failure column: a v10 database that carries
+`dataset_sync_attempts.error_summary` is renamed to `error_reason` with its
+stored values intact, a normal v10 database with `error_reason` is left
+unchanged, and an ambiguous shape (both columns or neither) fails startup
+without changing the schema or version. Column names are compared with
+SQLite's ASCII-only case folding. Take a validated snapshot before
+upgrading; rollback means stopping writers and restoring a verified pre-upgrade
+backup with the previous application version, not running a downgrade
+migration. Changes after the snapshot are not retained.
 See the [Phase 2 migration notes](docs/coaching-v2-phase-2-contracts.md#retention-migration-and-compatibility).
 
 ## Verification

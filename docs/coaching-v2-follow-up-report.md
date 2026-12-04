@@ -21,3 +21,21 @@ was performed. Contract details and limits are in the
 [Phase 1](coaching-v2-phase-1-contracts.md),
 [Phase 2](coaching-v2-phase-2-contracts.md), and
 [Phase 2c](coaching-v2-phase-2c-contracts.md) references.
+
+## v11 migration incident
+
+During v11 implementation, full-suite CLI tests likely opened the repository's
+default database and ran the v11 migration without the planned pre-upgrade
+backup. This attribution is probable, not proven. The current live database
+is at v11. The sync timer was paused during investigation, then resumed; the
+subsequent sync service run reported success.
+
+A post-upgrade online SQLite backup was created at
+`/home/linards/pacebase-backups/20261204T110735/pacebase-post-v11.db`.
+Its `integrity_check` returned `ok`, `foreign_key_check` reported no
+violations, and service reads on an isolated copy succeeded. This backup is
+not a pre-upgrade rollback.
+
+Test isolation was hardened with a temporary working directory and environment
+and tests-only guards. The full suite passed 1,001 tests with an explicit
+temporary environment.

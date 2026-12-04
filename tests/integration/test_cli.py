@@ -10,16 +10,42 @@ Covers:
 - argparse subcommands sync and serve
 """
 
+import dataclasses
+import os
 from datetime import UTC
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from pacebase import cli
 from pacebase.application.planning_service import PlanningService  # type: ignore[import-untyped]
 from pacebase.application.query_service import QueryService  # type: ignore[import-untyped]
 from pacebase.application.sync_service import SyncOutcome  # type: ignore[import-untyped]
 from pacebase.cli import main  # type: ignore[import-untyped]
+from pacebase.config import load_settings  # type: ignore[import-untyped]
 from tests.integration.conftest import FakeReader
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_LIVE_DATABASE = _REPO_ROOT / "pacebase.db"
+_LIVE_DATABASE_FILES = (
+    _LIVE_DATABASE,
+    Path(f"{_LIVE_DATABASE}-wal"),
+    Path(f"{_LIVE_DATABASE}-shm"),
+)
+
+
+def _live_database_snapshot() -> dict[Path, tuple[int, int, int] | None]:
+    """Metadata for the live database and WAL/SHM sidecars (no content reads)."""
+    snapshot: dict[Path, tuple[int, int, int] | None] = {}
+    for path in _LIVE_DATABASE_FILES:
+        if path.exists():
+            stat = path.stat()
+            snapshot[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
+        else:
+            snapshot[path] = None
+    return snapshot
+
 
 # ---------------------------------------------------------------------------
 # Fake runtime factory
@@ -209,6 +235,88 @@ def test_serve_subcommand_runs_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
 
     result = main(argv=["serve"])
     assert result == 0
+
+
+def test_serve_default_runtime_never_touches_live_database(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Regression: ``serve`` with no explicit DB path must not open ``./pacebase.db``.
+
+    The autouse isolation fixture in ``tests/conftest.py`` must redirect
+    ``PACEBASE_DATABASE_PATH`` to a per-test temporary file before the real
+    composition root runs. Without it, ``main(["serve"])`` would migrate the
+    developer's live database.
+    """
+    isolated_raw = os.environ.get("PACEBASE_DATABASE_PATH")
+    assert isolated_raw, "autouse test isolation must set PACEBASE_DATABASE_PATH"
+    isolated_path = Path(isolated_raw)
+    assert isolated_path == tmp_path / "pacebase-test.db"
+    assert isolated_path.resolve() != _LIVE_DATABASE.resolve()
+
+    before = _live_database_snapshot()
+
+    class FakeServer:
+        async def run(self, **kwargs: Any) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "pacebase.adapters.mcp.server.create_server",
+        lambda _qs: FakeServer(),
+    )
+    monkeypatch.setenv("INTERVALS_API_KEY", "test-key")
+
+    assert main(argv=["serve"]) == 0
+
+    assert isolated_path.exists(), "serve must create its database at the isolated path"
+    assert _live_database_snapshot() == before, (
+        "serve must not modify the live pacebase database or its WAL/SHM sidecars"
+    )
+
+
+async def test_build_runtime_without_database_env_uses_isolated_cwd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deleting ``PACEBASE_DATABASE_PATH`` must not fall back to the live database.
+
+    The session-wide temporary working directory makes the relative production
+    default resolve outside the repository even when the env var is gone.
+    """
+    monkeypatch.delenv("PACEBASE_DATABASE_PATH", raising=False)
+    before = _live_database_snapshot()
+
+    runtime = await cli.build_runtime()
+    try:
+        configured = Path(runtime.settings.database_path)
+        resolved = configured if configured.is_absolute() else Path.cwd() / configured
+        assert resolved.resolve() != _LIVE_DATABASE.resolve()
+        assert resolved.exists(), "runtime must create its database in the isolated cwd"
+    finally:
+        await runtime.aclose()
+
+    assert _live_database_snapshot() == before
+
+
+async def test_build_runtime_rejects_explicit_live_database_path() -> None:
+    """A configured production database path must be rejected before opening it."""
+    settings = dataclasses.replace(load_settings(), database_path=_LIVE_DATABASE)
+    before = _live_database_snapshot()
+
+    with pytest.raises(AssertionError, match="live pacebase database"):
+        await cli.build_runtime(settings=settings)
+
+    assert _live_database_snapshot() == before
+
+
+async def test_build_runtime_allows_explicit_temporary_database(tmp_path: Path) -> None:
+    """Guard must not block tests that pass an explicit temporary path."""
+    settings = dataclasses.replace(load_settings(), database_path=tmp_path / "explicit.db")
+
+    runtime = await cli.build_runtime(settings=settings)
+    try:
+        assert (tmp_path / "explicit.db").exists()
+    finally:
+        await runtime.aclose()
 
 
 def test_serve_subcommand_passes_planning_service_to_create_server(

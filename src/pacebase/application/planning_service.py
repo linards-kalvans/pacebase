@@ -164,6 +164,7 @@ class _PlanningRepository(Protocol):
         warnings: Sequence[str] = (),
         allow_completed_correction: bool = False,
         allow_archived_correction: bool = False,
+        reassigned_activity_links: frozenset[tuple[str, str]] = frozenset(),
     ) -> PlanRevision: ...
     async def get_plan_revision(self, plan_id: int, revision: int) -> PlanRevision | None: ...
     async def get_plan_revision_by_idempotency_key(
@@ -824,6 +825,7 @@ class PlanRevisionValidation:
     operations: list[dict[str, Any]]
     diff: dict[str, object]
     proposed_plan: TrainingPlan | None
+    reassigned_activity_links: frozenset[tuple[str, str]] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -1537,20 +1539,45 @@ def _apply_revision_operations(
     operations: Sequence[Mapping[str, Any]],
     *,
     now: datetime,
-) -> tuple[TrainingPlan, list[str], dict[int, tuple[int | None, date | None, dict[str, Any]]]]:
+) -> tuple[
+    TrainingPlan,
+    list[str],
+    dict[int, tuple[int | None, date | None, dict[str, Any]]],
+    frozenset[int],
+]:
     current = plan
     errors: list[str] = []
     corrected_states: dict[int, tuple[int | None, date | None, dict[str, Any]]] = {}
+    protected_ids = set(_protected_workout_state(plan))
+    protected_states: dict[int, tuple[int | None, date | None, dict[str, Any]] | None] = {
+        workout_id: state for workout_id, state in _workout_state_by_id(plan).items()
+    }
+    tainted_ids: set[int] = set()
     for index, operation in enumerate(operations):
         try:
             current, corrected_id = _apply_revision_op(current, operation, now=now)
-            if corrected_id is not None:
-                state = _workout_state_by_id(current).get(corrected_id)
-                if state is not None:
-                    corrected_states[corrected_id] = state
         except (TypeError, ValueError) as exc:
             errors.append(f"operation[{index}] ({operation['op']}): {exc}")
-    return current, errors, corrected_states
+            continue
+        states = (
+            _workout_state_by_id(current) if (corrected_id is not None or protected_ids) else {}
+        )
+        if corrected_id is not None:
+            state = states.get(corrected_id)
+            if state is not None:
+                corrected_states[corrected_id] = state
+        # A later explicit correction must not launder an earlier structural
+        # edit to the same protected workout: every protected-state change has
+        # to come from an operation that explicitly targets that workout.
+        for workout_id in protected_ids:
+            previous_state = protected_states.get(workout_id)
+            updated_state = states.get(workout_id)
+            if updated_state == previous_state:
+                continue
+            protected_states[workout_id] = updated_state
+            if corrected_id != workout_id:
+                tainted_ids.add(workout_id)
+    return current, errors, corrected_states, frozenset(tainted_ids)
 
 
 def _activity_link_owners(plan: TrainingPlan) -> dict[tuple[str, str], int | None]:
@@ -1627,6 +1654,7 @@ def _protected_workout_errors(
     after: TrainingPlan,
     *,
     corrected_states: Mapping[int, tuple[int | None, date | None, dict[str, Any]]],
+    tainted_ids: frozenset[int] = frozenset(),
 ) -> list[str]:
     before_workouts = _protected_workout_state(before)
     before_by_id = {
@@ -1641,33 +1669,40 @@ def _protected_workout_errors(
         label = "completed" if before_by_id[workout_id].status == "completed" else "activity-linked"
         after_state = after_workouts.get(workout_id)
         expected_state = corrected_states.get(workout_id)
+        error: str | None = None
         if expected_state is not None:
-            if after_state == expected_state:
-                continue
-            errors.append(
-                f"{label} workout id={workout_id} can only be changed by its "
-                "explicit correction operation"
-            )
-            continue
-        if after_state is None:
-            errors.append(
+            if after_state != expected_state:
+                error = (
+                    f"{label} workout id={workout_id} can only be changed by its "
+                    "explicit correction operation"
+                )
+        elif after_state is None:
+            error = (
                 f"{label} workout id={workout_id} cannot be removed; use "
                 "correct_completed_workout for an explicit audited correction"
             )
-            continue
-        before_week_id, before_week_start, before_payload = before_state
-        after_week_id, after_week_start, after_payload = after_state
-        if before_week_id != after_week_id or before_week_start != after_week_start:
+        else:
+            before_week_id, before_week_start, before_payload = before_state
+            after_week_id, after_week_start, after_payload = after_state
+            if before_week_id != after_week_id or before_week_start != after_week_start:
+                error = (
+                    f"{label} workout id={workout_id} cannot be moved to another "
+                    "week or have its parent week rescheduled; use "
+                    "correct_completed_workout for an explicit audited correction"
+                )
+            elif before_payload != after_payload:
+                error = (
+                    f"{label} workout id={workout_id} cannot be silently modified; "
+                    "use correct_completed_workout for an explicit audited correction"
+                )
+        if error is not None:
+            errors.append(error)
+        elif workout_id in tainted_ids:
+            # The final state matched an explicit correction, but an earlier
+            # non-correction operation changed this protected workout.
             errors.append(
-                f"{label} workout id={workout_id} cannot be moved to another "
-                "week or have its parent week rescheduled; use "
-                "correct_completed_workout for an explicit audited correction"
-            )
-            continue
-        if before_payload != after_payload:
-            errors.append(
-                f"{label} workout id={workout_id} cannot be silently modified; "
-                "use correct_completed_workout for an explicit audited correction"
+                f"{label} workout id={workout_id} can only be changed by its "
+                "explicit correction operation"
             )
     return errors
 
@@ -2896,11 +2931,16 @@ class PlanningService:
         errors = blocking_errors + errors
         warnings: list[str] = []
         proposed: TrainingPlan | None = None
+        reassigned_links: frozenset[tuple[str, str]] = frozenset()
         corrected_states: dict[int, tuple[int | None, date | None, dict[str, Any]]] = {}
+        tainted_protected_ids: frozenset[int] = frozenset()
         if not errors:
-            proposed, apply_errors, corrected_states = _apply_revision_operations(
-                existing, operations, now=self._clock.now(self._tz)
-            )
+            (
+                proposed,
+                apply_errors,
+                corrected_states,
+                tainted_protected_ids,
+            ) = _apply_revision_operations(existing, operations, now=self._clock.now(self._tz))
             errors.extend(apply_errors)
             if not errors:
                 try:
@@ -2908,13 +2948,19 @@ class PlanningService:
                 except (TypeError, ValueError) as exc:
                     errors.append(str(exc))
                 errors.extend(
-                    _protected_workout_errors(existing, proposed, corrected_states=corrected_states)
+                    _protected_workout_errors(
+                        existing,
+                        proposed,
+                        corrected_states=corrected_states,
+                        tainted_ids=tainted_protected_ids,
+                    )
                 )
+                reassigned_links = _reassigned_activity_links(existing, proposed)
                 errors.extend(
                     await self._workout_link_validation_errors(
                         existing,
                         proposed,
-                        reassigned_links=_reassigned_activity_links(existing, proposed),
+                        reassigned_links=reassigned_links,
                     )
                 )
                 if proposed.goal_ids != existing.goal_ids:
@@ -2947,6 +2993,7 @@ class PlanningService:
             operations=operations,
             diff=diff,
             proposed_plan=proposed if not errors else None,
+            reassigned_activity_links=reassigned_links,
         )
 
     async def revise_training_plan(
@@ -3017,6 +3064,7 @@ class PlanningService:
             request_fingerprint=fingerprint,
             changes=validation.operations,
             warnings=validation.warnings,
+            reassigned_activity_links=validation.reassigned_activity_links,
         )
         assert revision.snapshot is not None
         return PlanRevisionResult(

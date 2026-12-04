@@ -2005,6 +2005,7 @@ class SQLiteRepository:
         warnings: Sequence[str] = (),
         allow_completed_correction: bool = False,
         allow_archived_correction: bool = False,
+        reassigned_activity_links: frozenset[tuple[str, str]] = frozenset(),
     ) -> PlanRevision:
         """Serialize revision writes on this connection.
 
@@ -2016,7 +2017,11 @@ class SQLiteRepository:
 
         ``allow_completed_correction`` / ``allow_archived_correction`` are set
         only by the explicit correction service paths; ordinary revisions keep
-        rejecting completed and archived plans.
+        rejecting completed and archived plans. ``reassigned_activity_links``
+        lists identities whose owning workout changes in this revision so only
+        those stored links are cleared before the structural rewrite, letting
+        an activity move between workouts without tripping the partial unique
+        index.
         """
         return await self._apply_plan_revision_locked(
             plan,
@@ -2030,6 +2035,7 @@ class SQLiteRepository:
             warnings=warnings,
             allow_completed_correction=allow_completed_correction,
             allow_archived_correction=allow_archived_correction,
+            reassigned_activity_links=reassigned_activity_links,
         )
 
     async def _clear_plan_activity_links_locked(self, plan_id: int) -> None:
@@ -2048,6 +2054,27 @@ class SQLiteRepository:
             (int(plan_id),),
         )
 
+    async def _clear_reassigned_activity_links_locked(
+        self, plan_id: int, identities: frozenset[tuple[str, str]]
+    ) -> None:
+        """Clear only moved activity links for a plan inside the caller's transaction.
+
+        Ordinary revisions use this so an activity can be unlinked from one
+        workout and linked to another in a single audited revision. Only the
+        identities whose owner changes are cleared; unrelated links stay
+        untouched and the final structural rewrite re-applies the proposed
+        owners. The partial unique index remains the last-resort guard.
+        """
+        for activity_source, external_activity_id in identities:
+            await self._db.execute(
+                "UPDATE planned_workouts SET activity_source = NULL, "
+                "external_activity_id = NULL, link_method = NULL, linked_at = NULL, "
+                "completion_method = NULL "
+                "WHERE activity_source = ? AND external_activity_id = ? AND week_id IN "
+                "(SELECT id FROM plan_weeks WHERE plan_id = ?)",
+                (activity_source, external_activity_id, int(plan_id)),
+            )
+
     async def _apply_plan_revision_locked(
         self,
         plan: TrainingPlan,
@@ -2062,6 +2089,7 @@ class SQLiteRepository:
         warnings: Sequence[str] = (),
         allow_completed_correction: bool = False,
         allow_archived_correction: bool = False,
+        reassigned_activity_links: frozenset[tuple[str, str]] = frozenset(),
     ) -> PlanRevision:
         """Atomically apply an immutable plan revision.
 
@@ -2109,6 +2137,13 @@ class SQLiteRepository:
                 # the partial unique index never observes a transient double
                 # assignment while workouts are rewritten in structural order.
                 await self._clear_plan_activity_links_locked(plan_id)
+            elif reassigned_activity_links:
+                # Ordinary revisions use the same ordering guarantee but clear
+                # only the identities whose owner actually changes, so an
+                # unrelated stored link cannot be dropped by the rewrite.
+                await self._clear_reassigned_activity_links_locked(
+                    plan_id, reassigned_activity_links
+                )
             await self._replace_v2_structure_locked(
                 plan,
                 expected_version=expected_version,

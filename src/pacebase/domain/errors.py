@@ -43,3 +43,7 @@ class ConflictError(Exception):
 
 class SchemaVersionError(Exception):
     """The database schema is newer than this build supports."""
+
+
+class SchemaRepairError(Exception):
+    """A database schema shape is ambiguous and cannot be repaired safely."""

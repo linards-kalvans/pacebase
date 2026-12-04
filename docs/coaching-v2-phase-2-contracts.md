@@ -236,7 +236,13 @@ feeling rows; no feedback records are fabricated.
 Schema v10 adds nullable activity identity, link method, linked timestamp, and
 completion method columns to planned workouts, plus an identity index and a
 partial unique index. Existing workouts acquire no invented links or
-completions. Each migration and its `user_version` update commit atomically.
+completions. Schema v11 repairs the dataset attempt failure column: databases
+that carry the legacy `dataset_sync_attempts.error_summary` column are renamed
+to `error_reason` with stored values kept, databases that already have
+`error_reason` are unchanged, and a database with both columns or neither
+fails startup with its schema and `user_version` untouched. Column names use
+SQLite's ASCII-only case folding, so non-ASCII lookalikes stay distinct. Each
+migration and its `user_version` update commit atomically.
 The migration code does not create a backup: make a consistent SQLite backup
 before upgrading, and verify it independently. Archival and revision snapshots
 are not backups.

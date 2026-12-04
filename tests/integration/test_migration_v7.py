@@ -156,7 +156,7 @@ async def test_v7_upgrades_populated_database_without_inventing_plan_state(
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 10
+        assert version_row[0] == 11
         assert await _legacy_snapshot(db) == before
         await _assert_v7_legacy_plan_untouched(db)
 

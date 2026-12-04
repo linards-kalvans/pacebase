@@ -11,14 +11,49 @@ from typing import Any
 import pytest
 import pytest_asyncio
 
+from pacebase import cli
 from pacebase.adapters.sqlite.database import (  # type: ignore[import-untyped]
     open_database,
     run_migrations,
 )
 from pacebase.adapters.sqlite.repositories import SQLiteRepository  # type: ignore[import-untyped]
+from pacebase.config import load_settings  # type: ignore[import-untyped]
 from pacebase.domain.entities import RunStreams  # type: ignore[import-untyped]
 from pacebase.domain.errors import SourceTransportError  # type: ignore[import-untyped]
 from pacebase.domain.types import Page  # type: ignore[import-untyped]
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_LIVE_DATABASE = _REPO_ROOT / "pacebase.db"
+_LIVE_DATABASE_PATHS = frozenset(
+    path.resolve()
+    for path in (
+        _LIVE_DATABASE,
+        Path(f"{_LIVE_DATABASE}-wal"),
+        Path(f"{_LIVE_DATABASE}-shm"),
+    )
+)
+
+
+def _resolved_database_path(settings: Any) -> Path:
+    cfg = settings or load_settings()
+    target = Path(cfg.database_path).expanduser()
+    if not target.is_absolute():
+        target = Path.cwd() / target
+    return target.resolve()
+
+
+_real_build_runtime = cli.build_runtime
+
+
+async def _guard_build_runtime(settings: Any = None) -> Any:
+    """Tests-only guard: never let ``build_runtime`` open the live database."""
+    target = _resolved_database_path(settings)
+    if target in _LIVE_DATABASE_PATHS:
+        raise AssertionError(f"refusing to open the live pacebase database during tests: {target}")
+    return await _real_build_runtime(settings)
+
+
+cli.build_runtime = _guard_build_runtime
 
 
 @pytest_asyncio.fixture
