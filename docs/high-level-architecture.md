@@ -807,11 +807,11 @@ for the legacy aggregate flag, units, and SQLite snapshot procedure.
 
 When the factory receives a ``planning_service`` argument
 (``create_server(query_service, planning_service)``), it registers
-41 additional planning/state tools, for 56 total. These include the legacy
+43 additional planning/state tools, for 58 total. These include the legacy
 goals, plans and feelings below, typed goals, profile, constraints, plan
 lifecycle and revisions. The CLI supplies all optional services: four feedback
 tools, four matching/link tools, and one each for adherence, context and
-session load, yielding 67 tools. See the
+session load, yielding 69 tools. See the
 [Phase 1](coaching-v2-phase-1-contracts.md),
 [Phase 2](coaching-v2-phase-2-contracts.md), and
 [Phase 2c](coaching-v2-phase-2c-contracts.md) references for actual contracts.

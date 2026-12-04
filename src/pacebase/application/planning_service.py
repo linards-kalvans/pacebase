@@ -18,7 +18,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Protocol
@@ -81,7 +81,12 @@ class _PlanningRepository(Protocol):
     """
 
     # Goals
+    # ``update_goal_atomic`` re-reads the latest active goal and writes the
+    # merged result in one transaction. Adapters must implement it: silently
+    # degrading to a non-atomic read-modify-write would lose concurrent
+    # patches, so no fallback is provided.
     async def save_goal(self, goal: Goal) -> Goal: ...
+    async def update_goal_atomic(self, goal_id: int, apply: Callable[[Goal], Goal]) -> Goal: ...
     async def get_goal(self, goal_id: int) -> Goal | None: ...
     async def list_goals(
         self,
@@ -157,6 +162,8 @@ class _PlanningRepository(Protocol):
         request_fingerprint: str,
         changes: object,
         warnings: Sequence[str] = (),
+        allow_completed_correction: bool = False,
+        allow_archived_correction: bool = False,
     ) -> PlanRevision: ...
     async def get_plan_revision(self, plan_id: int, revision: int) -> PlanRevision | None: ...
     async def get_plan_revision_by_idempotency_key(
@@ -216,6 +223,9 @@ class _PlanningRepository(Protocol):
         *,
         idempotency_key: str | None = None,
         request_fingerprint: str | None = None,
+    ) -> SubjectiveFeeling: ...
+    async def update_feeling_atomic(
+        self, feeling_id: int, apply: Callable[[SubjectiveFeeling], SubjectiveFeeling]
     ) -> SubjectiveFeeling: ...
     async def get_feeling(self, feeling_id: int) -> SubjectiveFeeling | None: ...
     async def list_feelings(
@@ -476,6 +486,21 @@ _REVISION_OP_KEYS: dict[str, frozenset[str]] = {
     "unlink_workout_activity": frozenset({"op", "workout_id", "id"}),
     "update_workout_status": frozenset({"op", "workout_id", "id", "status", "untracked"}),
 }
+
+# The only operations permitted by the explicit completed-plan correction path.
+# Structural edits (blocks/weeks/targets/workout fields), lifecycle changes and
+# rescheduling stay forbidden on a completed plan.
+_COMPLETED_CORRECTION_OPS = frozenset(
+    {
+        "link_workout_activity",
+        "unlink_workout_activity",
+        "update_workout_status",
+    }
+)
+
+# Archived plans are immutable except for freeing a mistaken global activity
+# link. No link, status or structural operation is accepted there.
+_ARCHIVED_CORRECTION_OPS = frozenset({"unlink_workout_activity"})
 
 
 def _bounded_text(
@@ -1409,6 +1434,15 @@ def _apply_revision_op(
             )
         else:
             completion_method = "linked_activity"
+        if (
+            workout.activity_source is not None
+            and workout.external_activity_id is not None
+            and (workout.activity_source != source or workout.external_activity_id != external_id)
+        ):
+            raise ValueError(
+                f"workout id={workout.id} is already linked to activity "
+                f"{workout.activity_source}:{workout.external_activity_id}; unlink it first"
+            )
         if workout.activity_source == source and workout.external_activity_id == external_id:
             raise ValueError(
                 f"workout id={workout.id} is already linked to activity {source}:{external_id}"
@@ -1517,6 +1551,33 @@ def _apply_revision_operations(
         except (TypeError, ValueError) as exc:
             errors.append(f"operation[{index}] ({operation['op']}): {exc}")
     return current, errors, corrected_states
+
+
+def _activity_link_owners(plan: TrainingPlan) -> dict[tuple[str, str], int | None]:
+    """Map each linked activity identity to its owning workout id."""
+    owners: dict[tuple[str, str], int | None] = {}
+    for week in plan.weeks:
+        for workout in week.workouts:
+            if workout.activity_source is None or workout.external_activity_id is None:
+                continue
+            owners[(workout.activity_source, workout.external_activity_id)] = workout.id
+    return owners
+
+
+def _reassigned_activity_links(
+    before: TrainingPlan, after: TrainingPlan
+) -> frozenset[tuple[str, str]]:
+    """Identities whose owning workout changed (or was removed) in a revision.
+
+    Used so a single audited revision can unlink a mistaken activity from one
+    workout and link it to the correct workout without tripping the transient
+    database-level uniqueness check against the still-linked old row.
+    """
+    before_owners = _activity_link_owners(before)
+    after_owners = _activity_link_owners(after)
+    return frozenset(
+        identity for identity, owner in before_owners.items() if after_owners.get(identity) != owner
+    )
 
 
 def _workout_state_by_id(
@@ -2119,35 +2180,41 @@ class PlanningService:
 
         Missing goals surface as ``NotFoundError``. Typed goal fields are
         copied unchanged, so a race-only patch can never erase a typed
-        volume/consistency goal's metric, period or target range.
+        volume/consistency goal's metric, period or target range. The merge is
+        re-applied to the latest active row inside one transaction when the
+        repository supports it, so concurrent patches do not lose fields.
         """
-        existing = await self._require_goal(goal_id)
-        route: GpxRoute | None
-        new_distance: float | None
-        new_ascent: float | None
-        if gpx_xml is not None:
-            route = self._gpx_parser.parse(gpx_xml)
-            new_distance = route.distance_m
-            if route.ascent_m is not None:
-                new_ascent = route.ascent_m
+        await self._require_goal(goal_id)
+        parsed_route = self._gpx_parser.parse(gpx_xml) if gpx_xml is not None else None
+
+        def apply(current: Goal) -> Goal:
+            route: GpxRoute | None
+            new_distance: float | None
+            new_ascent: float | None
+            if parsed_route is not None:
+                route = parsed_route
+                new_distance = route.distance_m
+                if route.ascent_m is not None:
+                    new_ascent = route.ascent_m
+                else:
+                    new_ascent = current.ascent_m if ascent_m is None else ascent_m
             else:
-                new_ascent = existing.ascent_m if ascent_m is None else ascent_m
-        else:
-            route = existing.route
-            new_distance = existing.distance_m if distance_m is None else distance_m
-            new_ascent = existing.ascent_m if ascent_m is None else ascent_m
-        updated = replace(
-            existing,
-            event=existing.event if event is None else event,
-            target_date=existing.target_date if target_date is None else target_date,
-            distance_m=new_distance,
-            ascent_m=new_ascent,
-            status=existing.status if status is None else status,
-            gpx_xml=existing.gpx_xml if gpx_xml is None else gpx_xml,
-            route=route,
-            updated_at=self._clock.now(self._tz),
-        )
-        return await self._repository.save_goal(updated)
+                route = current.route
+                new_distance = current.distance_m if distance_m is None else distance_m
+                new_ascent = current.ascent_m if ascent_m is None else ascent_m
+            return replace(
+                current,
+                event=current.event if event is None else event,
+                target_date=current.target_date if target_date is None else target_date,
+                distance_m=new_distance,
+                ascent_m=new_ascent,
+                status=current.status if status is None else status,
+                gpx_xml=current.gpx_xml if gpx_xml is None else gpx_xml,
+                route=route,
+                updated_at=self._clock.now(self._tz),
+            )
+
+        return await self._repository.update_goal_atomic(goal_id, apply)
 
     async def update_goal_typed(
         self,
@@ -2159,9 +2226,12 @@ class PlanningService:
 
         Omitted keys keep their value; a present ``None`` clears an
         optional field. Unknown keys, invalid metrics/units and target
-        ranges are rejected before persistence.
+        ranges are rejected before persistence. The patch is re-applied to
+        the latest active row inside one transaction when the repository
+        supports it, so concurrent patches to disjoint fields are preserved
+        and a concurrently deleted goal is never resurrected.
         """
-        existing = await self._require_goal(goal_id)
+        await self._require_goal(goal_id)
         item = _patch_mapping(patch, "patch", _GOAL_PATCH_KEYS)
         if not item:
             raise ValueError("patch must contain at least one field")
@@ -2225,8 +2295,7 @@ class PlanningService:
                 if parsed.ascent_m is not None:
                     changes["ascent_m"] = parsed.ascent_m
 
-        updated = replace(existing, **changes, updated_at=self._clock.now(self._tz))
-        if "goal_type" in item or any(
+        validate = "goal_type" in item or any(
             key in item
             for key in (
                 "distance_m",
@@ -2235,9 +2304,16 @@ class PlanningService:
                 "period",
                 "effective_start",
             )
-        ):
-            _validate_performance_goal(updated)
-        return await self._repository.save_goal(updated)
+        )
+        now = self._clock.now(self._tz)
+
+        def apply(current: Goal) -> Goal:
+            updated = replace(current, **changes, updated_at=now)
+            if validate:
+                _validate_performance_goal(updated)
+            return updated
+
+        return await self._repository.update_goal_atomic(goal_id, apply)
 
     async def delete_goal(self, goal_id: int) -> Goal:
         """Soft-delete a goal. Returns it for caller confirmation."""
@@ -2735,6 +2811,16 @@ class PlanningService:
             )
         )
 
+    async def get_planned_workout(self, workout_id: int) -> PlannedWorkout | None:
+        """Return one planned workout by id, including archived-plan rows.
+
+        Used for targeted reads (for example resolving a feedback link) where a
+        date-window query would be indirect. Returns ``None`` for unknown ids.
+        """
+        if isinstance(workout_id, bool) or not isinstance(workout_id, int) or workout_id <= 0:
+            raise ValueError(f"workout_id must be a positive integer, got {workout_id!r}")
+        return await self._repository.get_planned_workout(workout_id)
+
     async def validate_plan_revision(
         self,
         plan_id: int,
@@ -2749,13 +2835,64 @@ class PlanningService:
         confirmation. A missing plan still surfaces as ``NotFoundError``.
         """
         existing = await self._require_plan(plan_id)
+        return await self._validate_revision_changes(
+            existing,
+            expected_version=expected_version,
+            changes=changes,
+        )
+
+    async def _validate_revision_changes(
+        self,
+        existing: TrainingPlan,
+        *,
+        expected_version: int,
+        changes: object,
+        allow_completed_correction: bool = False,
+        allow_archived_correction: bool = False,
+        allowed_operations: frozenset[str] | None = None,
+    ) -> PlanRevisionValidation:
+        """Shared revision validation, optionally narrowed to corrections.
+
+        ``allow_completed_correction`` lifts only the completed-status block;
+        ``allow_archived_correction`` lifts only the archived-status block.
+        Ordinary revisions leave both false. ``allowed_operations`` restricts
+        the accepted operation names so a correction cannot perform structural
+        edits.
+        """
+        if existing.id is None:
+            raise ValueError("plan has no id")
+        plan_id = int(existing.id)
+        correction_label = "archived-plan" if existing.status == "archived" else "completed-plan"
         blocking_errors: list[str] = []
-        if existing.status in {"completed", "archived"}:
+        if (existing.status == "archived" and not allow_archived_correction) or (
+            existing.status == "completed" and not allow_completed_correction
+        ):
             blocking_errors.append(
                 f"plan id={plan_id} is {existing.status}; completed or archived plans "
                 "cannot be revised"
             )
         operations, errors = _normalise_revision_operations(changes, existing)
+        if allowed_operations is not None:
+            for operation in operations:
+                name = str(operation["op"])
+                if name not in allowed_operations:
+                    errors.append(
+                        f"operation {name!r} is not permitted in a {correction_label} "
+                        f"correction; allowed operations: {sorted(allowed_operations)}"
+                    )
+                elif name == "link_workout_activity":
+                    link_method = operation.get("link_method", "explicit")
+                    target_status = operation.get("status", "completed")
+                    if link_method == "suggested":
+                        errors.append(
+                            "completed-plan corrections require an explicit or manual "
+                            "link, not link_method='suggested'"
+                        )
+                    if target_status not in {"completed", "modified"}:
+                        errors.append(
+                            "completed-plan link corrections must set status to "
+                            "'completed' or 'modified'"
+                        )
         errors = blocking_errors + errors
         warnings: list[str] = []
         proposed: TrainingPlan | None = None
@@ -2773,7 +2910,13 @@ class PlanningService:
                 errors.extend(
                     _protected_workout_errors(existing, proposed, corrected_states=corrected_states)
                 )
-                errors.extend(await self._workout_link_validation_errors(existing, proposed))
+                errors.extend(
+                    await self._workout_link_validation_errors(
+                        existing,
+                        proposed,
+                        reassigned_links=_reassigned_activity_links(existing, proposed),
+                    )
+                )
                 if proposed.goal_ids != existing.goal_ids:
                     try:
                         await self._verify_goal_links(proposed.goal_ids)
@@ -2883,6 +3026,179 @@ class PlanningService:
             idempotent_replay=revision.idempotent_replay,
         )
 
+    async def correct_completed_plan_workout(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        operations: object,
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> PlanRevisionResult:
+        """Apply an explicit audited history correction to a completed plan.
+
+        This is the only mutation path for a completed plan. It accepts only
+        activity link, activity unlink and workout status corrections, so a
+        late-imported activity can be linked retrospectively without silently
+        reopening the plan or allowing structural edits. The plan status stays
+        ``completed`` and every earlier revision snapshot remains immutable.
+
+        ``expected_version`` and ``idempotency_key`` follow the ordinary
+        revision contract: a stale version never mutates storage and replaying
+        the same key with the same payload returns the original revision even
+        if the plan has since been archived. Draft/active plans are rejected;
+        use ``revise_training_plan`` for them. An archived plan can only free a
+        mistaken link through ``correct_archived_plan_workout``.
+        """
+        return await self._apply_plan_correction(
+            plan_id,
+            expected_version=expected_version,
+            operations=operations,
+            reason=reason,
+            actor=actor,
+            source=source,
+            idempotency_key=idempotency_key,
+            expected_status="completed",
+            allowed_operations=_COMPLETED_CORRECTION_OPS,
+            allow_completed_correction=True,
+            allow_archived_correction=False,
+        )
+
+    async def correct_archived_plan_workout(
+        self,
+        plan_id: int,
+        *,
+        workout_id: int,
+        expected_version: int,
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> PlanRevisionResult:
+        """Free a mistaken activity link on an archived plan, audited.
+
+        The only accepted change is removing the workout's activity link. The
+        plan stays ``archived``; no link, status, structure or lifecycle
+        mutation is possible through this path. Existing unlink semantics apply:
+        the workout returns to ``planned`` with no completion method, because a
+        completed workout must not keep a link it does not own.
+        """
+        parsed_id = _patch_positive_int(workout_id, "workout_id")
+        return await self._apply_plan_correction(
+            plan_id,
+            expected_version=expected_version,
+            operations=[{"op": "unlink_workout_activity", "workout_id": parsed_id}],
+            reason=reason,
+            actor=actor,
+            source=source,
+            idempotency_key=idempotency_key,
+            expected_status="archived",
+            allowed_operations=_ARCHIVED_CORRECTION_OPS,
+            allow_completed_correction=False,
+            allow_archived_correction=True,
+        )
+
+    async def _apply_plan_correction(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        operations: object,
+        reason: str,
+        actor: str | None,
+        source: str | None,
+        idempotency_key: str | None,
+        expected_status: str,
+        allowed_operations: frozenset[str],
+        allow_completed_correction: bool,
+        allow_archived_correction: bool,
+    ) -> PlanRevisionResult:
+        """Shared narrow correction gate, replay handling and audited write."""
+        existing = await self._require_plan(plan_id)
+        reason_text = _patch_text(reason, "reason")
+        actor_text = _optional_output_text(actor, "actor")
+        source_text = _optional_output_text(source, "source")
+        key_text = _optional_output_text(idempotency_key, "idempotency_key")
+        correction_changes = {"operations": operations}
+        fingerprint = _revision_fingerprint(
+            plan_id=plan_id,
+            expected_version=expected_version,
+            changes=correction_changes,
+            reason=reason_text,
+            actor=actor_text,
+            source=source_text,
+        )
+        # Replay is resolved before the lifecycle gate so a correction that was
+        # applied while the plan was completed still replays after archiving.
+        if key_text is not None:
+            existing_revision = await self._repository.get_plan_revision_by_idempotency_key(
+                plan_id, key_text
+            )
+            if existing_revision is not None:
+                if existing_revision.request_fingerprint != fingerprint:
+                    raise ConflictError(
+                        f"idempotency key {key_text!r} was already used for plan "
+                        f"id={plan_id} with a different payload"
+                    )
+                assert existing_revision.snapshot is not None
+                return PlanRevisionResult(
+                    plan=plan_from_snapshot(existing_revision.snapshot),
+                    revision=existing_revision,
+                    warnings=list(existing_revision.warnings),
+                    idempotent_replay=True,
+                )
+
+        if existing.status != expected_status:
+            if expected_status == "completed":
+                raise ValueError(
+                    f"plan id={plan_id} is {existing.status}; completed-plan correction "
+                    "requires a completed plan; use revise_training_plan for draft or "
+                    "active plans"
+                )
+            raise ValueError(
+                f"plan id={plan_id} is {existing.status}; archived-plan link correction "
+                "requires an archived plan"
+            )
+
+        validation = await self._validate_revision_changes(
+            existing,
+            expected_version=expected_version,
+            changes=correction_changes,
+            allow_completed_correction=allow_completed_correction,
+            allow_archived_correction=allow_archived_correction,
+            allowed_operations=allowed_operations,
+        )
+        if validation.current_version != expected_version:
+            raise ConflictError(
+                f"plan id={plan_id} version {expected_version} is stale; "
+                f"current version is {validation.current_version}"
+            )
+        if not validation.valid:
+            raise ValueError("; ".join(validation.errors))
+        assert validation.proposed_plan is not None
+        revision = await self._repository.apply_plan_revision(
+            validation.proposed_plan,
+            expected_version=expected_version,
+            reason=reason_text,
+            actor=actor_text,
+            source=source_text,
+            idempotency_key=key_text,
+            request_fingerprint=fingerprint,
+            changes=validation.operations,
+            warnings=validation.warnings,
+            allow_completed_correction=allow_completed_correction,
+            allow_archived_correction=allow_archived_correction,
+        )
+        assert revision.snapshot is not None
+        return PlanRevisionResult(
+            plan=plan_from_snapshot(revision.snapshot),
+            revision=revision,
+            warnings=list(revision.warnings),
+            idempotent_replay=revision.idempotent_replay,
+        )
+
     async def list_plan_revisions(
         self,
         plan_id: int,
@@ -2908,13 +3224,20 @@ class PlanningService:
         return result
 
     async def _workout_link_validation_errors(
-        self, before: TrainingPlan, after: TrainingPlan
+        self,
+        before: TrainingPlan,
+        after: TrainingPlan,
+        *,
+        reassigned_links: frozenset[tuple[str, str]] = frozenset(),
     ) -> list[str]:
         """Check changed activity links against stored activities and uniqueness.
 
         Only identities that differ from the pre-revision state are checked, so
         an unrelated edit cannot fail merely because a provider activity was
-        removed later. The partial unique index remains the final guard.
+        removed later. ``reassigned_links`` lists identities this revision
+        moves away from their stored owner, letting a single atomic revision
+        unlink a mistaken activity and link it to the correct workout. The
+        partial unique index remains the final guard.
         """
         before_by_id = {
             workout.id: workout
@@ -2963,7 +3286,11 @@ class PlanningService:
                         continue
                 if link_finder is not None:
                     linked_workout = await link_finder(link[0], link[1])
-                    if linked_workout is not None and linked_workout.id != workout.id:
+                    if (
+                        linked_workout is not None
+                        and linked_workout.id != workout.id
+                        and link not in reassigned_links
+                    ):
                         errors.append(
                             f"activity {link[0]}:{link[1]} is already linked to "
                             f"workout id={linked_workout.id}"
@@ -3087,28 +3414,27 @@ class PlanningService:
         timestamp: datetime | None = None,
     ) -> SubjectiveFeeling:
         """Update an existing feeling. Missing -> ``NotFoundError``."""
-        existing = await self._require_feeling(feeling_id)
-        if timestamp is None:
-            new_ts = existing.timestamp
-        else:
-            new_ts = timestamp
-            if new_ts.tzinfo is None:
-                from datetime import UTC
+        await self._require_feeling(feeling_id)
+        if timestamp is not None and timestamp.tzinfo is None:
+            from datetime import UTC
 
-                new_ts = new_ts.replace(tzinfo=UTC)
-        updated = SubjectiveFeeling(
-            id=existing.id,
-            timestamp=new_ts,
-            energy=existing.energy if energy is None else energy,
-            sleep_quality=existing.sleep_quality if sleep_quality is None else sleep_quality,
-            soreness=existing.soreness if soreness is None else soreness,
-            stress=existing.stress if stress is None else stress,
-            motivation=existing.motivation if motivation is None else motivation,
-            note=existing.note if note is None else note,
-            created_at=existing.created_at,
-            updated_at=self._clock.now(self._tz),
-        )
-        return await self._repository.save_feeling(updated)
+            timestamp = timestamp.replace(tzinfo=UTC)
+
+        def apply(current: SubjectiveFeeling) -> SubjectiveFeeling:
+            return SubjectiveFeeling(
+                id=current.id,
+                timestamp=current.timestamp if timestamp is None else timestamp,
+                energy=current.energy if energy is None else energy,
+                sleep_quality=current.sleep_quality if sleep_quality is None else sleep_quality,
+                soreness=current.soreness if soreness is None else soreness,
+                stress=current.stress if stress is None else stress,
+                motivation=current.motivation if motivation is None else motivation,
+                note=current.note if note is None else note,
+                created_at=current.created_at,
+                updated_at=self._clock.now(self._tz),
+            )
+
+        return await self._repository.update_feeling_atomic(feeling_id, apply)
 
     async def update_subjective_feeling_patch(
         self,
@@ -3120,35 +3446,38 @@ class PlanningService:
 
         Omitted keys keep their current value. A present ``None`` clears a
         rating or note; the timestamp cannot be cleared. The result must
-        still contain at least one rating or non-blank note.
+        still contain at least one rating or non-blank note. The patch is
+        re-applied to the latest row in one transaction, so concurrent edits
+        to other ratings are preserved.
         """
-        existing = await self._require_feeling(feeling_id)
+        await self._require_feeling(feeling_id)
         fields = _patch_mapping(patch, "patch", _FEELING_PATCH_KEYS)
-        ratings = {name: getattr(existing, name) for name in _FEELING_RATING_FIELDS}
-        note = existing.note
-        timestamp = existing.timestamp
+        parsed: dict[str, Any] = {}
         for name, value in fields.items():
             if name in _FEELING_RATING_FIELDS:
-                ratings[name] = _feeling_rating(value, name)
+                parsed[name] = _feeling_rating(value, name)
             elif name == "note":
-                note = _feeling_patch_note(value)
+                parsed["note"] = _feeling_patch_note(value)
             else:
                 if value is None:
                     raise ValueError("timestamp cannot be cleared")
-                timestamp = _feeling_patch_timestamp(value)
-        updated = SubjectiveFeeling(
-            id=existing.id,
-            timestamp=timestamp,
-            energy=ratings["energy"],
-            sleep_quality=ratings["sleep_quality"],
-            soreness=ratings["soreness"],
-            stress=ratings["stress"],
-            motivation=ratings["motivation"],
-            note=note,
-            created_at=existing.created_at,
-            updated_at=self._clock.now(self._tz),
-        )
-        return await self._repository.save_feeling(updated)
+                parsed["timestamp"] = _feeling_patch_timestamp(value)
+
+        def apply(current: SubjectiveFeeling) -> SubjectiveFeeling:
+            return SubjectiveFeeling(
+                id=current.id,
+                timestamp=parsed.get("timestamp", current.timestamp),
+                energy=parsed.get("energy", current.energy),
+                sleep_quality=parsed.get("sleep_quality", current.sleep_quality),
+                soreness=parsed.get("soreness", current.soreness),
+                stress=parsed.get("stress", current.stress),
+                motivation=parsed.get("motivation", current.motivation),
+                note=parsed.get("note", current.note),
+                created_at=current.created_at,
+                updated_at=self._clock.now(self._tz),
+            )
+
+        return await self._repository.update_feeling_atomic(feeling_id, apply)
 
     async def delete_subjective_feeling(self, feeling_id: int) -> None:
         """Hard-delete a feeling."""
@@ -3205,12 +3534,16 @@ class PlanningService:
 
         Omitted keys keep their current value. A present ``None`` clears
         an optional field (or empties a list/object). Unknown keys and
-        incompatible types are rejected before persistence.
+        incompatible types are rejected before persistence. When the caller
+        omits ``expected_version`` the version read here becomes the expected
+        one, so a concurrent profile update raises ``ConflictError`` instead
+        of silently overwriting it.
         """
         current = await self.get_athlete_profile()
         updated = _apply_profile_patch(current, patch)
+        effective_version = expected_version if expected_version is not None else current.version
         return await self._repository.save_athlete_profile(
-            updated, expected_version=expected_version
+            updated, expected_version=effective_version
         )
 
     async def create_training_constraint(
@@ -3270,15 +3603,22 @@ class PlanningService:
         patch: Mapping[str, Any],
         expected_version: int | None = None,
     ) -> TrainingConstraint:
-        """Apply a typed constraint patch. Archived constraints are immutable."""
+        """Apply a typed constraint patch. Archived constraints are immutable.
+
+        When the caller omits ``expected_version`` the version read here is
+        used as the expected one, so a concurrent archive or edit raises
+        ``ConflictError`` instead of overwriting it; the repository also
+        re-checks ``archived_at`` inside its transaction.
+        """
         existing = await self._repository.get_training_constraint(constraint_id)
         if existing is None:
             raise NotFoundError(f"training constraint id={constraint_id} not found")
         if existing.archived_at is not None:
             raise ValueError(f"training constraint id={constraint_id} is archived")
         updated = _apply_constraint_patch(existing, patch)
+        effective_version = expected_version if expected_version is not None else existing.version
         return await self._repository.save_training_constraint(
-            updated, expected_version=expected_version
+            updated, expected_version=effective_version
         )
 
     async def archive_training_constraint(

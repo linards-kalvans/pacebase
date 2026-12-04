@@ -379,15 +379,11 @@ def _diff_entity_collection(
         }
         if entity == "workout" and changed_fields <= {"scheduled_date", "week_id"}:
             action = "reschedule"
-        elif entity == "workout" and changed_fields <= {"status"}:
+        elif entity == "workout" and changed_fields <= {"status", "completion_method"}:
             action = "status_change"
-        elif entity == "workout" and changed_fields & {
-            "activity_source",
-            "external_activity_id",
-            "link_method",
-            "linked_at",
-            "completion_method",
-        }:
+        elif entity == "workout" and (
+            "activity_source" in changed_fields or "external_activity_id" in changed_fields
+        ):
             action = (
                 "activity_unlink"
                 if old_projection.get("external_activity_id")

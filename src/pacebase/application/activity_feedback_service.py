@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -32,6 +32,12 @@ class _FeedbackRepository(Protocol):
         *,
         idempotency_key: str | None = None,
         request_fingerprint: str | None = None,
+    ) -> ActivityFeedbackView: ...
+
+    async def update_activity_feedback_atomic(
+        self,
+        feedback_id: int,
+        apply: Callable[[ActivityFeedback], ActivityFeedback],
     ) -> ActivityFeedbackView: ...
 
     async def get_activity_feedback(self, feedback_id: int) -> ActivityFeedbackView | None: ...
@@ -161,12 +167,17 @@ class ActivityFeedbackService:
         activity identity and the untracked mode cannot be changed. The
         planned-workout link may be changed to an existing workout; an
         unchanged link whose workout was deleted is preserved so the record
-        remains correctable.
+        remains correctable. The patch is merged into the latest row in one
+        transaction, so concurrent corrections of other fields are kept.
         """
-        existing = await self._require(feedback_id)
-        updated = apply_activity_feedback_patch(existing.feedback, patch)
-        updated = replace(updated, updated_at=datetime.now(tz=UTC))
-        return await self._repository.save_activity_feedback(updated)
+        await self._require(feedback_id)
+        now = datetime.now(tz=UTC)
+
+        def apply(latest: ActivityFeedback) -> ActivityFeedback:
+            updated = apply_activity_feedback_patch(latest, patch)
+            return replace(updated, updated_at=now)
+
+        return await self._repository.update_activity_feedback_atomic(feedback_id, apply)
 
     async def get_activity_feedback(self, feedback_id: int) -> ActivityFeedbackView:
         return await self._require(feedback_id)

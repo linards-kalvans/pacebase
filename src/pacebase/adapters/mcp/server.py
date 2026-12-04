@@ -1,14 +1,16 @@
 """FastMCP adapter — register read tools and optional planning tools over stdio.
 
-With ``planning_service=None`` the factory registers exactly fifteen
-read tools: the eight original MVP tools, recovery-quality,
-data-quality and evidence-only trail-readiness reads, and four
-calendar-history reads. When a planning service is provided, the
-factory additionally registers the 15 legacy planning tools (5 goals +
-5 plans + 5 feelings), 6 durable-athlete-state tools, 5 versioned
-typed-goal tools, 2 versioned partial-feedback tools and 9 versioned
-v2 plan-lifecycle tools and 4 auditable-revision tools, so the combined
-server exposes 56 tools.
+With no optional services the factory registers exactly fifteen read tools:
+the eight original MVP tools, recovery-quality, data-quality and
+evidence-only trail-readiness reads, and four calendar-history reads. A
+planning service adds 43 planning and durable-athlete-state tools: the 15
+legacy tools (5 goals + 5 plans + 5 feelings), 5 versioned typed-goal tools,
+6 athlete-state tools, 2 versioned partial-feedback tools, 9 versioned v2
+plan-lifecycle tools, 4 auditable-revision tools and 2 completed/archived-plan
+correction tools, for 58 tools. The optional activity-feedback (4),
+workout-matching (4), plan-adherence (1), coaching-context (1) and
+session-load (1) services add 11 more, for 69 tools when every service is
+supplied.
 
 Tool errors translate domain validation and not-found into a clear
 ``RuntimeError`` message — never database or traceback details.
@@ -318,6 +320,30 @@ class _PlanningServiceLike(Protocol):
         *,
         expected_version: int,
         changes: dict[str, object] | list[dict[str, object]],
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any: ...
+
+    async def correct_completed_plan_workout(
+        self,
+        plan_id: int,
+        *,
+        expected_version: int,
+        operations: object,
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any: ...
+
+    async def correct_archived_plan_workout(
+        self,
+        plan_id: int,
+        *,
+        workout_id: int,
+        expected_version: int,
         reason: str,
         actor: str | None = None,
         source: str | None = None,
@@ -2708,6 +2734,72 @@ def _register_planning_tools(mcp: FastMCP, planning_service: _PlanningServiceLik
         return _serialize_plan_revision_result(result)
 
     @mcp.tool
+    async def correct_completed_plan_workout(
+        plan_id: int,
+        expected_version: int,
+        operations: list[dict[str, object]],
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Audited history correction for a completed plan.
+
+        Permitted operations are ``link_workout_activity``,
+        ``unlink_workout_activity`` and ``update_workout_status``. A late
+        activity import can be linked, a mistaken link can be unlinked or moved
+        to the correct workout in one revision, and historical workout status
+        can be corrected. Structural edits, lifecycle changes, archived plans
+        and draft/active plans remain rejected. The plan stays ``completed``
+        and prior revision snapshots are never rewritten.
+        """
+        try:
+            result = await planning_service.correct_completed_plan_workout(
+                plan_id,
+                expected_version=expected_version,
+                operations=operations,
+                reason=reason,
+                actor=actor,
+                source=source,
+                idempotency_key=idempotency_key,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_plan_revision_result(result)
+
+    @mcp.tool
+    async def correct_archived_plan_workout(
+        plan_id: int,
+        workout_id: int,
+        expected_version: int,
+        reason: str,
+        actor: str | None = None,
+        source: str | None = None,
+        idempotency_key: str | None = None,
+    ) -> dict[str, object]:
+        """Free a mistaken activity link on an archived plan, audited.
+
+        This is the only mutation allowed on an archived plan. It removes the
+        workout's activity link so the activity can be linked to the correct
+        workout elsewhere. The plan stays ``archived``; no status correction,
+        link-to-another-activity, structural or lifecycle change is possible
+        through this tool.
+        """
+        try:
+            result = await planning_service.correct_archived_plan_workout(
+                plan_id,
+                workout_id=workout_id,
+                expected_version=expected_version,
+                reason=reason,
+                actor=actor,
+                source=source,
+                idempotency_key=idempotency_key,
+            )
+        except (TypeError, ValueError, NotFoundError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return _serialize_plan_revision_result(result)
+
+    @mcp.tool
     async def list_plan_revisions(
         plan_id: int,
         limit: int = 50,
@@ -3153,7 +3245,10 @@ def _register_workout_matching_tools(
 
         No candidate is linked automatically and no probability or score is
         returned. ``available_for_link`` is false when the activity is already
-        linked to a workout.
+        linked to a workout. ``workout_input_truncated`` is true when the
+        workout window exceeded the bounded input cap, so an empty candidate
+        list does not prove that no workout could match. The field is additive;
+        the response schema version is unchanged.
         """
         start_date = _parse_iso_date_param(start, "start")
         end_date = _parse_iso_date_param(end, "end")
@@ -3175,6 +3270,7 @@ def _register_workout_matching_tools(
             ],
             "truncated": result.truncated,
             "activity_truncated": result.activity_truncated,
+            "workout_input_truncated": result.workout_input_truncated,
             "warnings": list(result.warnings),
         }
 

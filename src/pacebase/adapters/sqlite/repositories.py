@@ -1265,13 +1265,31 @@ class SQLiteRepository:
                 target_max=goal.target_max,
             )
         # Update existing
-        await self._db.execute(
+        if await self._update_goal_row(goal) == 0:
+            raise NotFoundError(f"goal id={goal.id} not found")
+        return goal
+
+    async def _update_goal_row(self, goal: Goal) -> int:
+        """Full-row update that refuses to resurrect a soft-deleted goal.
+
+        The ``deleted_at IS NULL`` predicate rejects a stale write instead of
+        clearing a concurrent delete. Callers needing a read-modify-write that
+        keeps concurrent disjoint patches use :meth:`update_goal_atomic`.
+        Timestamps come from the entity the application built with its own
+        clock, never from a repository wall clock.
+        """
+        assert goal.id is not None
+        fallback_now = datetime.now(tz=UTC)
+        route_geojson_json: str | None = None
+        if goal.route is not None and goal.route.route_geojson is not None:
+            route_geojson_json = json.dumps(goal.route.route_geojson)
+        cursor = await self._db.execute(
             "UPDATE goals SET event = ?, target_date = ?, distance_m = ?, ascent_m = ?, "
             "status = ?, gpx_xml = ?, route_geojson = ?, created_at = ?, updated_at = ?, "
             "deleted_at = ?, goal_type = ?, priority = ?, effective_start = ?, notes = ?, "
             "category = ?, terrain = ?, target_time_s = ?, completion_objective = ?, "
             "event_url = ?, metric = ?, unit = ?, period = ?, target_min = ?, target_max = ? "
-            "WHERE id = ?",
+            "WHERE id = ? AND deleted_at IS NULL",
             (
                 goal.event,
                 goal.target_date.isoformat() if goal.target_date else None,
@@ -1280,8 +1298,8 @@ class SQLiteRepository:
                 goal.status,
                 goal.gpx_xml,
                 route_geojson_json,
-                _iso(goal.created_at or now),
-                _iso(goal.updated_at or updated_at),
+                _iso(goal.created_at or fallback_now),
+                _iso(goal.updated_at or goal.created_at or fallback_now),
                 _iso(goal.deleted_at),
                 goal.goal_type,
                 goal.priority,
@@ -1300,7 +1318,37 @@ class SQLiteRepository:
                 goal.id,
             ),
         )
-        return goal
+        return int(cursor.rowcount)
+
+    @_transactional_write
+    async def update_goal_atomic(
+        self,
+        goal_id: int,
+        apply: Callable[[Goal], Goal],
+    ) -> Goal:
+        """Apply ``apply`` to the latest active goal inside one transaction.
+
+        The row is re-read after ``BEGIN IMMEDIATE`` acquires the write lock,
+        so concurrent patches to disjoint fields cannot overwrite each other
+        and the patch always merges into the latest committed state. A goal
+        that is missing or soft-deleted before this transaction is rejected
+        with ``NotFoundError`` instead of being resurrected. ``apply`` is the
+        application-supplied merge/validation callback; it must keep the
+        goal id unchanged.
+        """
+        cursor = await self._db.execute(
+            "SELECT * FROM goals WHERE id = ? AND deleted_at IS NULL",
+            (goal_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise NotFoundError(f"goal id={goal_id} not found")
+        updated = apply(_row_to_goal(row))
+        if updated.id != goal_id:
+            raise ValueError("atomic goal update must preserve the goal id")
+        if await self._update_goal_row(updated) == 0:
+            raise NotFoundError(f"goal id={goal_id} not found")
+        return updated
 
     @_serialized_read
     async def get_goal(self, goal_id: int) -> Goal | None:
@@ -1726,6 +1774,8 @@ class SQLiteRepository:
         *,
         expected_version: int,
         updated_at: datetime,
+        allow_completed_correction: bool = False,
+        allow_archived_correction: bool = False,
     ) -> None:
         """Replace a v2 plan structure while the caller owns the transaction."""
         assert plan.id is not None
@@ -1736,7 +1786,10 @@ class SQLiteRepository:
         row = await row_cursor.fetchone()
         if row is None:
             raise ValueError(f"plan id={plan_id} not found")
-        if row["status"] in {"completed", "archived"}:
+        status_blocked = (row["status"] == "archived" and not allow_archived_correction) or (
+            row["status"] == "completed" and not allow_completed_correction
+        )
+        if status_blocked:
             raise ValueError(
                 f"plan id={plan_id} is {row['status']}; completed or archived plans "
                 "cannot be edited"
@@ -1950,6 +2003,8 @@ class SQLiteRepository:
         request_fingerprint: str,
         changes: object,
         warnings: Sequence[str] = (),
+        allow_completed_correction: bool = False,
+        allow_archived_correction: bool = False,
     ) -> PlanRevision:
         """Serialize revision writes on this connection.
 
@@ -1958,6 +2013,10 @@ class SQLiteRepository:
         second writer wait, then observe the first writer's committed state and
         fail as a normal stale/conflict error instead of a raw operational
         error.
+
+        ``allow_completed_correction`` / ``allow_archived_correction`` are set
+        only by the explicit correction service paths; ordinary revisions keep
+        rejecting completed and archived plans.
         """
         return await self._apply_plan_revision_locked(
             plan,
@@ -1969,6 +2028,24 @@ class SQLiteRepository:
             request_fingerprint=request_fingerprint,
             changes=changes,
             warnings=warnings,
+            allow_completed_correction=allow_completed_correction,
+            allow_archived_correction=allow_archived_correction,
+        )
+
+    async def _clear_plan_activity_links_locked(self, plan_id: int) -> None:
+        """Clear activity links for a plan inside the caller's transaction.
+
+        Only the explicit completed-plan correction path uses this. The final
+        structure rewrite immediately re-applies the proposed links, so a link
+        moved between workouts never trips the partial unique index.
+        """
+        await self._db.execute(
+            "UPDATE planned_workouts SET activity_source = NULL, "
+            "external_activity_id = NULL, link_method = NULL, linked_at = NULL, "
+            "completion_method = NULL "
+            "WHERE external_activity_id IS NOT NULL AND week_id IN "
+            "(SELECT id FROM plan_weeks WHERE plan_id = ?)",
+            (int(plan_id),),
         )
 
     async def _apply_plan_revision_locked(
@@ -1983,6 +2060,8 @@ class SQLiteRepository:
         request_fingerprint: str,
         changes: object,
         warnings: Sequence[str] = (),
+        allow_completed_correction: bool = False,
+        allow_archived_correction: bool = False,
     ) -> PlanRevision:
         """Atomically apply an immutable plan revision.
 
@@ -2024,8 +2103,18 @@ class SQLiteRepository:
                 raise ValueError(f"plan id={plan_id} not found")
             before = await self.get_plan(plan_id)
             assert before is not None
+            if allow_completed_correction or allow_archived_correction:
+                # A correction may move an activity from one workout to another
+                # in a single revision. Clear this plan's stored links first so
+                # the partial unique index never observes a transient double
+                # assignment while workouts are rewritten in structural order.
+                await self._clear_plan_activity_links_locked(plan_id)
             await self._replace_v2_structure_locked(
-                plan, expected_version=expected_version, updated_at=updated_at
+                plan,
+                expected_version=expected_version,
+                updated_at=updated_at,
+                allow_completed_correction=allow_completed_correction,
+                allow_archived_correction=allow_archived_correction,
             )
             revision_number = int(row["current_revision"]) + 1
             await self._db.execute(
@@ -2279,7 +2368,9 @@ class SQLiteRepository:
         if status is not None:
             sql.append("AND w.status = ?")
             params.append(status)
-        sql.append("ORDER BY COALESCE(w.scheduled_date, pw.week_start), pw.week_start, w.position")
+        sql.append(
+            "ORDER BY COALESCE(w.scheduled_date, pw.week_start), pw.week_start, w.position, w.id"
+        )
         sql.append("LIMIT ?")
         params.append(int(limit))
         cursor = await self._db.execute(" ".join(sql), tuple(params))
@@ -2709,24 +2800,56 @@ class SQLiteRepository:
                     created_at=now,
                     updated_at=updated_at,
                 )
-            await self._db.execute(
-                "UPDATE subjective_feelings SET timestamp = ?, energy = ?, sleep_quality = ?, "
-                "soreness = ?, stress = ?, motivation = ?, note = ?, created_at = ?, "
-                "updated_at = ? WHERE id = ?",
-                (
-                    _iso(feeling.timestamp),
-                    feeling.energy,
-                    feeling.sleep_quality,
-                    feeling.soreness,
-                    feeling.stress,
-                    feeling.motivation,
-                    feeling.note,
-                    _iso(feeling.created_at),
-                    _iso(feeling.updated_at),
-                    feeling.id,
-                ),
-            )
+            await self._update_feeling_row(feeling)
             return feeling
+
+    async def _update_feeling_row(self, feeling: SubjectiveFeeling) -> int:
+        """Full-row feeling update. Returns the affected row count."""
+        assert feeling.id is not None
+        cursor = await self._db.execute(
+            "UPDATE subjective_feelings SET timestamp = ?, energy = ?, sleep_quality = ?, "
+            "soreness = ?, stress = ?, motivation = ?, note = ?, created_at = ?, "
+            "updated_at = ? WHERE id = ?",
+            (
+                _iso(feeling.timestamp),
+                feeling.energy,
+                feeling.sleep_quality,
+                feeling.soreness,
+                feeling.stress,
+                feeling.motivation,
+                feeling.note,
+                _iso(feeling.created_at),
+                _iso(feeling.updated_at),
+                feeling.id,
+            ),
+        )
+        return int(cursor.rowcount)
+
+    @_transactional_write
+    async def update_feeling_atomic(
+        self,
+        feeling_id: int,
+        apply: Callable[[SubjectiveFeeling], SubjectiveFeeling],
+    ) -> SubjectiveFeeling:
+        """Apply ``apply`` to the latest feeling inside one transaction.
+
+        Re-reading under ``BEGIN IMMEDIATE`` keeps concurrent edits to
+        disjoint ratings or notes instead of letting the last full-row write
+        overwrite them. A feeling deleted before the transaction (hard delete)
+        raises ``NotFoundError`` instead of returning a phantom entity.
+        """
+        cursor = await self._db.execute(
+            "SELECT * FROM subjective_feelings WHERE id = ?", (feeling_id,)
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            raise NotFoundError(f"feeling id={feeling_id} not found")
+        updated = apply(_row_to_feeling(row))
+        if updated.id != feeling_id:
+            raise ValueError("atomic feeling update must preserve the feeling id")
+        if await self._update_feeling_row(updated) == 0:
+            raise NotFoundError(f"feeling id={feeling_id} not found")
+        return updated
 
     async def _insert_feeling(
         self,
@@ -2947,6 +3070,47 @@ class SQLiteRepository:
         except BaseException:
             await self._db.rollback()
             raise
+
+    @_transactional_write
+    async def update_activity_feedback_atomic(
+        self,
+        feedback_id: int,
+        apply: Callable[[ActivityFeedback], ActivityFeedback],
+    ) -> ActivityFeedbackView:
+        """Apply ``apply`` to the latest feedback row in one transaction.
+
+        Re-reading under ``BEGIN IMMEDIATE`` keeps concurrent corrections of
+        disjoint fields instead of letting a stale full-row write erase them.
+        Identity/untracked mode stay immutable and the planned-workout link is
+        validated only when it changes, matching the ordinary save path.
+        """
+        view = await self._get_activity_feedback_view(feedback_id)
+        if view is None:
+            raise NotFoundError(f"activity feedback {feedback_id} not found")
+        latest = view.feedback
+        updated = apply(latest)
+        if updated.id != feedback_id:
+            raise ValueError("atomic activity feedback update must preserve the feedback id")
+        if (
+            updated.activity_source != latest.activity_source
+            or updated.external_activity_id != latest.external_activity_id
+            or updated.is_untracked != latest.is_untracked
+        ):
+            raise ValueError("activity feedback identity and untracked mode are immutable")
+        if updated.planned_workout_id != latest.planned_workout_id:
+            await self._require_planned_workout(updated.planned_workout_id)
+        if updated.is_untracked:
+            await self._reject_duplicate_feedback(updated, exclude_id=feedback_id)
+        try:
+            await self._update_activity_feedback(
+                updated, updated_at=updated.updated_at or datetime.now(tz=UTC)
+            )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError("activity feedback conflicts with existing data") from exc
+        saved = await self._get_activity_feedback_view(feedback_id)
+        if saved is None:
+            raise NotFoundError(f"activity feedback {feedback_id} not found")
+        return saved
 
     async def _activity_feedback_replay(
         self, idempotency_key: str, request_fingerprint: str
@@ -3294,21 +3458,25 @@ class SQLiteRepository:
             else:
                 constraint_id = int(constraint.id)
                 cursor = await self._db.execute(
-                    "SELECT version FROM training_constraints WHERE id = ?",
+                    "SELECT version, archived_at FROM training_constraints WHERE id = ?",
                     (constraint_id,),
                 )
                 row = await cursor.fetchone()
                 if row is None:
                     raise NotFoundError(f"training constraint id={constraint_id} not found")
+                if row["archived_at"] is not None:
+                    raise ValueError(f"training constraint id={constraint_id} is archived")
                 current_version = int(row["version"])
                 if expected_version is not None and expected_version != current_version:
                     raise ConflictError(
                         "training constraint version conflict: "
                         f"expected {expected_version}, current {current_version}"
                     )
+                # ``archived_at`` is owned by archive_training_constraint: a
+                # stale patch must not clear a concurrent archive.
                 await self._db.execute(
                     "UPDATE training_constraints SET constraint_type = ?, scope = ?, "
-                    "notes = ?, start_date = ?, end_date = ?, archived_at = ?, "
+                    "notes = ?, start_date = ?, end_date = ?, "
                     "version = ?, updated_at = ? WHERE id = ?",
                     (
                         constraint.constraint_type,
@@ -3316,7 +3484,6 @@ class SQLiteRepository:
                         constraint.notes,
                         start_date.isoformat(),
                         end_date.isoformat(),
-                        _iso(constraint.archived_at),
                         current_version + 1,
                         _iso(now),
                         constraint_id,

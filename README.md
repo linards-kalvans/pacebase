@@ -10,8 +10,8 @@ Pacebase pulls training and wellness data from Intervals.icu, persists
 immutable raw payloads with provenance, normalizes them into indexed
 SQLite tables, computes deterministic recovery and volume analytics at
 read time, and serves fitness-domain reads and local state writes over
-FastMCP stdio. The normal CLI runtime registers 67 tools: 15 always-available
-reads, 41 tools gated by the planning service, 4 activity feedback tools, and
+FastMCP stdio. The normal CLI runtime registers 69 tools: 15 always-available
+reads, 43 tools gated by the planning service, 4 activity feedback tools, and
 4 deterministic workout matching and explicit link tools, plus one each for
 adherence, coaching context, and versioned session-load projection.
 
@@ -118,10 +118,10 @@ listener is started. The factory accepts optional `planning_service`,
 `activity_feedback_service`, `workout_matching_service`,
 `plan_adherence_service`, `coaching_context_service`, and
 `session_load_service` arguments — when omitted the server exposes only the
-fifteen read tools below; the CLI runtime supplies all six, for 67 tools in
+fifteen read tools below; the CLI runtime supplies all six, for 69 tools in
 total. The planning
 service gates the planning, typed-goal, athlete-state, partial-feedback,
-lifecycle, and revision tools (forty-one). The activity feedback service adds the
+lifecycle, and revision tools (forty-three). The activity feedback service adds the
 four local feedback tools described below; the matching service adds
 deterministic match suggestions and explicit activity-link tools.
 The remaining services each register one read tool:

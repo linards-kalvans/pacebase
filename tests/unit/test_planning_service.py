@@ -38,6 +38,7 @@ from pacebase.domain.entities import (  # type: ignore[import-not-found]
     SubjectiveFeeling,
     TrainingPlan,
 )
+from pacebase.domain.errors import NotFoundError  # type: ignore[import-not-found]
 
 # ---------------------------------------------------------------------------
 # GPX result and fake parser
@@ -98,6 +99,14 @@ class FakePlanningRepository:
     async def get_goal(self, goal_id: int) -> Goal | None:
         return self._goals.get(goal_id)
 
+    async def update_goal_atomic(self, goal_id: int, apply: Any) -> Goal:
+        goal = self._goals.get(goal_id)
+        if goal is None or goal.deleted_at is not None:
+            raise NotFoundError(f"goal id={goal_id} not found")
+        updated = apply(goal)
+        self._goals[goal_id] = updated
+        return updated
+
     async def list_goals(self, status: str | None = None) -> list[Goal]:
         items = [g for g in self._goals.values() if g.deleted_at is None]
         if status is not None:
@@ -149,6 +158,14 @@ class FakePlanningRepository:
 
     async def get_feeling(self, feeling_id: int) -> SubjectiveFeeling | None:
         return self._feelings.get(feeling_id)
+
+    async def update_feeling_atomic(self, feeling_id: int, apply: Any) -> SubjectiveFeeling:
+        feeling = self._feelings.get(feeling_id)
+        if feeling is None:
+            raise NotFoundError(f"feeling id={feeling_id} not found")
+        updated = apply(feeling)
+        self._feelings[feeling_id] = updated
+        return updated
 
     async def list_feelings(
         self, *, start: datetime | None = None, end: datetime | None = None

@@ -951,3 +951,125 @@ async def test_concurrent_cross_plan_links_never_leak_raw_errors(
     assert len(failures) == 1
     assert isinstance(failures[0], (ConflictError, ValueError))
     assert not isinstance(failures[0], sqlite3.IntegrityError)
+
+
+async def _seed_workouts_for_input_cap(
+    repository: SQLiteRepository, *, count: int, include_omitted: bool = True
+) -> None:
+    """Seed ``count`` dated workouts and optionally one late workout past them."""
+    db = repository._db
+    await db.execute(
+        "INSERT INTO plans (id, title, description, created_at, updated_at) "
+        "VALUES (90, 'Cap plan', NULL, '2026-01-01T00:00:00+00:00', "
+        "'2026-01-01T00:00:00+00:00')"
+    )
+    scheduled_dates = [
+        date(2026, 1, 1) + timedelta(days=(index - 1) % 334) for index in range(1, count + 1)
+    ]
+    omitted_date = date(2026, 12, 31)
+    all_dates = (
+        sorted({*scheduled_dates, omitted_date})
+        if include_omitted
+        else sorted(set(scheduled_dates))
+    )
+    week_ids = {day: 1000 + offset for offset, day in enumerate(all_dates)}
+    await db.executemany(
+        "INSERT INTO plan_weeks (id, plan_id, week_start, outline, position) "
+        "VALUES (?, 90, ?, NULL, ?)",
+        [
+            (week_id, day.isoformat(), offset)
+            for offset, (day, week_id) in enumerate(week_ids.items())
+        ],
+    )
+    rows = [
+        (
+            index,
+            week_ids[scheduled_date],
+            scheduled_date.isoformat(),
+            "running",
+            "easy",
+            0,
+            "planned",
+            index,
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00+00:00",
+        )
+        for index, scheduled_date in enumerate(scheduled_dates, start=1)
+    ]
+    if include_omitted:
+        # The extra row sorts after every other scheduled date, so a capped
+        # page omits the very workout that an activity on that date would match.
+        rows.append(
+            (
+                count + 1,
+                week_ids[omitted_date],
+                omitted_date.isoformat(),
+                "running",
+                "easy",
+                0,
+                "planned",
+                count + 1,
+                "2026-01-01T00:00:00+00:00",
+                "2026-01-01T00:00:00+00:00",
+            )
+        )
+    await db.executemany(
+        "INSERT INTO planned_workouts (id, week_id, scheduled_date, sport, "
+        "workout_type, flexible, status, position, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    if include_omitted:
+        await db.execute(
+            "INSERT INTO activities (id, source, external_id, type, start_time, "
+            "duration, distance) VALUES "
+            "(1, 'intervals', 'omitted-run', 'Run', '2026-12-31T06:00:00+00:00', "
+            "2700, 10000.0)"
+        )
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_workout_input_cap_is_explicit_and_preserves_other_flags(
+    migrated_db: SQLiteRepository,
+    matching: WorkoutMatchingService,
+) -> None:
+    omitted_id = matching_module._MAX_WORKOUTS + 1
+    await _seed_workouts_for_input_cap(migrated_db, count=matching_module._MAX_WORKOUTS)
+
+    result = await matching.find_workout_activity_matches(
+        start=date(2026, 1, 1),
+        end=date(2026, 12, 31),
+        limit=10,
+    )
+
+    assert result.workout_input_truncated is True
+    assert "workout_input_truncated" in result.warnings
+    # Candidate and activity caps are independent of the workout input cap.
+    assert result.truncated is False
+    assert result.activity_truncated is False
+    assert "candidate_limit_truncated" not in result.warnings
+    assert "activity_candidate_rows_truncated" not in result.warnings
+    assert all(candidate.workout.id != omitted_id for candidate in result.candidates)
+    assert result.candidates == []
+
+
+@pytest.mark.asyncio
+async def test_exact_workout_cap_is_not_reported_as_truncated(
+    migrated_db: SQLiteRepository,
+    matching: WorkoutMatchingService,
+) -> None:
+    await _seed_workouts_for_input_cap(
+        migrated_db,
+        count=matching_module._MAX_WORKOUTS,
+        include_omitted=False,
+    )
+
+    result = await matching.find_workout_activity_matches(
+        start=date(2026, 1, 1),
+        end=date(2026, 12, 31),
+        limit=10,
+    )
+
+    assert result.workout_input_truncated is False
+    assert "workout_input_truncated" not in result.warnings

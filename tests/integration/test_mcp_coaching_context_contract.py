@@ -1856,3 +1856,414 @@ async def test_goal_progress_reflects_realistic_provider_coverage(
     assert week["actual"] == 2000.0
     assert week["target_met"] is None
     assert week["progress_status"] == "in_progress"
+
+
+@pytest.mark.asyncio
+async def test_feedback_recency_prioritizes_activity_occurrence_over_entry_time(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """Newer retrospective notes about old runs must not displace yesterday's."""
+    await _insert_activities(
+        migrated_db,
+        (
+            (
+                1,
+                "intervals",
+                "recent-yesterday",
+                "Run",
+                "2026-12-09T06:00:00+00:00",
+                2400,
+                8000.0,
+                50.0,
+            ),
+            (2, "intervals", "old-1", "Run", "2026-10-01T06:00:00+00:00", 2400, 8000.0, 50.0),
+            (3, "intervals", "old-2", "Run", "2026-10-02T06:00:00+00:00", 2400, 8000.0, 50.0),
+            (4, "intervals", "old-3", "Run", "2026-10-03T06:00:00+00:00", 2400, 8000.0, 50.0),
+            (5, "intervals", "old-4", "Run", "2026-10-04T06:00:00+00:00", 2400, 8000.0, 50.0),
+            (6, "intervals", "old-5", "Run", "2026-10-05T06:00:00+00:00", 2400, 8000.0, 50.0),
+        ),
+    )
+    yesterday_feedback = await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            activity_source="intervals",
+            external_activity_id="recent-yesterday",
+            session_rpe=9,
+            notes="yesterday hard effort",
+            created_at=datetime(2026, 12, 9, 20, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 9, 20, tzinfo=UTC),
+        )
+    )
+    old_feedback_ids = []
+    for index, external_id in enumerate(("old-1", "old-2", "old-3", "old-4", "old-5"), start=1):
+        created = datetime(2026, 12, 9, 21, index, tzinfo=UTC)
+        view = await migrated_db.save_activity_feedback(
+            ActivityFeedback(
+                activity_source="intervals",
+                external_activity_id=external_id,
+                session_rpe=2,
+                notes=f"retrospective soreness {external_id}",
+                created_at=created,
+                updated_at=created,
+            )
+        )
+        old_feedback_ids.append(view.feedback.id)
+
+    server, _planning, _adherence = _make_server(migrated_db)
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recent = daily["activity_feedback"]["recent"]
+
+    assert len(recent) == 5
+    assert daily["activity_feedback"]["recent_truncated"] is True
+    # Yesterday's high-RPE feedback ranks first even though all five old notes
+    # were entered later.
+    assert recent[0]["external_activity_id"] == "recent-yesterday"
+    assert recent[0]["id"] == yesterday_feedback.feedback.id
+    assert recent[0]["session_rpe"] == 9
+    assert recent[0]["occurrence_date"] == "2026-12-09"
+    assert recent[0]["occurrence_basis"] == "recorded_activity"
+    for entry in recent[1:]:
+        assert entry["external_activity_id"] in {"old-1", "old-2", "old-3", "old-4", "old-5"}
+        assert entry["occurrence_date"] is None
+        assert entry["occurrence_basis"] == "activity_outside_recent_window"
+        assert entry["created_at"] > recent[0]["created_at"]
+    assert old_feedback_ids
+
+
+@pytest.mark.asyncio
+async def test_feedback_occurrence_uses_planned_schedule_and_labels_undated(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, planning, _adherence = _make_server(migrated_db)
+    await _create_plan_with_weeks(
+        planning,
+        weeks=[
+            {
+                "week_start": WEEK_START.isoformat(),
+                "purpose": "build",
+                "workouts": [
+                    {
+                        "scheduled_date": AS_OF.isoformat(),
+                        "sport": "running",
+                        "workout_type": "easy",
+                        "distance_min_m": 8000,
+                    },
+                    {
+                        "sport": "strength",
+                        "workout_type": "strength",
+                        "flexible": True,
+                        "duration_min_s": 1800,
+                    },
+                ],
+            }
+        ],
+    )
+    workouts = await planning.get_planned_workouts(
+        start=WEEK_START, end=WEEK_START + timedelta(days=6)
+    )
+    dated = next(workout for workout in workouts if workout.scheduled_date is not None)
+    undated = next(workout for workout in workouts if workout.scheduled_date is None)
+    assert dated.id is not None
+    assert undated.id is not None and undated.flexible is True
+
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            is_untracked=True,
+            planned_workout_id=dated.id,
+            session_rpe=7,
+            created_at=datetime(2026, 12, 9, 18, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 9, 18, tzinfo=UTC),
+        )
+    )
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            is_untracked=True,
+            planned_workout_id=undated.id,
+            session_rpe=5,
+            created_at=datetime(2026, 12, 9, 19, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 9, 19, tzinfo=UTC),
+        )
+    )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recent = daily["activity_feedback"]["recent"]
+    by_workout = {entry["planned_workout_id"]: entry for entry in recent}
+
+    assert by_workout[dated.id]["occurrence_date"] == AS_OF.isoformat()
+    assert by_workout[dated.id]["occurrence_basis"] == "planned_workout_scheduled"
+    assert by_workout[dated.id]["is_untracked"] is True
+    assert by_workout[undated.id]["occurrence_date"] is None
+    assert by_workout[undated.id]["occurrence_basis"] == "flexible_undated_workout"
+    # The scheduled session outranks the undated one despite older entry time.
+    assert recent[0]["planned_workout_id"] == dated.id
+
+
+@pytest.mark.asyncio
+async def test_feedback_missing_links_are_identified_explicitly(
+    migrated_db: SQLiteRepository,
+) -> None:
+    await _insert_activities(
+        migrated_db,
+        ((1, "intervals", "recent-run", "Run", "2026-12-09T06:00:00+00:00", 2400, 8000.0, 50.0),),
+    )
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            activity_source="intervals",
+            external_activity_id="recent-run",
+            session_rpe=8,
+            created_at=datetime(2026, 12, 9, 20, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 9, 20, tzinfo=UTC),
+        )
+    )
+    # A feedback record that outlived a reimport: the activity row is gone.
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            activity_source="intervals",
+            external_activity_id="deleted-run",
+            session_rpe=4,
+            created_at=datetime(2026, 12, 9, 21, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 9, 21, tzinfo=UTC),
+        )
+    )
+    # An untracked record whose planned workout row was removed; the domain
+    # disallows this through the service, so insert it directly.
+    await migrated_db._db.execute(
+        "INSERT INTO activity_feedback (activity_source, external_activity_id, "
+        "planned_workout_id, is_untracked, session_rpe, notes, created_at, updated_at) "
+        "VALUES (NULL, NULL, ?, 1, ?, ?, ?, ?)",
+        (
+            9999,
+            6,
+            "orphaned planned workout",
+            "2026-12-09T22:00:00+00:00",
+            "2026-12-09T22:00:00+00:00",
+        ),
+    )
+    await migrated_db._db.commit()
+
+    server, _planning, _adherence = _make_server(migrated_db)
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recent = daily["activity_feedback"]["recent"]
+    by_identity = {
+        (entry["external_activity_id"], entry["planned_workout_id"]): entry for entry in recent
+    }
+
+    tracked = by_identity[("recent-run", None)]
+    assert tracked["occurrence_basis"] == "recorded_activity"
+    assert tracked["occurrence_date"] == "2026-12-09"
+
+    deleted = by_identity[("deleted-run", None)]
+    assert deleted["recorded_activity_found"] is False
+    assert deleted["occurrence_basis"] == "activity_missing"
+    assert deleted["occurrence_date"] is None
+
+    orphaned = by_identity[(None, 9999)]
+    assert orphaned["planned_workout_found"] is False
+    assert orphaned["occurrence_basis"] == "planned_workout_missing"
+    assert orphaned["occurrence_date"] is None
+
+    # Missing links never displace feedback about an actual recent activity.
+    assert recent[0]["external_activity_id"] == "recent-run"
+
+
+@pytest.mark.asyncio
+async def test_feedback_cutoff_and_occurrence_use_athlete_local_day(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """The as-of cutoff is the athlete-local end of day, not UTC midnight."""
+    tz = ZoneInfo("Pacific/Auckland")
+    await _insert_activities(
+        migrated_db,
+        ((1, "intervals", "local-run", "Run", "2026-12-09T20:00:00+00:00", 2400, 8000.0, 50.0),),
+    )
+    # 23:00 athlete-local on the as-of day: inside the cutoff.
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            activity_source="intervals",
+            external_activity_id="local-run",
+            session_rpe=6,
+            created_at=datetime(2026, 12, 10, 10, 0, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 10, 10, 0, tzinfo=UTC),
+        )
+    )
+    # 01:00 athlete-local on the next day: after the local end of as_of even
+    # though it is still 2026-12-10 in UTC.
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            activity_source="intervals",
+            external_activity_id="after-local-midnight",
+            session_rpe=9,
+            created_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 10, 12, 0, tzinfo=UTC),
+        )
+    )
+
+    server, _planning, _adherence = _make_server(migrated_db, tz=tz)
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recent = daily["activity_feedback"]["recent"]
+
+    assert [entry["external_activity_id"] for entry in recent] == ["local-run"]
+    # 2026-12-09T20:00Z is 2026-12-10 09:00 NZDT.
+    assert recent[0]["occurrence_date"] == AS_OF.isoformat()
+    assert recent[0]["occurrence_basis"] == "recorded_activity"
+    assert daily["activity_feedback"]["recent_truncated"] is False
+
+
+async def _insert_raw_feedback_rows(
+    repository: SQLiteRepository,
+    *,
+    count: int,
+    created_at: str,
+    start: int = 0,
+) -> None:
+    for index in range(start, start + count):
+        await repository._db.execute(
+            "INSERT INTO activity_feedback (activity_source, external_activity_id, "
+            "planned_workout_id, is_untracked, session_rpe, notes, created_at, updated_at) "
+            "VALUES ('intervals', ?, NULL, 0, 5, NULL, ?, ?)",
+            (f"scan-{index}", created_at, created_at),
+        )
+    await repository._db.commit()
+
+
+@pytest.mark.asyncio
+async def test_feedback_scan_truncation_reflects_an_extra_row_probe(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """Exactly the scan cap is complete; one extra row is a truthful warning."""
+    server, _planning, _adherence = _make_server(migrated_db)
+    created = "2026-12-09T06:00:00+00:00"
+    await _insert_raw_feedback_rows(
+        migrated_db, count=context_module._MAX_FEEDBACK_SCAN, created_at=created
+    )
+
+    at_cap = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    assert at_cap["activity_feedback"]["recent_truncated"] is True
+    assert "activity_feedback_scan_truncated" not in at_cap["warnings"]
+
+    await _insert_raw_feedback_rows(
+        migrated_db, count=1, created_at=created, start=context_module._MAX_FEEDBACK_SCAN
+    )
+    past_cap = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    assert "activity_feedback_scan_truncated" in past_cap["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_feedback_linked_to_historical_workout_uses_scheduled_date(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """An untracked link outside the active plan is read by id for its date."""
+    server, planning, _adherence = _make_server(migrated_db)
+    historical_start = date(2026, 11, 16)
+    draft = await planning.create_training_plan_v2(
+        title="Historical block",
+        goal_ids=(),
+        weeks=[
+            {
+                "week_start": historical_start.isoformat(),
+                "purpose": "history",
+                "workouts": [
+                    {
+                        "scheduled_date": "2026-11-20",
+                        "sport": "running",
+                        "workout_type": "easy",
+                        "distance_min_m": 8000,
+                    }
+                ],
+            }
+        ],
+    )
+    assert draft.id is not None
+    historical_workouts = await planning.get_planned_workouts(
+        start=historical_start,
+        end=historical_start + timedelta(days=6),
+        plan_id=draft.id,
+    )
+    historical_workout = historical_workouts[0]
+    assert historical_workout.id is not None
+
+    await _create_active_plan(planning)
+    await migrated_db.save_activity_feedback(
+        ActivityFeedback(
+            is_untracked=True,
+            planned_workout_id=historical_workout.id,
+            session_rpe=5,
+            created_at=datetime(2026, 12, 9, 18, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 9, 18, tzinfo=UTC),
+        )
+    )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recent = daily["activity_feedback"]["recent"]
+    entry = next(item for item in recent if item["planned_workout_id"] == historical_workout.id)
+
+    assert entry["planned_workout_found"] is True
+    assert entry["occurrence_date"] == "2026-11-20"
+    assert entry["occurrence_basis"] == "planned_workout_scheduled"
+
+
+@pytest.mark.asyncio
+async def test_feedback_linked_to_archived_plan_workouts_uses_schedule_then_undated(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """Archived scheduled workouts resolve; archived flexible ones stay undated."""
+    server, planning, _adherence = _make_server(migrated_db)
+    archived_start = date(2026, 11, 16)
+    plan = await planning.create_training_plan_v2(
+        title="Archived block",
+        goal_ids=(),
+        weeks=[
+            {
+                "week_start": archived_start.isoformat(),
+                "purpose": "history",
+                "workouts": [
+                    {
+                        "scheduled_date": "2026-11-18",
+                        "sport": "running",
+                        "workout_type": "easy",
+                        "distance_min_m": 8000,
+                    },
+                    {
+                        "sport": "strength",
+                        "workout_type": "strength",
+                        "flexible": True,
+                        "duration_min_s": 1800,
+                    },
+                ],
+            }
+        ],
+    )
+    assert plan.id is not None
+    activated = await planning.activate_training_plan(plan.id, expected_version=0)
+    archived_workouts = await planning.get_planned_workouts(
+        start=archived_start,
+        end=archived_start + timedelta(days=6),
+        plan_id=plan.id,
+    )
+    scheduled = next(workout for workout in archived_workouts if workout.scheduled_date)
+    flexible = next(workout for workout in archived_workouts if workout.scheduled_date is None)
+    assert scheduled.id is not None
+    assert flexible.id is not None
+    await planning.archive_training_plan(plan.id, expected_version=activated.version)
+
+    await _create_active_plan(planning)
+    for workout_id, rpe in ((scheduled.id, 7), (flexible.id, 5)):
+        await migrated_db.save_activity_feedback(
+            ActivityFeedback(
+                is_untracked=True,
+                planned_workout_id=workout_id,
+                session_rpe=rpe,
+                created_at=datetime(2026, 12, 9, 18, tzinfo=UTC),
+                updated_at=datetime(2026, 12, 9, 18, tzinfo=UTC),
+            )
+        )
+
+    daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
+    recent = daily["activity_feedback"]["recent"]
+    by_workout = {entry["planned_workout_id"]: entry for entry in recent}
+
+    assert by_workout[scheduled.id]["occurrence_date"] == "2026-11-18"
+    assert by_workout[scheduled.id]["occurrence_basis"] == "planned_workout_scheduled"
+    assert by_workout[flexible.id]["occurrence_date"] is None
+    assert by_workout[flexible.id]["occurrence_basis"] == "flexible_undated_workout"
+    # The known archived date outranks the undated archived session.
+    assert recent[0]["planned_workout_id"] == scheduled.id

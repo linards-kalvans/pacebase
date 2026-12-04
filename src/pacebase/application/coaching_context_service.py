@@ -21,14 +21,21 @@ from datetime import date, datetime, time, timedelta, tzinfo
 from typing import Any, Protocol
 
 from pacebase.analytics.coaching_context import (
+    FEEDBACK_BASIS_ACTIVITY_MISSING,
+    FEEDBACK_BASIS_ACTIVITY_OUTSIDE_RECENT_WINDOW,
+    FEEDBACK_BASIS_FLEXIBLE_UNDATED_WORKOUT,
+    FEEDBACK_BASIS_PLANNED_WORKOUT_MISSING,
+    FEEDBACK_BASIS_PLANNED_WORKOUT_OUTSIDE_ACTIVE_PLAN,
+    FEEDBACK_BASIS_PLANNED_WORKOUT_SCHEDULED,
+    FEEDBACK_BASIS_RECORDED_ACTIVITY,
     MAX_ACTIVE_GOALS,
     MAX_CONSTRAINTS,
     MAX_GOAL_PROGRESS,
     MAX_PLAN_WEEKS,
-    MAX_RECENT_ACTIVITY_FEEDBACK,
     MAX_RECENT_FEELINGS,
     MAX_UPCOMING_RACES,
     SCOPES,
+    ActivityFeedbackContextEntry,
     CoachingContextSections,
     GoalProgressEntry,
     build_coaching_context,
@@ -110,6 +117,8 @@ class _CoachingContextPlanner(Protocol):
     async def get_goal_progress(self, goal_id: int, *, as_of: date | None = None) -> Any: ...
 
     async def get_active_training_plan(self) -> TrainingPlan | None: ...
+
+    async def get_planned_workout(self, workout_id: int) -> PlannedWorkout | None: ...
 
 
 class _CoachingContextQuery(Protocol):
@@ -300,8 +309,16 @@ class CoachingContextService:
                 limit=MAX_RECENT_FEELINGS + 1,
             )
         )
+        # Recent sessions and the active plan are needed to resolve which day
+        # each feedback record is about before feedback selection happens.
+        recent_sessions = await self._recent_sessions(as_of)
+        plan = await self._planning.get_active_training_plan()
         activity_feedback = await self._recent_activity_feedback(
-            as_of=as_of, missing=missing, warnings=warnings
+            as_of=as_of,
+            recent_sessions=recent_sessions,
+            plan=plan,
+            missing=missing,
+            warnings=warnings,
         )
         goals = list(await self._planning.list_goals(status="active", limit=MAX_ACTIVE_GOALS + 1))
         upcoming_races = await self._upcoming_races(as_of=as_of)
@@ -322,7 +339,6 @@ class CoachingContextService:
         calendar_week = (
             await self._query.period_training_summary(start=week_start, end=as_of)
         ).summary
-        recent_sessions = await self._recent_sessions(as_of)
         history_periods: Sequence[Any] = ()
         if scope in {"weekly", "season"}:
             history_start = as_of - timedelta(days=WEEKLY_HISTORY_WINDOW_DAYS - 1)
@@ -337,7 +353,6 @@ class CoachingContextService:
         if scope == "season":
             athlete_summary = await self._query.athlete_summary(as_of=as_of, lookback_days=365)
 
-        plan = await self._planning.get_active_training_plan()
         current_week, next_week = self._plan_weeks(plan, week_start)
         scope_weeks = self._plan_weeks_for_scope(
             plan=plan,
@@ -555,56 +570,162 @@ class CoachingContextService:
         self,
         *,
         as_of: date,
+        recent_sessions: Sequence[Activity],
+        plan: TrainingPlan | None,
         missing: set[str],
         warnings: set[str],
-    ) -> list[Any]:
-        """Return bounded recent activity feedback at or before ``as_of``.
+    ) -> list[ActivityFeedbackContextEntry]:
+        """Return bounded feedback at or before ``as_of`` with occurrence evidence.
 
-        The repository is ordered newest-first and has no date predicate, so
-        pages are filtered by the as-of end instant and bounded by a scan cap.
-        Historical context must never include feedback created after its day.
+        Every record is attached to the day it describes: the local start day
+        of its recorded activity when that activity is inside the recent
+        activity window, otherwise the linked planned workout's scheduled date,
+        otherwise an explicit undated/missing code. The repository is ordered by
+        creation and has no date predicate, so pages are filtered by the as-of
+        end instant and bounded by a scan cap. Records created after the as-of
+        day are never included: historical context must not see later notes.
+
+        Prioritization is only guaranteed inside the scanned window: at most
+        ``_MAX_FEEDBACK_SCAN`` newest-by-creation records are examined, and
+        ``activity_feedback_scan_truncated`` reports that older records exist
+        but were not inspected. Only provider-call contract errors degrade to
+        the unavailable code; composition errors propagate.
         """
         if self._feedback is None:
             missing.add("activity_feedback")
             warnings.add("activity_feedback_unavailable")
             return []
         cutoff = datetime.combine(as_of, time.max, tzinfo=self._tz)
-        collected: list[Any] = []
+        activities: dict[tuple[str | None, str | None], Activity] = {
+            (activity.source, activity.external_id): activity
+            for activity in recent_sessions
+            if activity.source is not None and activity.external_id is not None
+        }
+        workouts = {
+            workout.id: workout
+            for week in (plan.weeks if plan is not None else ())
+            for workout in week.workouts
+            if workout.id is not None
+        }
+        collected: list[ActivityFeedbackContextEntry] = []
         offset = 0
         scanned = 0
         exhausted = False
-        try:
-            while scanned < _MAX_FEEDBACK_SCAN:
-                page = list(
-                    await self._feedback.list_activity_feedback(
-                        limit=_FEEDBACK_PAGE_SIZE,
-                        offset=offset,
-                    )
+        while scanned < _MAX_FEEDBACK_SCAN:
+            try:
+                page = await self._feedback.list_activity_feedback(
+                    limit=_FEEDBACK_PAGE_SIZE,
+                    offset=offset,
                 )
-                if not page:
-                    exhausted = True
-                    break
-                scanned += len(page)
-                offset += len(page)
-                for view in page:
-                    created = view.feedback.created_at
-                    if created is not None and created > cutoff:
-                        continue
-                    collected.append(view)
-                    if len(collected) > MAX_RECENT_ACTIVITY_FEEDBACK:
-                        break
-                if len(collected) > MAX_RECENT_ACTIVITY_FEEDBACK:
-                    break
-                if len(page) < _FEEDBACK_PAGE_SIZE:
-                    exhausted = True
-                    break
-        except TypeError, ValueError, NotFoundError:
-            missing.add("activity_feedback")
-            warnings.add("activity_feedback_unavailable")
-            return []
-        if not exhausted and len(collected) <= MAX_RECENT_ACTIVITY_FEEDBACK:
+            except TypeError, ValueError, NotFoundError:
+                missing.add("activity_feedback")
+                warnings.add("activity_feedback_unavailable")
+                return []
+            page = list(page)
+            if not page:
+                exhausted = True
+                break
+            scanned += len(page)
+            offset += len(page)
+            for view in page:
+                created = view.feedback.created_at
+                if created is not None and created > cutoff:
+                    continue
+                collected.append(
+                    await self._feedback_occurrence(view, activities=activities, workouts=workouts)
+                )
+            if len(page) < _FEEDBACK_PAGE_SIZE:
+                exhausted = True
+                break
+        if not exhausted:
+            # The row count may be exactly the scan cap; probe one extra row so
+            # the truncation warning reflects reality rather than the page shape.
+            try:
+                exhausted = not await self._feedback.list_activity_feedback(limit=1, offset=offset)
+            except TypeError, ValueError, NotFoundError:
+                exhausted = False
+        if not exhausted:
             warnings.add("activity_feedback_scan_truncated")
         return collected
+
+    async def _feedback_occurrence(
+        self,
+        view: Any,
+        *,
+        activities: dict[tuple[str | None, str | None], Activity],
+        workouts: dict[int, PlannedWorkout],
+    ) -> ActivityFeedbackContextEntry:
+        """Attach occurrence evidence to one feedback record.
+
+        A recorded activity is authoritative for tracked feedback. Untracked
+        feedback uses its planned workout, including a workout from a historical
+        or archived plan read by id, so a known scheduled date is still used; a
+        flexible workout stays explicitly undated and a deleted workout stays an
+        explicit missing link.
+        """
+        feedback = view.feedback
+        if feedback.is_untracked:
+            return await self._planned_workout_occurrence(view, workouts=workouts)
+        activity = activities.get((feedback.activity_source, feedback.external_activity_id))
+        if activity is not None and activity.start_time is not None:
+            return ActivityFeedbackContextEntry(
+                view=view,
+                occurrence_basis=FEEDBACK_BASIS_RECORDED_ACTIVITY,
+                occurrence_date=activity.start_time.astimezone(self._tz).date(),
+            )
+        if not view.recorded_activity_found:
+            return ActivityFeedbackContextEntry(
+                view=view,
+                occurrence_basis=FEEDBACK_BASIS_ACTIVITY_MISSING,
+            )
+        return ActivityFeedbackContextEntry(
+            view=view,
+            occurrence_basis=FEEDBACK_BASIS_ACTIVITY_OUTSIDE_RECENT_WINDOW,
+        )
+
+    async def _planned_workout_occurrence(
+        self,
+        view: Any,
+        *,
+        workouts: dict[int, PlannedWorkout],
+    ) -> ActivityFeedbackContextEntry:
+        """Resolve an untracked record's planned workout to its scheduled date.
+
+        The active-plan snapshot is used first. A workout outside it (for
+        example from a historical or archived plan) is read directly by id so
+        its scheduled date is still used; an undated flexible workout remains
+        explicitly undated. These are current stored values, so a historical
+        ``as_of`` context keeps its existing plan-state limitations.
+        """
+        planned_workout_id = view.feedback.planned_workout_id
+        workout = workouts.get(planned_workout_id) if planned_workout_id is not None else None
+        if workout is None and planned_workout_id is not None:
+            try:
+                workout = await self._planning.get_planned_workout(planned_workout_id)
+            except TypeError, ValueError, NotFoundError:
+                workout = None
+        if workout is not None:
+            if workout.scheduled_date is not None:
+                return ActivityFeedbackContextEntry(
+                    view=view,
+                    occurrence_basis=FEEDBACK_BASIS_PLANNED_WORKOUT_SCHEDULED,
+                    occurrence_date=workout.scheduled_date,
+                )
+            return ActivityFeedbackContextEntry(
+                view=view,
+                occurrence_basis=FEEDBACK_BASIS_FLEXIBLE_UNDATED_WORKOUT,
+            )
+        if view.planned_workout_found:
+            # The link existed when the read view was built but the workout
+            # could not be read now; do not invent a date.
+            return ActivityFeedbackContextEntry(
+                view=view,
+                occurrence_basis=FEEDBACK_BASIS_PLANNED_WORKOUT_OUTSIDE_ACTIVE_PLAN,
+            )
+        return ActivityFeedbackContextEntry(
+            view=view,
+            occurrence_basis=FEEDBACK_BASIS_PLANNED_WORKOUT_MISSING,
+        )
 
     async def _selected_goal(
         self,

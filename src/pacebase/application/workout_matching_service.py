@@ -49,6 +49,16 @@ class _MatchingRepository(Protocol):
 
     async def get_activity_by_source(self, source: str, external_id: str) -> Activity | None: ...
 
+    async def list_planned_workouts(
+        self,
+        *,
+        start: date,
+        end: date,
+        plan_id: int | None = None,
+        status: str | None = None,
+        limit: int = 500,
+    ) -> Sequence[PlannedWorkout]: ...
+
 
 class _RevisionPlanner(Protocol):
     async def get_planned_workouts(
@@ -83,6 +93,7 @@ class WorkoutActivityMatchResult:
     candidates: list[WorkoutActivityCandidate]
     truncated: bool
     activity_truncated: bool = False
+    workout_input_truncated: bool = False
     warnings: list[str] = field(default_factory=list)
 
 
@@ -129,11 +140,10 @@ class WorkoutMatchingService:
         if not (1 <= limit <= _MAX_CANDIDATES):
             raise ValueError(f"limit must be 1..{_MAX_CANDIDATES}, got {limit}")
 
-        workouts = await self._planning_service.get_planned_workouts(
+        workouts, workout_input_truncated = await self._load_bounded_workouts(
             start=start,
             end=end,
             plan_id=plan_id,
-            limit=_MAX_WORKOUTS,
         )
         windows: list[tuple[PlannedWorkout, tuple[date, date]]] = []
         needed_days: set[date] = set()
@@ -172,12 +182,15 @@ class WorkoutMatchingService:
             warnings.append("activity_candidate_rows_truncated")
         if candidates_truncated:
             warnings.append("candidate_limit_truncated")
+        if workout_input_truncated:
+            warnings.append("workout_input_truncated")
         return WorkoutActivityMatchResult(
             start=start,
             end=end,
             candidates=candidates,
             truncated=candidates_truncated,
             activity_truncated=activity_truncated,
+            workout_input_truncated=workout_input_truncated,
             warnings=warnings,
         )
 
@@ -327,6 +340,54 @@ class WorkoutMatchingService:
                         idempotent_replay=bool(result.idempotent_replay),
                     )
         raise NotFoundError(f"planned workout id={workout_id} not found after revision")
+
+    async def _load_bounded_workouts(
+        self, *, start: date, end: date, plan_id: int | None
+    ) -> tuple[list[PlannedWorkout], bool]:
+        """Load at most ``_MAX_WORKOUTS`` workouts and report hidden input loss.
+
+        The application query caps a page at ``_MAX_WORKOUTS``, so a full page is
+        ambiguous: it may be exactly the cap or the start of a longer list. A
+        full page is probed through the same repository query with one extra
+        row, preserving the normal single-query path and the workout cap.
+
+        Both the primary and probe results are reordered by workout identity
+        after retrieval so equal rows cannot reorder the processed set. The
+        repository LIMIT itself still needs an ``id`` tiebreaker when many
+        workouts share date, week and position; that ordering belongs in the
+        repository query, not this service.
+        """
+        workouts = await self._planning_service.get_planned_workouts(
+            start=start,
+            end=end,
+            plan_id=plan_id,
+            limit=_MAX_WORKOUTS,
+        )
+        if len(workouts) < _MAX_WORKOUTS:
+            return self._ordered_workouts(workouts), False
+        probed = list(
+            await self._repository.list_planned_workouts(
+                start=start,
+                end=end,
+                plan_id=plan_id,
+                limit=_MAX_WORKOUTS + 1,
+            )
+        )
+        ordered = self._ordered_workouts(probed)
+        known_more = len(workouts) > _MAX_WORKOUTS
+        return ordered[:_MAX_WORKOUTS], known_more or len(probed) > _MAX_WORKOUTS
+
+    @staticmethod
+    def _ordered_workouts(workouts: Sequence[PlannedWorkout]) -> list[PlannedWorkout]:
+        """Stable service-side order independent of repository tie behaviour."""
+        return sorted(
+            workouts,
+            key=lambda workout: (
+                workout.scheduled_date or workout.week_start or date.min,
+                workout.week_start or date.min,
+                workout.id or 0,
+            ),
+        )
 
     async def _activities_for_days(self, days: set[date]) -> tuple[list[Activity], bool]:
         """Load activities once per contiguous local-day span, bounded by rows.

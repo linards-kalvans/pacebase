@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC
+from datetime import UTC, date, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -10,6 +10,9 @@ import pytest
 
 from pacebase.adapters.mcp.server import create_server  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.repositories import SQLiteRepository  # type: ignore[import-untyped]
+from pacebase.application import (  # type: ignore[import-untyped]
+    workout_matching_service as matching_module,
+)
 from pacebase.application.activity_feedback_service import (  # type: ignore[import-untyped]
     ActivityFeedbackService,
 )
@@ -120,6 +123,7 @@ async def test_find_match_link_unlink_roundtrip_over_mcp(
     )
     assert found["schema_version"] == "1.0"
     assert found["truncated"] is False
+    assert found["workout_input_truncated"] is False
     candidate = found["candidates"][0]
     assert candidate["workout"]["id"] == workout_id
     assert candidate["activity"]["external_activity_id"] == "run-1"
@@ -274,3 +278,97 @@ async def test_manual_untracked_completion_over_mcp(
                 "expected_version": 1,
             }
         )
+
+
+async def _seed_workouts_past_input_cap(repository: SQLiteRepository) -> int:
+    """Seed a capped page plus one later workout and a matching activity."""
+    count = matching_module._MAX_WORKOUTS
+    db = repository._db
+    await db.execute(
+        "INSERT INTO plans (id, title, description, created_at, updated_at) "
+        "VALUES (90, 'MCP cap plan', NULL, '2026-01-01T00:00:00+00:00', "
+        "'2026-01-01T00:00:00+00:00')"
+    )
+    scheduled_dates = [
+        date(2026, 1, 1) + timedelta(days=(index - 1) % 334) for index in range(1, count + 1)
+    ]
+    omitted_date = date(2026, 12, 31)
+    all_dates = sorted({*scheduled_dates, omitted_date})
+    week_ids = {day: 1000 + offset for offset, day in enumerate(all_dates)}
+    await db.executemany(
+        "INSERT INTO plan_weeks (id, plan_id, week_start, outline, position) "
+        "VALUES (?, 90, ?, NULL, ?)",
+        [
+            (week_id, day.isoformat(), offset)
+            for offset, (day, week_id) in enumerate(week_ids.items())
+        ],
+    )
+    rows = [
+        (
+            index,
+            week_ids[scheduled_date],
+            scheduled_date.isoformat(),
+            "running",
+            "easy",
+            0,
+            "planned",
+            index,
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00+00:00",
+        )
+        for index, scheduled_date in enumerate(scheduled_dates, start=1)
+    ]
+    omitted_id = count + 1
+    rows.append(
+        (
+            omitted_id,
+            week_ids[omitted_date],
+            omitted_date.isoformat(),
+            "running",
+            "easy",
+            0,
+            "planned",
+            omitted_id,
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00+00:00",
+        )
+    )
+    await db.executemany(
+        "INSERT INTO planned_workouts (id, week_id, scheduled_date, sport, "
+        "workout_type, flexible, status, position, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        rows,
+    )
+    await db.execute(
+        "INSERT INTO activities (id, source, external_id, type, start_time, "
+        "duration, distance) VALUES "
+        "(1, 'intervals', 'omitted-run', 'Run', '2026-12-31T06:00:00+00:00', "
+        "2700, 10000.0)"
+    )
+    await db.commit()
+    return omitted_id
+
+
+@pytest.mark.asyncio
+async def test_workout_input_truncation_is_reported_over_mcp(
+    migrated_db: SQLiteRepository,
+) -> None:
+    server, _ = _make_server(migrated_db)
+    omitted_id = await _seed_workouts_past_input_cap(migrated_db)
+
+    found = await _invoke(
+        server,
+        "find_workout_activity_matches",
+        start="2026-01-01",
+        end="2026-12-31",
+        limit=10,
+    )
+
+    # The candidate and activity flags stay independent of the input cap.
+    assert found["schema_version"] == "1.0"
+    assert found["truncated"] is False
+    assert found["activity_truncated"] is False
+    assert found["workout_input_truncated"] is True
+    assert "workout_input_truncated" in found["warnings"]
+    assert all(candidate["workout"]["id"] != omitted_id for candidate in found["candidates"])
+    assert found["candidates"] == []

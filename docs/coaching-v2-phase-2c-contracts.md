@@ -28,13 +28,22 @@ as-of observations from current operational sync status, explicitly marked by
 `operational_metadata_is_current`. Dedicated quality tools provide full detail.
 Subjective feelings and activity feedback are separate records.
 
-Activity feedback includes at most five recent records, with local RPE and
-provider perceived effort separate. Records created after the athlete-local
+Activity feedback includes at most five records ranked by occurrence date
+descending, then creation time and ID; undated records rank last. Entries
+include stable activity identity or planned workout ID, `occurrence_date` and
+`occurrence_basis`. Tracked feedback uses the activity's athlete-local start
+date only when it is in the recent activity window; otherwise it is explicitly
+marked missing or outside that window. Untracked feedback uses the scheduled
+date of its linked workout, including a historical plan workout when available;
+flexible undated and missing workouts are labeled rather than assigned a date.
+Local RPE and provider perceived effort remain separate. Records created after the athlete-local
 end of `as_of` are excluded; at most 200 newest records are scanned, with
 `activity_feedback_scan_truncated` if the scan cannot establish completeness.
 Values and links are current stored values, not versions reconstructed as of
 the date. Unavailable feedback and expected quality-data errors are reported
 through missing and warning codes.
+Occurrence ordering applies only within the scanned records; a truncated scan
+can omit feedback for a more recent activity.
 
 | Scope | Additional payload |
 |---|---|

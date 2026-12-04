@@ -38,8 +38,9 @@ At most one plan is active. The exposed lifecycle operations allow activation
 from a legacy null status or draft, and archival from null, draft, active, or
 completed. Completion requires an active audited plan; unaudited legacy plans
 are rejected rather than silently completed without an audit. Stale and repeated
-completion fail. Completed and archived plans cannot be edited; completed plans
-may be archived. Completion is distinct from archival and replacement.
+completion fail. Ordinary edits to completed and archived plans are rejected;
+the narrowly scoped audited correction tools below are exceptions. Completed
+plans may be archived. Completion is distinct from archival and replacement.
 The active-plan response warns `no_active_plan` when absent; full plan reads
 also warn for an empty plan or a legacy null lifecycle status.
 
@@ -52,6 +53,8 @@ revision result retains its own `"2.0"` schema version.
 |---|---|
 | `validate_plan_revision(plan_id, expected_version, changes)` | Dry run only. Returns `valid`, `errors`, `warnings`, normalized `operations`, `diff`, current and expected versions, and a proposed version when valid. Stale versions appear in errors; a missing plan is an error. |
 | `revise_training_plan(plan_id, expected_version, changes, reason, actor=None, source=None, idempotency_key=None)` | Validates and atomically applies changes and an audit record. Returns the plan, revision metadata, diff, warnings, and `idempotent_replay`. Reason must be nonblank. |
+| `correct_completed_plan_workout(plan_id, expected_version, operations, reason, actor=None, source=None, idempotency_key=None)` | Applies a narrowly scoped audited correction to a completed plan. |
+| `correct_archived_plan_workout(plan_id, workout_id, expected_version, reason, actor=None, source=None, idempotency_key=None)` | Audited unlink of one workout on an archived plan. |
 | `list_plan_revisions(plan_id, limit=50, offset=0)` | Returns revision metadata and diffs newest first, without snapshots; limit is 1–100 and offset is nonnegative. |
 | `get_plan_revision(plan_id, revision)` | Returns one revision with its complete snapshot and diff. |
 
@@ -81,6 +84,20 @@ version and revision are therefore distinct counters. Lifecycle changes on
 audited plans are recorded too, including replacement archival of an active
 plan. `update_training_plan_v2` delegates to the revision path with a
 system-provided reason and actor.
+
+Completed-plan correction accepts an operations list containing only
+`link_workout_activity`, `unlink_workout_activity`, or `update_workout_status`.
+It can link a late import or move a mistaken link by unlinking and linking in
+the same revision. Existing link and status validation still applies; an
+existing link cannot simply be overwritten and linked activities must exist.
+Structural and lifecycle changes remain prohibited, and the plan stays
+completed. Archived-plan correction only unlinks the specified workout: it
+sets the workout to `planned` and clears its completion method; the plan
+remains archived. It cannot link another activity or independently change
+status. Both paths require a nonblank reason, check the plan version, write an
+audit revision, and preserve all prior snapshots. The standard idempotency
+rules apply; a completed-plan correction replay can return its original
+snapshot even after archival. Global activity-link uniqueness still applies.
 
 ### Example: create, activate, validate, and apply
 
@@ -196,6 +213,10 @@ under that key is a conflict. Validation, uniqueness checks, the write, and the
 idempotency ledger entry commit atomically. There is no feedback delete tool;
 use explicit clears to remove optional values.
 
+Feedback patches are merged with the latest record within one write transaction;
+concurrent disjoint patches do not overwrite each other. The public update
+signature has no expected-version argument.
+
 For example, `record_activity_feedback` accepts
 `{"activity_source":"intervals","external_activity_id":"run-1","session_rpe":5,"idempotency_key":"run-1-feedback"}`.
 The activity identity is illustrative and need not already be imported. Update
@@ -260,9 +281,11 @@ Matching considers up to 1,000 workouts and 1,000 activity rows. Dated workout
 windows span the scheduled date plus or minus one day, clipped to the request;
 undated workouts use their assigned week. Cancelled and rest workouts are
 excluded. `truncated` and `candidate_limit_truncated` indicate candidate-limit
-truncation; `activity_truncated` and `activity_candidate_rows_truncated`
-indicate the activity-row cap. The workout fetch itself is limited to 1,000;
-do not infer completeness from the candidate flags alone. Candidate evidence
+truncation; `activity_truncated` and warning `activity_candidate_rows_truncated`
+indicate the activity-row cap. `workout_input_truncated` is a boolean, with
+warning `workout_input_truncated` when the workout input exceeds 1,000.
+An empty candidate list does not prove that no possible matches exist when
+any input or output was truncated. Candidate evidence
 includes date, category, duration, distance, and existing-link information.
 
 The `(activity_source, external_activity_id)` link is globally unique across

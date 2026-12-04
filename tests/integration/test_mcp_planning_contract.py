@@ -2,9 +2,10 @@
 
 Architecture: all tools are registered in the existing
 ``adapters/mcp/server.py`` via ``create_server(query_service, planning_service)``.
-Combined server exposes 56 tools (8 original reads + 7 additive reads +
+Combined server exposes 58 tools (8 original reads + 7 additive reads +
 15 legacy planning tools + 5 versioned typed-goal tools + 6
-durable-athlete-state tools + 2 versioned partial-feedback tools).
+durable-athlete-state tools + 2 versioned partial-feedback tools + 2
+audited correction tools).
 
 Uses a purpose-built fake PlanningService (no production service imports)
 so the test file collects even when the service module is missing (red phase).
@@ -413,7 +414,15 @@ NEW_PLAN_REVISION_FOUR = {
     "get_plan_revision",
 }
 
-COMBINED_56 = (
+NEW_COMPLETED_CORRECTION_ONE = {
+    "correct_completed_plan_workout",
+}
+
+NEW_ARCHIVED_CORRECTION_ONE = {
+    "correct_archived_plan_workout",
+}
+
+COMBINED_58 = (
     ORIGINAL_EIGHT
     | NEW_FIFTEEN
     | NEW_QUALITY_THREE
@@ -423,6 +432,8 @@ COMBINED_56 = (
     | NEW_PARTIAL_FEEDBACK_TWO
     | NEW_PLAN_V2_NINE
     | NEW_PLAN_REVISION_FOUR
+    | NEW_COMPLETED_CORRECTION_ONE
+    | NEW_ARCHIVED_CORRECTION_ONE
 )
 
 
@@ -467,12 +478,12 @@ async def _invoke_tool(server: Any, tool_name: str, **kwargs: Any) -> dict[str, 
 
 
 @pytest.mark.asyncio
-async def test_combined_server_registers_all_56_tools() -> None:
-    """Combined server registers all 56 current tools."""
+async def test_combined_server_registers_all_58_tools() -> None:
+    """Combined server registers all 58 current tools."""
     server = _make_server()
     tools = await server.list_tools()
     names = {t.name for t in tools}
-    assert names == COMBINED_56, f"Expected {sorted(COMBINED_56)}, got {sorted(names)}"
+    assert names == COMBINED_58, f"Expected {sorted(COMBINED_58)}, got {sorted(names)}"
 
 
 @pytest.mark.asyncio
@@ -488,6 +499,8 @@ async def test_each_new_tool_has_input_and_output_schema() -> None:
         | NEW_PARTIAL_FEEDBACK_TWO
         | NEW_PLAN_V2_NINE
         | NEW_PLAN_REVISION_FOUR
+        | NEW_COMPLETED_CORRECTION_ONE
+        | NEW_ARCHIVED_CORRECTION_ONE
     ):
         tool = by_name.get(name)
         assert tool is not None, f"Tool {name} missing"

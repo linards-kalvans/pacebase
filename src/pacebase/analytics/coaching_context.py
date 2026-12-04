@@ -56,6 +56,17 @@ MAX_ADHERENCE_WEEKS = 6
 MAX_LONGEST_RUN_WINDOWS = 4
 MAX_PROFILE_AVAILABILITY = 7
 
+# Feedback occurrence evidence codes. A code names how the date attached to a
+# feedback record was established; ``None`` dates stay explicit instead of
+# substituting an invented day.
+FEEDBACK_BASIS_RECORDED_ACTIVITY = "recorded_activity"
+FEEDBACK_BASIS_PLANNED_WORKOUT_SCHEDULED = "planned_workout_scheduled"
+FEEDBACK_BASIS_FLEXIBLE_UNDATED_WORKOUT = "flexible_undated_workout"
+FEEDBACK_BASIS_PLANNED_WORKOUT_MISSING = "planned_workout_missing"
+FEEDBACK_BASIS_PLANNED_WORKOUT_OUTSIDE_ACTIVE_PLAN = "planned_workout_outside_active_plan"
+FEEDBACK_BASIS_ACTIVITY_MISSING = "activity_missing"
+FEEDBACK_BASIS_ACTIVITY_OUTSIDE_RECENT_WINDOW = "activity_outside_recent_window"
+
 UNITS: dict[str, str] = {
     "distance_m": "m",
     "duration_s": "s",
@@ -258,12 +269,49 @@ def serialize_feeling(feeling: SubjectiveFeeling) -> dict[str, Any]:
     }
 
 
-def serialize_activity_feedback(view: Any) -> dict[str, Any]:
+@dataclass(frozen=True, kw_only=True)
+class ActivityFeedbackContextEntry:
+    """One feedback record paired with its resolved occurrence evidence.
+
+    ``occurrence_date`` is the athlete-local day the feedback describes: the
+    recorded activity's local start day, or the linked planned workout's
+    scheduled date. ``occurrence_basis`` is required and names the evidence
+    used; it is never defaulted, so an unknown day cannot masquerade as a
+    specific basis. A ``None`` date stays unknown rather than guessed.
+    """
+
+    view: Any
+    occurrence_basis: str
+    occurrence_date: date | None = None
+
+
+def _feedback_sort_key(entry: ActivityFeedbackContextEntry) -> tuple[bool, int, float, int]:
+    """Rank feedback by occurrence day, then by record creation.
+
+    Actual recent training therefore outranks a newer retrospective note about
+    an old session. Undated entries sort last and keep creation order.
+    """
+    feedback = entry.view.feedback
+    occurrence = entry.occurrence_date
+    created = feedback.created_at
+    created_ts = created.timestamp() if created is not None else float("-inf")
+    return (
+        occurrence is None,
+        -(occurrence.toordinal() if occurrence is not None else 0),
+        -created_ts,
+        -(feedback.id or 0),
+    )
+
+
+def serialize_activity_feedback(entry: ActivityFeedbackContextEntry) -> dict[str, Any]:
     """Serialize one activity-linked feedback record without raw streams.
 
     ``provider_perceived_effort`` is the stored provider value, reported
     separately from the locally authored ``session_rpe``; nothing is invented.
+    ``occurrence_date``/``occurrence_basis`` describe the day the feedback is
+    about, not the day it was entered; ``created_at`` stays separate.
     """
+    view = entry.view
     feedback = view.feedback
     return {
         "id": feedback.id,
@@ -278,6 +326,8 @@ def serialize_activity_feedback(view: Any) -> dict[str, Any]:
         "notes": feedback.notes,
         "created_at": _iso_datetime(feedback.created_at),
         "updated_at": _iso_datetime(feedback.updated_at),
+        "occurrence_date": iso_date(entry.occurrence_date),
+        "occurrence_basis": entry.occurrence_basis,
         "recorded_activity_found": view.recorded_activity_found,
         "planned_workout_found": view.planned_workout_found,
         "provider_perceived_effort": view.provider_perceived_effort,
@@ -600,6 +650,24 @@ def _bounded(items: Sequence[Any], limit: int) -> list[Any]:
     return list(items[:limit])
 
 
+def _activity_feedback_section(sections: CoachingContextSections) -> dict[str, Any]:
+    """Select the five most relevant feedback entries by occurrence day.
+
+    Selection happens before bounding, so within the scanned window a
+    retrospective batch of notes about old sessions cannot displace feedback
+    for the most recent training. The guarantee is bounded by the service's
+    newest-200-by-creation scan: older records report
+    ``activity_feedback_scan_truncated`` and were never candidates.
+    """
+    entries = sorted(sections.activity_feedback, key=_feedback_sort_key)
+    return {
+        "recent": [
+            serialize_activity_feedback(entry) for entry in entries[:MAX_RECENT_ACTIVITY_FEEDBACK]
+        ],
+        "recent_truncated": len(entries) > MAX_RECENT_ACTIVITY_FEEDBACK,
+    }
+
+
 @dataclass(frozen=True, kw_only=True)
 class CoachingContextSections:
     """Fetched sections supplied by the application service."""
@@ -610,7 +678,7 @@ class CoachingContextSections:
     recovery_quality: Any | None = None
     data_quality: Any | None = None
     feelings: Sequence[SubjectiveFeeling] = ()
-    activity_feedback: Sequence[Any] = ()
+    activity_feedback: Sequence[ActivityFeedbackContextEntry] = ()
     rolling_windows: Sequence[PeriodSummary] = ()
     calendar_week: PeriodSummary | None = None
     recent_sessions: Sequence[Activity] = ()
@@ -850,13 +918,7 @@ def build_coaching_context(
             ],
             "recent_truncated": len(sections.feelings) > MAX_RECENT_FEELINGS,
         },
-        "activity_feedback": {
-            "recent": [
-                serialize_activity_feedback(view)
-                for view in _bounded(sections.activity_feedback, MAX_RECENT_ACTIVITY_FEEDBACK)
-            ],
-            "recent_truncated": (len(sections.activity_feedback) > MAX_RECENT_ACTIVITY_FEEDBACK),
-        },
+        "activity_feedback": _activity_feedback_section(sections),
         "training": _training_section(sections=sections, scope=scope, tz=tz),
         "goals": _goals_section(sections=sections, as_of=as_of, scope=scope),
         "plan": _plan_section(sections=sections, scope=scope),

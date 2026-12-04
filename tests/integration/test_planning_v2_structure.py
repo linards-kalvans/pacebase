@@ -509,3 +509,29 @@ async def test_v2_validation_rejects_bad_units_intensity_dates_and_limits(servic
             start=date(2026, 1, 1),
             end=date(2027, 12, 31),
         )
+
+
+@pytest.mark.asyncio
+async def test_planned_workout_range_orders_position_ties_by_id(service, v2_repo) -> None:
+    """Equal sort keys resolve by ``w.id`` for a stable F4 cap boundary."""
+    created = await service.create_training_plan_v2(**_sample_plan_payload())
+    dated = [
+        workout
+        for workout in created.weeks[0].workouts
+        if workout.scheduled_date == date(2026, 12, 8)
+    ]
+    assert len(dated) == 2
+    expected_ids = sorted(workout.id for workout in dated)
+
+    await v2_repo._db.execute(
+        "UPDATE planned_workouts SET position = 7 WHERE id IN (?, ?)",
+        (expected_ids[0], expected_ids[1]),
+    )
+    await v2_repo._db.commit()
+
+    first = await v2_repo.list_planned_workouts(start=date(2026, 12, 7), end=date(2026, 12, 13))
+    second = await v2_repo.list_planned_workouts(start=date(2026, 12, 7), end=date(2026, 12, 13))
+
+    tied_ids = [workout.id for workout in first if workout.scheduled_date == date(2026, 12, 8)]
+    assert tied_ids == expected_ids
+    assert [workout.id for workout in second] == [workout.id for workout in first]
