@@ -15,6 +15,7 @@ import os
 from datetime import UTC
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -25,26 +26,14 @@ from pacebase.application.sync_service import SyncOutcome  # type: ignore[import
 from pacebase.cli import main  # type: ignore[import-untyped]
 from pacebase.config import load_settings  # type: ignore[import-untyped]
 from tests.integration.conftest import FakeReader
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_LIVE_DATABASE = _REPO_ROOT / "pacebase.db"
-_LIVE_DATABASE_FILES = (
-    _LIVE_DATABASE,
-    Path(f"{_LIVE_DATABASE}-wal"),
-    Path(f"{_LIVE_DATABASE}-shm"),
-)
+from tests.isolation_guard import DatabaseIsolationError
 
 
-def _live_database_snapshot() -> dict[Path, tuple[int, int, int] | None]:
-    """Metadata for the live database and WAL/SHM sidecars (no content reads)."""
-    snapshot: dict[Path, tuple[int, int, int] | None] = {}
-    for path in _LIVE_DATABASE_FILES:
-        if path.exists():
-            stat = path.stat()
-            snapshot[path] = (stat.st_size, stat.st_mtime_ns, stat.st_ino)
-        else:
-            snapshot[path] = None
-    return snapshot
+def _missing_production_path(label: str) -> Path:
+    """Synthetic production path outside pytest basetemp, guaranteed absent."""
+    path = Path("/tmp") / f"pacebase-isolation-{label}-{uuid4().hex}.db"
+    assert not path.exists()
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -237,29 +226,34 @@ def test_serve_subcommand_runs_cleanly(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result == 0
 
 
-def test_serve_default_runtime_never_touches_live_database(
+def test_serve_default_runtime_writes_only_isolated_database(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    test_database_root: Path,
 ) -> None:
-    """Regression: ``serve`` with no explicit DB path must not open ``./pacebase.db``.
+    """``serve`` must open the autouse per-test database path, not production.
 
-    The autouse isolation fixture in ``tests/conftest.py`` must redirect
-    ``PACEBASE_DATABASE_PATH`` to a per-test temporary file before the real
-    composition root runs. Without it, ``main(["serve"])`` would migrate the
-    developer's live database.
+    The spy records the exact path handed to ``open_database``; no live
+    database metadata is inspected or compared.
     """
     isolated_raw = os.environ.get("PACEBASE_DATABASE_PATH")
     assert isolated_raw, "autouse test isolation must set PACEBASE_DATABASE_PATH"
     isolated_path = Path(isolated_raw)
     assert isolated_path == tmp_path / "pacebase-test.db"
-    assert isolated_path.resolve() != _LIVE_DATABASE.resolve()
+    assert isolated_path.resolve().is_relative_to(test_database_root)
 
-    before = _live_database_snapshot()
+    opened: list[Path] = []
+    real_open_database = cli.open_database
+
+    def _spy_open_database(path: Path) -> Any:
+        opened.append(Path(path))
+        return real_open_database(path)
 
     class FakeServer:
         async def run(self, **kwargs: Any) -> None:
             pass
 
+    monkeypatch.setattr(cli, "open_database", _spy_open_database)
     monkeypatch.setattr(
         "pacebase.adapters.mcp.server.create_server",
         lambda _qs: FakeServer(),
@@ -268,44 +262,99 @@ def test_serve_default_runtime_never_touches_live_database(
 
     assert main(argv=["serve"]) == 0
 
+    assert opened == [isolated_path]
     assert isolated_path.exists(), "serve must create its database at the isolated path"
-    assert _live_database_snapshot() == before, (
-        "serve must not modify the live pacebase database or its WAL/SHM sidecars"
-    )
 
 
 async def test_build_runtime_without_database_env_uses_isolated_cwd(
     monkeypatch: pytest.MonkeyPatch,
+    test_database_root: Path,
 ) -> None:
-    """Deleting ``PACEBASE_DATABASE_PATH`` must not fall back to the live database.
+    """Deleting ``PACEBASE_DATABASE_PATH`` must still use the isolated cwd.
 
-    The session-wide temporary working directory makes the relative production
-    default resolve outside the repository even when the env var is gone.
+    A spy records the connection target so the assertion is deterministic and
+    independent of the developer's live database.
     """
     monkeypatch.delenv("PACEBASE_DATABASE_PATH", raising=False)
-    before = _live_database_snapshot()
+
+    opened: list[Path] = []
+    real_open_database = cli.open_database
+
+    def _spy_open_database(path: Path) -> Any:
+        opened.append(Path(path))
+        return real_open_database(path)
+
+    monkeypatch.setattr(cli, "open_database", _spy_open_database)
 
     runtime = await cli.build_runtime()
     try:
-        configured = Path(runtime.settings.database_path)
-        resolved = configured if configured.is_absolute() else Path.cwd() / configured
-        assert resolved.resolve() != _LIVE_DATABASE.resolve()
+        assert len(opened) == 1
+        resolved = opened[0].resolve()
+        assert resolved == (Path.cwd() / "pacebase.db").resolve()
+        assert resolved.is_relative_to(test_database_root)
         assert resolved.exists(), "runtime must create its database in the isolated cwd"
     finally:
         await runtime.aclose()
 
-    assert _live_database_snapshot() == before
 
+async def test_build_runtime_rejects_explicit_production_database_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A custom absolute production path must be rejected before opening it."""
+    production = _missing_production_path("absolute")
+    settings = dataclasses.replace(load_settings(), database_path=production)
 
-async def test_build_runtime_rejects_explicit_live_database_path() -> None:
-    """A configured production database path must be rejected before opening it."""
-    settings = dataclasses.replace(load_settings(), database_path=_LIVE_DATABASE)
-    before = _live_database_snapshot()
+    opened: list[Path] = []
+    monkeypatch.setattr(cli, "open_database", lambda path: opened.append(Path(path)))
 
-    with pytest.raises(AssertionError, match="live pacebase database"):
+    with pytest.raises(DatabaseIsolationError, match="outside pytest temporary"):
         await cli.build_runtime(settings=settings)
 
-    assert _live_database_snapshot() == before
+    assert opened == []
+    assert not production.exists()
+
+
+async def test_build_runtime_rejects_symlink_alias_outside_temp_root(
+    tmp_path: Path,
+) -> None:
+    """A symlink inside tmp_path that resolves to a production path is rejected."""
+    production = _missing_production_path("symlink")
+    alias = tmp_path / "alias.db"
+    alias.symlink_to(production)
+    settings = dataclasses.replace(load_settings(), database_path=alias)
+
+    with pytest.raises(DatabaseIsolationError, match="outside pytest temporary"):
+        await cli.build_runtime(settings=settings)
+
+    assert not production.exists()
+
+
+async def test_build_runtime_rejects_relative_alias_outside_temp_root() -> None:
+    """A relative path escaping the pytest temp tree is rejected."""
+    production = _missing_production_path("relative")
+    relative_alias = Path(os.path.relpath(production, Path.cwd()))
+    settings = dataclasses.replace(load_settings(), database_path=relative_alias)
+
+    with pytest.raises(DatabaseIsolationError, match="outside pytest temporary"):
+        await cli.build_runtime(settings=settings)
+
+    assert not production.exists()
+
+
+async def test_build_runtime_rejects_hardlink_database_alias(tmp_path: Path) -> None:
+    """A multiply-linked database file is rejected as a hardlink alias.
+
+    Path resolution cannot distinguish a hardlink from its original, so the
+    guard rejects any multiply-linked target before opening it.
+    """
+    original = tmp_path / "original.db"
+    original.write_bytes(b"")
+    alias = tmp_path / "hardlink.db"
+    os.link(original, alias)
+    settings = dataclasses.replace(load_settings(), database_path=alias)
+
+    with pytest.raises(DatabaseIsolationError, match="hardlinked"):
+        await cli.build_runtime(settings=settings)
 
 
 async def test_build_runtime_allows_explicit_temporary_database(tmp_path: Path) -> None:

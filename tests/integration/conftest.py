@@ -21,35 +21,23 @@ from pacebase.config import load_settings  # type: ignore[import-untyped]
 from pacebase.domain.entities import RunStreams  # type: ignore[import-untyped]
 from pacebase.domain.errors import SourceTransportError  # type: ignore[import-untyped]
 from pacebase.domain.types import Page  # type: ignore[import-untyped]
-
-_REPO_ROOT = Path(__file__).resolve().parents[2]
-_LIVE_DATABASE = _REPO_ROOT / "pacebase.db"
-_LIVE_DATABASE_PATHS = frozenset(
-    path.resolve()
-    for path in (
-        _LIVE_DATABASE,
-        Path(f"{_LIVE_DATABASE}-wal"),
-        Path(f"{_LIVE_DATABASE}-shm"),
-    )
+from tests.isolation_guard import (
+    assert_database_write_allowed,
+    configured_allowed_root,
 )
-
-
-def _resolved_database_path(settings: Any) -> Path:
-    cfg = settings or load_settings()
-    target = Path(cfg.database_path).expanduser()
-    if not target.is_absolute():
-        target = Path.cwd() / target
-    return target.resolve()
-
 
 _real_build_runtime = cli.build_runtime
 
 
 async def _guard_build_runtime(settings: Any = None) -> Any:
-    """Tests-only guard: never let ``build_runtime`` open the live database."""
-    target = _resolved_database_path(settings)
-    if target in _LIVE_DATABASE_PATHS:
-        raise AssertionError(f"refusing to open the live pacebase database during tests: {target}")
+    """Tests-only guard: reject unsafe paths before ``build_runtime`` mkdirs.
+
+    The root conftest also guards ``sqlite3.connect``/``aiosqlite.connect``,
+    but the composition root creates the parent directory before connecting.
+    Checking here keeps a production path from being created at all.
+    """
+    cfg = settings or load_settings()
+    assert_database_write_allowed(Path(cfg.database_path), configured_allowed_root())
     return await _real_build_runtime(settings)
 
 
