@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from pacebase.adapters.gpx.parser import (  # type: ignore[import-not-found]
+    GpxTooLargeError,
     InvalidGpxError,
     SafeGpxParser,
 )
@@ -85,6 +86,46 @@ def test_no_route_points_rejected() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Segment-preserving geometry
+# ---------------------------------------------------------------------------
+
+MULTI_SEGMENT_GPX = """<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="pacebase-test"
+     xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <trkseg>
+      <trkpt lat="47.000000" lon="11.000000"><ele>600.0</ele></trkpt>
+      <trkpt lat="47.001000" lon="11.001000"><ele>620.0</ele></trkpt>
+    </trkseg>
+    <trkseg>
+      <trkpt lat="47.002000" lon="11.002000"><ele>610.0</ele></trkpt>
+      <trkpt lat="47.003000" lon="11.003000"><ele>640.0</ele></trkpt>
+    </trkseg>
+  </trk>
+</gpx>
+"""
+
+
+def test_parse_geometry_preserves_track_segment_boundaries() -> None:
+    """parse_geometry keeps trkseg boundaries instead of one flattened line."""
+    parser = SafeGpxParser()
+    geometry = parser.parse_geometry(MULTI_SEGMENT_GPX)
+    assert len(geometry.segments) == 2
+    assert [len(segment.points) for segment in geometry.segments] == [2, 2]
+    assert geometry.segments[0].points[1].elevation_m == pytest.approx(620.0)
+    assert geometry.segments[1].points[1].elevation_m == pytest.approx(640.0)
+
+
+def test_parse_geometry_applies_the_same_security_limits() -> None:
+    """Segment parsing rejects malformed and DTD-bearing input identically."""
+    parser = SafeGpxParser()
+    with pytest.raises(InvalidGpxError):
+        parser.parse_geometry((FIXTURES / "malformed.gpx").read_text(encoding="utf-8"))
+    with pytest.raises(InvalidGpxError):
+        parser.parse_geometry((FIXTURES / "malicious-dtd.gpx").read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
 # Oversize text — built in-test, not as fixture
 # ---------------------------------------------------------------------------
 
@@ -99,3 +140,10 @@ def test_oversize_gpx_rejected() -> None:
     parser = SafeGpxParser()
     with pytest.raises(InvalidGpxError):
         parser.parse(xml)
+
+
+def test_oversize_gpx_raises_distinct_subclass() -> None:
+    """Callers can report an oversized reason without string matching."""
+    parser = SafeGpxParser(max_bytes=16)
+    with pytest.raises(GpxTooLargeError):
+        parser.parse_geometry("<gpx>padding-over-cap</gpx>")

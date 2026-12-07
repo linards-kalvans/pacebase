@@ -8,9 +8,9 @@ legacy tools (5 goals + 5 plans + 5 feelings), 5 versioned typed-goal tools,
 6 athlete-state tools, 2 versioned partial-feedback tools, 9 versioned v2
 plan-lifecycle tools, 4 auditable-revision tools and 2 completed/archived-plan
 correction tools, for 58 tools. The optional activity-feedback (4),
-workout-matching (4), plan-adherence (1), coaching-context (1) and
-session-load (1) services add 11 more, for 69 tools when every service is
-supplied.
+workout-matching (4), plan-adherence (1), coaching-context (1), session-load (1)
+and performance-analytics (9) services add 20 more, for 78 tools when every
+service is supplied.
 
 Tool errors translate domain validation and not-found into a clear
 ``RuntimeError`` message — never database or traceback details.
@@ -18,9 +18,10 @@ Tool errors translate domain validation and not-found into a clear
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import dataclasses
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from fastmcp import FastMCP
 from mcp.types import Tool as MCPTool
@@ -580,6 +581,76 @@ class _SessionLoadServiceLike(Protocol):
     ) -> Any: ...
 
 
+class _PerformanceServiceLike(Protocol):
+    """Protocol matching ``PerformanceService`` and test fakes."""
+
+    async def activity_analysis(
+        self,
+        *,
+        activity_id: int,
+        include_segments: bool = False,
+        decoupling_suitability: dict[str, object] | None = None,
+    ) -> Any: ...
+
+    async def intensity_distribution(
+        self,
+        *,
+        start: date,
+        end: date,
+        sport: str | None = None,
+        group_by: str = "calendar_week",
+        method: str | None = None,
+    ) -> Any: ...
+
+    async def fitness_trends(
+        self,
+        *,
+        start: date,
+        end: date,
+        category: str | None = None,
+        activity_type: str | None = None,
+        min_duration_s: int | None = None,
+        max_duration_s: int | None = None,
+    ) -> Any: ...
+
+    async def personal_bests(
+        self, *, start: date, end: date, activity_type: str | None = None
+    ) -> Any: ...
+
+    async def race_course_analysis(
+        self, *, goal_id: int, include_segments: bool = False
+    ) -> Any: ...
+
+    async def race_preparation_evidence(self, *, goal_id: int) -> Any: ...
+
+    async def link_race_result(
+        self,
+        *,
+        goal_id: int,
+        result_id: int | None = None,
+        activity_id: int | None = None,
+        completion_status: str | None = None,
+        elapsed_time_s: int | None = None,
+        official_result: str | None = None,
+        notes: str | None = None,
+        source: str | None = None,
+        recorded_at: datetime | None = None,
+        is_primary: bool | None = None,
+    ) -> Any: ...
+
+    async def race_retrospective(self, *, goal_id: int) -> Any: ...
+
+    async def progress_report(
+        self,
+        *,
+        start: date,
+        end: date,
+        comparison_start: date | None = None,
+        comparison_end: date | None = None,
+        as_of: date | None = None,
+    ) -> Any: ...
+
+
 def _server_error(message: str) -> Exception:
     """Translate a domain error into an MCP tool error."""
     return RuntimeError(message)
@@ -594,7 +665,13 @@ def _parse_iso_date_param(value: str, field: str) -> date:
 
 
 def _parse_iso_datetime_param(value: str, field: str) -> datetime:
-    """Parse an ISO-8601 timezone-aware datetime from a tool argument."""
+    """Parse an ISO-8601 datetime from a tool argument.
+
+    A value without an explicit offset is interpreted as UTC. This preserves
+    the historical MCP acceptance behavior; the application service itself
+    still requires a timezone-aware datetime, so the adapter normalizes rather
+    than silently storing a naive value.
+    """
     try:
         parsed = datetime.fromisoformat(value)
     except ValueError as exc:
@@ -3446,6 +3523,331 @@ def _register_coaching_context_tools(
         return result.payload
 
 
+def _jsonable_analytics(value: object) -> object:
+    """Convert analytics dataclasses into JSON-safe MCP values.
+
+    Dates and datetimes become ISO strings; tuples and sets become lists.
+    Field names are preserved so versioned analytics contracts stay visible.
+    """
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {
+            field.name: _jsonable_analytics(getattr(value, field.name))
+            for field in dataclasses.fields(value)
+        }
+    if isinstance(value, Mapping):
+        return {str(key): _jsonable_analytics(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_jsonable_analytics(item) for item in value]
+    return value
+
+
+def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceServiceLike) -> None:
+    """Register the additive Phase 3 workout, intensity, trend, course and progress reads."""
+
+    @mcp.tool
+    async def get_activity_analysis(
+        activity_id: int,
+        include_segments: bool = False,
+        decoupling_suitability: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        """Return deterministic summary, streams, linked context and eligibility.
+
+        Optional fields are independently nullable with stable reason codes.
+        Streams must be persisted; nothing is interpolated. Time in zones is
+        emitted only from persisted streams and effective athlete zones with
+        sufficient coverage, never from average HR or pace. Comparable
+        historical activities use a bounded lookback and descriptive criteria
+        with an explicit sample size; they are not a best-performance list.
+        The explicitly linked planned workout, planned-versus-actual values and
+        local feedback are included with explicit not-linked/not-recorded
+        status. No session is labelled successful. ``include_segments`` adds
+        pace-derived splits.
+
+        Aerobic decoupling is opt-in and never inferred from stored route data
+        or a race goal GPX. Pass ``decoupling_suitability`` with exactly
+        ``source`` (non-empty bounded string), ``steady_effort``,
+        ``homogeneous_terrain`` and ``no_intervals`` all set to true to attest
+        activity-specific evidence. The object is validated but remains a
+        caller attestation, not verified terrain. Without it, decoupling stays
+        null with explicit reasons; with it, stream variability and duration
+        gates still apply.
+        """
+        try:
+            result = await performance_service.activity_analysis(
+                activity_id=activity_id,
+                include_segments=include_segments,
+                decoupling_suitability=decoupling_suitability,
+            )
+        except (NotFoundError, TypeError, ValueError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def get_intensity_distribution(
+        start: str,
+        end: str,
+        sport: str | None = None,
+        group_by: str = "calendar_week",
+        method: str | None = None,
+    ) -> dict[str, object]:
+        """Return time-weighted stream zone distributions for a date range.
+
+        Requires persisted HR/pace streams and effective-dated athlete zones.
+        Groups are calendar buckets; changing sports, metrics or zone families
+        are reported separately and never merged. Time is not inferred from
+        average heart rate alone. Unobserved and unclassified time stays
+        explicit. ``method`` selects a compatible zone-method family. Stream
+        reads are bounded; budget-unread runs are marked distinctly and any
+        affected distribution suppresses coverage, with per-bucket counts.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        try:
+            result = await performance_service.intensity_distribution(
+                start=start_date,
+                end=end_date,
+                sport=sport,
+                group_by=group_by,
+                method=method,
+            )
+        except (ValueError, NotFoundError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def get_fitness_trends(
+        start: str,
+        end: str,
+        category: str | None = None,
+        activity_type: str | None = None,
+        min_duration_s: int | None = None,
+        max_duration_s: int | None = None,
+    ) -> dict[str, object]:
+        """Return comparable-cohort pace-at-effort comparisons.
+
+        Cohorts separate sport, raw activity type, reported terrain bucket and
+        duration bucket. Steady intensity and HR coverage are evaluated from
+        stored HR/pace streams with a documented bounded variability gate;
+        activities without streams stay unverified rather than being inferred
+        from average HR. Stream reads are bounded per earlier/later window and
+        evenly sampled; sampled-out candidates remain in the population as
+        unknown evidence, so any cohort containing one is conservatively
+        insufficient with explicit counts and a `steady_evidence_sampled_subset`
+        warning. Non-finite metrics are rejected before any read. Results
+        label insufficient evidence and unavailable adjustments. The comparison
+        remains observational and uncontrolled.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        try:
+            result = await performance_service.fitness_trends(
+                start=start_date,
+                end=end_date,
+                category=category,
+                activity_type=activity_type,
+                min_duration_s=min_duration_s,
+                max_duration_s=max_duration_s,
+            )
+        except (ValueError, TypeError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def get_personal_bests(
+        start: str, end: str, activity_type: str | None = None
+    ) -> dict[str, object]:
+        """Return inferred and explicitly confirmed running benchmarks in a range.
+
+        Inferred benchmarks use standard nominal distance bands and provider
+        activity totals. Separately, explicit race-result links for race goals
+        dated inside the range return user-confirmed competition results when
+        the result is ``finished`` and an elapsed time was reported. A confirmed
+        distance is official only when the goal stores an official event
+        distance; effective GPX or legacy-unknown distances are labelled as
+        such. Nothing is auto-matched, no segment best is derived and no finish
+        time is predicted. Under-distance efforts are excluded rather than
+        relabelled.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        try:
+            result = await performance_service.personal_bests(
+                start=start_date,
+                end=end_date,
+                activity_type=activity_type,
+            )
+        except (ValueError, TypeError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def get_race_course_analysis(
+        goal_id: int, include_segments: bool = False
+    ) -> dict[str, object]:
+        """Return bounded GPX course geometry and elevation analysis.
+
+        The legacy effective distance/ascent remain compared with derived
+        values under their compatibility label. Separately stored official
+        distance/ascent are returned as official and compared with derived
+        geometry without overwriting either; effective-value source and
+        attribution distinguish current-GPX, retained-earlier-GPX,
+        legacy-unknown and unverifiable values. Derived distance, elevation,
+        profile, gradient and sustained-feature summaries identify their
+        methods and missing data. Raw XML and coordinates are never returned.
+        Per-track-segment summaries are omitted unless ``include_segments=True``.
+        The existing GPX size and XML security checks apply; oversized input is
+        reported as ``gpx_oversized``.
+        """
+        try:
+            result = await performance_service.race_course_analysis(
+                goal_id=goal_id,
+                include_segments=include_segments,
+            )
+        except (NotFoundError, ValueError, TypeError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def get_race_preparation_evidence(goal_id: int) -> dict[str, object]:
+        """Return individual race-preparation evidence dimensions for a goal.
+
+        Builds on stored activities and the goal's stored race facts. Trail and
+        road goals do not share terrain evidence. Dimensions are independently
+        nullable, and a far-future race keeps measured context while every
+        assessment is marked not assessed. No combined score or finish
+        probability is returned.
+        """
+        try:
+            result = await performance_service.race_preparation_evidence(goal_id=goal_id)
+        except (NotFoundError, ValueError, TypeError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def link_race_result(
+        goal_id: int,
+        result_id: int | None = None,
+        activity_id: int | None = None,
+        completion_status: str | None = None,
+        elapsed_time_s: int | None = None,
+        official_result: str | None = None,
+        notes: str | None = None,
+        source: str | None = None,
+        recorded_at: str | None = None,
+        is_primary: bool | None = None,
+    ) -> dict[str, object]:
+        """Link or correct an explicit actual result for an existing race goal.
+
+        Provide a recorded ``activity_id``, an explicitly reported outcome, or
+        both. Nothing is matched by date, distance or activity type, and the
+        goal is never completed automatically. Re-linking the same activity is
+        idempotent and preserves unspecified stored fields; pass
+        ``is_primary=False`` to clear primary status. A reported-only result
+        (no activity) is corrected by passing its ``result_id``; the id must
+        belong to ``goal_id`` and unspecified fields are preserved, so no
+        duplicate row is inserted. ``recorded_at`` is ISO-8601; a value without
+        an explicit offset is interpreted as UTC for backward compatibility,
+        while the application service stores only timezone-aware instants.
+        Omission preserves an existing value or uses the current UTC instant
+        for a new result. ``is_primary`` marks the single result used for
+        retrospective aggregation.
+        """
+        parsed_recorded_at = _optional_iso_datetime_param(recorded_at, "recorded_at")
+        try:
+            result = await performance_service.link_race_result(
+                goal_id=goal_id,
+                result_id=result_id,
+                activity_id=activity_id,
+                completion_status=completion_status,
+                elapsed_time_s=elapsed_time_s,
+                official_result=official_result,
+                notes=notes,
+                source=source,
+                recorded_at=parsed_recorded_at,
+                is_primary=is_primary,
+            )
+        except (NotFoundError, ValueError, TypeError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def get_race_retrospective(goal_id: int) -> dict[str, object]:
+        """Return goal, course, explicit result and race-date as-of evidence.
+
+        Actual and expected values stay separate. Multiple recordings are
+        returned as-is; none is selected unless exactly one exists or one is
+        marked primary. Preparation evidence is recomputed as of the race date
+        from stored activities, and linked plan adherence uses stored revisions
+        on or before that date when available. Preparation and adherence read
+        current activity rows, so later imports, edits or deletions can change
+        the reported history, and linked plans come from current goal-plan links
+        rather than a historical link record. Missing historical state is
+        disclosed. No success probability or medical claim is produced.
+        """
+        try:
+            result = await performance_service.race_retrospective(goal_id=goal_id)
+        except (NotFoundError, ValueError, TypeError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def get_progress_report(
+        start: str,
+        end: str,
+        comparison_start: str | None = None,
+        comparison_end: str | None = None,
+        as_of: str | None = None,
+    ) -> dict[str, object]:
+        """Return one composed monthly or seasonal progress report.
+
+        Current and optional comparison periods keep category-specific distance,
+        duration and elevation; no mixed-sport total is produced. Comparison
+        periods must be equal-length or whole-calendar-month equivalent, must
+        not overlap, and must not extend beyond the observation cutoff. Partial
+        or missing coverage suppresses a totals comparison instead of reading as
+        lower training. Observation never extends past the athlete-local current
+        day: a requested current period whose end is after today is capped at
+        today, future-dated activities and coverage are excluded, and the
+        response reports `report_period_not_yet_observed` plus, when rows dated
+        after today were dropped, `future_dated_evidence_excluded`. An explicit
+        future `as_of` is also capped, but a requested period already ending on
+        or before today is fully observed. A future-only comparison is reported
+        through `comparison_status` instead. A wholly future current period has
+        no current summary (not fabricated zeros) and no totals comparison;
+        intensity is unavailable with `current_period_not_observed`. Active
+        goals use the existing goal-progress contract and plan adherence uses the
+        existing plan-adherence contract when an active plan and athlete
+        timezone are available; the report passes its own timezone to that
+        reader. Intensity covers the observed current window; inferred
+        benchmarks cover each observed window independently, including an
+        observed comparison when the current period is wholly unobserved.
+        Missing optional sections carry explicit reason codes; nothing is
+        fabricated. ``as_of`` defaults to ``end`` but is capped at the
+        athlete-local current day. The agent writes the narrative; this tool
+        only returns deterministic evidence.
+        """
+        start_date = _parse_iso_date_param(start, "start")
+        end_date = _parse_iso_date_param(end, "end")
+        comparison_start_date = _optional_iso_date_param(comparison_start, "comparison_start")
+        comparison_end_date = _optional_iso_date_param(comparison_end, "comparison_end")
+        as_of_date = _optional_iso_date_param(as_of, "as_of")
+        try:
+            result = await performance_service.progress_report(
+                start=start_date,
+                end=end_date,
+                comparison_start=comparison_start_date,
+                comparison_end=comparison_end_date,
+                as_of=as_of_date,
+            )
+        except (NotFoundError, ValueError, TypeError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+
 def _register_session_load_tools(
     mcp: FastMCP, session_load_service: _SessionLoadServiceLike
 ) -> None:
@@ -3511,6 +3913,7 @@ def create_server(
     plan_adherence_service: _PlanAdherenceServiceLike | None = None,
     coaching_context_service: _CoachingContextServiceLike | None = None,
     session_load_service: _SessionLoadServiceLike | None = None,
+    performance_service: _PerformanceServiceLike | None = None,
 ) -> PacebaseServer:
     """Create and configure the FastMCP server.
 
@@ -3523,8 +3926,12 @@ def create_server(
     provided, registers the bounded aggregated-context read tool. When
     ``session_load_service`` is provided, registers the additive versioned
     ``assess_session_load_v2`` projection tool without changing the legacy
-    ``assess_session_load`` read. Each tool validates inputs and delegates once
-    to its service. Tool errors translate domain validation/not-found into clear
+    ``assess_session_load`` read. When ``performance_service`` is provided,
+    registers nine Phase 3 analytics reads for workout detail, time in zones,
+    fitness trends, inferred benchmarks, race-course geometry, race-preparation
+    evidence, explicit result linkage, retrospective evidence and the composed
+    progress report. Each tool validates inputs and delegates once to its
+    service. Tool errors translate domain validation/not-found into clear
     messages without database or traceback details.
     """
     mcp = FastMCP("pacebase")
@@ -3541,4 +3948,6 @@ def create_server(
         _register_coaching_context_tools(mcp, coaching_context_service)
     if session_load_service is not None:
         _register_session_load_tools(mcp, session_load_service)
+    if performance_service is not None:
+        _register_performance_tools(mcp, performance_service)
     return PacebaseServer(mcp)

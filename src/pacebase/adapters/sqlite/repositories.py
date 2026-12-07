@@ -32,6 +32,7 @@ from pacebase.domain.entities import (
     PlanRevision,
     PlanTarget,
     PlanWeek,
+    RaceResult,
     RawPayload,
     RunStreams,
     SubjectiveFeeling,
@@ -184,6 +185,10 @@ def _row_to_goal(row: aiosqlite.Row) -> Goal:
         target_date=_parse_iso_date(row["target_date"]),
         distance_m=row["distance_m"],
         ascent_m=row["ascent_m"],
+        official_distance_m=row["official_distance_m"],
+        official_ascent_m=row["official_ascent_m"],
+        distance_source=row["distance_source"],
+        ascent_source=row["ascent_source"],
         status=row["status"],
         gpx_xml=row["gpx_xml"],
         route=route,
@@ -204,6 +209,24 @@ def _row_to_goal(row: aiosqlite.Row) -> Goal:
         period=row["period"],
         target_min=row["target_min"],
         target_max=row["target_max"],
+    )
+
+
+def _row_to_race_result(row: aiosqlite.Row) -> RaceResult:
+    return RaceResult(
+        id=row["id"],
+        goal_id=row["goal_id"],
+        activity_source=row["activity_source"],
+        external_activity_id=row["external_activity_id"],
+        completion_status=row["completion_status"],
+        elapsed_time_s=row["elapsed_time_s"],
+        official_result=row["official_result"],
+        notes=row["notes"],
+        source=row["source"],
+        recorded_at=_parse_iso_dt(row["recorded_at"]),
+        is_primary=bool(row["is_primary"]),
+        created_at=_parse_iso_dt(row["created_at"]),
+        updated_at=_parse_iso_dt(row["updated_at"]),
     )
 
 
@@ -1205,6 +1228,10 @@ class SQLiteRepository:
             goal.target_date.isoformat() if goal.target_date else None,
             goal.distance_m,
             goal.ascent_m,
+            goal.official_distance_m,
+            goal.official_ascent_m,
+            goal.distance_source,
+            goal.ascent_source,
             goal.status,
             goal.gpx_xml,
             route_geojson_json,
@@ -1228,12 +1255,14 @@ class SQLiteRepository:
         )
         if goal.id is None:
             cursor = await self._db.execute(
-                "INSERT INTO goals (event, target_date, distance_m, ascent_m, status, "
-                "gpx_xml, route_geojson, created_at, updated_at, deleted_at, goal_type, "
-                "priority, effective_start, notes, category, terrain, target_time_s, "
-                "completion_objective, event_url, metric, unit, period, target_min, "
-                "target_max) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO goals (event, target_date, distance_m, ascent_m, "
+                "official_distance_m, official_ascent_m, distance_source, ascent_source, "
+                "status, gpx_xml, route_geojson, created_at, updated_at, deleted_at, "
+                "goal_type, priority, effective_start, notes, category, terrain, "
+                "target_time_s, completion_objective, event_url, metric, unit, period, "
+                "target_min, target_max) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                "?, ?, ?, ?, ?, ?)",
                 values,
             )
             assert cursor.lastrowid is not None
@@ -1243,6 +1272,10 @@ class SQLiteRepository:
                 target_date=goal.target_date,
                 distance_m=goal.distance_m,
                 ascent_m=goal.ascent_m,
+                official_distance_m=goal.official_distance_m,
+                official_ascent_m=goal.official_ascent_m,
+                distance_source=goal.distance_source,
+                ascent_source=goal.ascent_source,
                 status=goal.status,
                 gpx_xml=goal.gpx_xml,
                 route=goal.route,
@@ -1285,9 +1318,10 @@ class SQLiteRepository:
             route_geojson_json = json.dumps(goal.route.route_geojson)
         cursor = await self._db.execute(
             "UPDATE goals SET event = ?, target_date = ?, distance_m = ?, ascent_m = ?, "
-            "status = ?, gpx_xml = ?, route_geojson = ?, created_at = ?, updated_at = ?, "
-            "deleted_at = ?, goal_type = ?, priority = ?, effective_start = ?, notes = ?, "
-            "category = ?, terrain = ?, target_time_s = ?, completion_objective = ?, "
+            "official_distance_m = ?, official_ascent_m = ?, distance_source = ?, "
+            "ascent_source = ?, status = ?, gpx_xml = ?, route_geojson = ?, created_at = ?, "
+            "updated_at = ?, deleted_at = ?, goal_type = ?, priority = ?, effective_start = ?, "
+            "notes = ?, category = ?, terrain = ?, target_time_s = ?, completion_objective = ?, "
             "event_url = ?, metric = ?, unit = ?, period = ?, target_min = ?, target_max = ? "
             "WHERE id = ? AND deleted_at IS NULL",
             (
@@ -1295,6 +1329,10 @@ class SQLiteRepository:
                 goal.target_date.isoformat() if goal.target_date else None,
                 goal.distance_m,
                 goal.ascent_m,
+                goal.official_distance_m,
+                goal.official_ascent_m,
+                goal.distance_source,
+                goal.ascent_source,
                 goal.status,
                 goal.gpx_xml,
                 route_geojson_json,
@@ -1413,6 +1451,151 @@ class SQLiteRepository:
         )
         rows = await cursor.fetchall()
         return [_row_to_goal(r) for r in rows]
+
+    @_transactional_write
+    async def save_race_result(self, result: RaceResult) -> RaceResult:
+        """Persist one explicit race result, idempotent by activity identity.
+
+        Re-linking the same goal and recorded activity updates that row instead
+        of duplicating the recording. Marking a row primary clears any previous
+        primary result for the same goal in the same transaction. The goal is
+        never completed or otherwise mutated here.
+        """
+        now = datetime.now(tz=UTC)
+        existing_id: int | None = None
+        if result.id is not None:
+            cursor = await self._db.execute(
+                "SELECT id, goal_id FROM race_results WHERE id = ?",
+                (result.id,),
+            )
+            existing = await cursor.fetchone()
+            if existing is None or int(existing["goal_id"]) != result.goal_id:
+                raise NotFoundError(f"race result id={result.id} not found")
+            existing_id = int(existing["id"])
+        elif result.activity_source is not None and result.external_activity_id is not None:
+            cursor = await self._db.execute(
+                "SELECT id FROM race_results WHERE goal_id = ? "
+                "AND activity_source = ? AND external_activity_id = ?",
+                (result.goal_id, result.activity_source, result.external_activity_id),
+            )
+            row = await cursor.fetchone()
+            if row is not None:
+                existing_id = int(row["id"])
+
+        if result.is_primary:
+            if existing_id is None:
+                await self._db.execute(
+                    "UPDATE race_results SET is_primary = 0, updated_at = ? "
+                    "WHERE goal_id = ? AND is_primary = 1",
+                    (_iso(now), result.goal_id),
+                )
+            else:
+                await self._db.execute(
+                    "UPDATE race_results SET is_primary = 0, updated_at = ? "
+                    "WHERE goal_id = ? AND is_primary = 1 AND id <> ?",
+                    (_iso(now), result.goal_id, existing_id),
+                )
+
+        values = (
+            result.goal_id,
+            result.activity_source,
+            result.external_activity_id,
+            result.completion_status,
+            result.elapsed_time_s,
+            result.official_result,
+            result.notes,
+            result.source,
+            _iso(result.recorded_at),
+            1 if result.is_primary else 0,
+        )
+        if existing_id is None:
+            cursor = await self._db.execute(
+                "INSERT INTO race_results (goal_id, activity_source, "
+                "external_activity_id, completion_status, elapsed_time_s, "
+                "official_result, notes, source, recorded_at, is_primary, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*values, _iso(now), _iso(now)),
+            )
+            assert cursor.lastrowid is not None
+            result_id = int(cursor.lastrowid)
+        else:
+            await self._db.execute(
+                "UPDATE race_results SET goal_id = ?, activity_source = ?, "
+                "external_activity_id = ?, completion_status = ?, elapsed_time_s = ?, "
+                "official_result = ?, notes = ?, source = ?, recorded_at = ?, "
+                "is_primary = ?, updated_at = ? WHERE id = ?",
+                (*values, _iso(now), existing_id),
+            )
+            result_id = existing_id
+
+        cursor = await self._db.execute("SELECT * FROM race_results WHERE id = ?", (result_id,))
+        row = await cursor.fetchone()
+        assert row is not None
+        return _row_to_race_result(row)
+
+    @_serialized_read
+    async def list_race_results(self, goal_id: int) -> list[RaceResult]:
+        """Return explicit race results for one goal in deterministic order."""
+        cursor = await self._db.execute(
+            "SELECT * FROM race_results WHERE goal_id = ? ORDER BY recorded_at, id",
+            (goal_id,),
+        )
+        rows = await cursor.fetchall()
+        return [_row_to_race_result(row) for row in rows]
+
+    @_serialized_read
+    async def list_race_results_in_range(
+        self, *, start: date, end: date
+    ) -> list[tuple[Goal, RaceResult]]:
+        """Return explicit results for race goals dated inside a range.
+
+        The goal projection deliberately excludes ``gpx_xml`` and
+        ``route_geojson`` so benchmark reads never load large route blobs.
+        Only fields needed to interpret a confirmed benchmark are returned.
+        """
+        if start > end:
+            raise ValueError("start must not be after end")
+        cursor = await self._db.execute(
+            "SELECT id, event, target_date, category, distance_m, "
+            "official_distance_m, distance_source "
+            "FROM goals WHERE deleted_at IS NULL AND goal_type = 'race' "
+            "AND target_date IS NOT NULL AND target_date >= ? AND target_date <= ? "
+            "ORDER BY target_date, id",
+            (start.isoformat(), end.isoformat()),
+        )
+        goal_rows = await cursor.fetchall()
+        if not goal_rows:
+            return []
+        goals: dict[int, Goal] = {}
+        for row in goal_rows:
+            goal = Goal(
+                id=row["id"],
+                event=row["event"],
+                target_date=_parse_iso_date(row["target_date"]),
+                category=row["category"],
+                distance_m=row["distance_m"],
+                official_distance_m=row["official_distance_m"],
+                distance_source=row["distance_source"],
+                goal_type="race",
+            )
+            assert goal.id is not None
+            goals[goal.id] = goal
+        placeholders = ", ".join("?" for _ in goals)
+        cursor = await self._db.execute(
+            f"SELECT * FROM race_results WHERE goal_id IN ({placeholders}) "
+            "ORDER BY goal_id, recorded_at, id",
+            tuple(goals),
+        )
+        result_rows = await cursor.fetchall()
+        results_by_goal: dict[int, list[RaceResult]] = {}
+        for row in result_rows:
+            result = _row_to_race_result(row)
+            results_by_goal.setdefault(result.goal_id, []).append(result)
+        pairs: list[tuple[Goal, RaceResult]] = []
+        for goal_id, goal in goals.items():
+            for result in results_by_goal.get(goal_id, []):
+                pairs.append((goal, result))
+        return pairs
 
     @_transactional_write
     async def soft_delete_goal(self, goal_id: int) -> None:
@@ -1580,6 +1763,25 @@ class SQLiteRepository:
                 "SELECT * FROM plans WHERE status = ? ORDER BY id LIMIT ? OFFSET ?",
                 (status, int(limit), int(offset)),
             )
+        rows = await cursor.fetchall()
+        plans: list[TrainingPlan] = []
+        for row in rows:
+            plan_id = int(row["id"])
+            weeks = await self._fetch_plan_weeks(plan_id)
+            goal_ids = await self.get_plan_goal_links(plan_id)
+            blocks = await self._fetch_plan_blocks(plan_id)
+            plans.append(_row_to_plan(row, weeks=weeks, goal_ids=goal_ids, blocks=blocks))
+        return plans
+
+    @_serialized_read
+    async def list_plans_for_goal(self, goal_id: int) -> list[TrainingPlan]:
+        """Return plans explicitly linked to one goal, ordered by plan id."""
+        cursor = await self._db.execute(
+            "SELECT p.* FROM plans p "
+            "JOIN plan_goal_links l ON l.plan_id = p.id "
+            "WHERE l.goal_id = ? ORDER BY p.id",
+            (goal_id,),
+        )
         rows = await cursor.fetchall()
         plans: list[TrainingPlan] = []
         for row in rows:

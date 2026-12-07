@@ -47,3 +47,16 @@ class SchemaVersionError(Exception):
 
 class SchemaRepairError(Exception):
     """A database schema shape is ambiguous and cannot be repaired safely."""
+
+
+class InvalidGpxError(ValueError):
+    """Raised when GPX cannot be parsed or fails safety/validation checks."""
+
+
+class GpxTooLargeError(InvalidGpxError):
+    """Raised when GPX input exceeds the configured byte cap.
+
+    A distinct subclass lets callers report an oversized-input reason without
+    string matching, while remaining an ``InvalidGpxError`` for existing
+    callers.
+    """
