@@ -184,6 +184,21 @@ def test_efficiency_all_runs_same_pace_hr() -> None:
     assert abs(result.slope) < 0.01
 
 
+def test_efficiency_constant_hr_preserves_legacy_fallback() -> None:
+    """Constant HR cannot identify a slope; retain the legacy fallback."""
+    result = calculate_efficiency(
+        [
+            _run(average_pace=300.0, average_hr=150),
+            _run(average_pace=330.0, average_hr=150),
+            _run(average_pace=390.0, average_hr=150),
+        ]
+    )
+    assert result.qualifying_runs == 3
+    assert result.insufficient_data is False
+    assert result.slope == 0.0
+    assert result.intercept == 340.0
+
+
 def test_efficiency_negative_correlation() -> None:
     """Higher HR with faster pace (negative slope) should be calculated."""
     activities = [

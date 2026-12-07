@@ -17,6 +17,11 @@ class EfficiencyResult:
     HR (bpm) over runs with positive pace and positive HR. ``intercept``
     is the corresponding y-intercept (in pace units). No diagnosis,
     risk score, recommendation, or prescription fields.
+
+    This pooled relationship is not a fitness trend: runs can differ in
+    terrain, intensity, duration, and workout type. With constant HR the
+    legacy calculation returns a zero slope, although the slope is not
+    identifiable from those data.
     """
 
     schema_version: str = "1.0"
