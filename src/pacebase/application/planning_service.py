@@ -5,7 +5,9 @@ the GPX parser, and delegates persistence to the repository. Domain
 validation lives on the entities (see ``domain/entities.py``); this
 service enforces additional rules specific to the planning workflow:
 
-- GPX-supplied distance/ascent override caller-supplied values.
+- GPX-supplied distance/ascent still override caller-supplied values for the
+  legacy effective fields, but caller values are retained as official
+  measurements with explicit provenance.
 - Plan links to soft-deleted goals are rejected before persistence.
 - Missing entities surface as ``NotFoundError``.
 - Omitted feeling timestamps default to the athlete's configured IANA
@@ -294,6 +296,8 @@ _GOAL_PATCH_KEYS = frozenset(
         "target_date",
         "distance_m",
         "ascent_m",
+        "official_distance_m",
+        "official_ascent_m",
         "status",
         "gpx_xml",
         "goal_type",
@@ -1868,6 +1872,45 @@ def _patch_positive_int(value: object, field_name: str) -> int:
     return value
 
 
+def _created_distance_measurement(
+    caller_distance_m: float | None,
+    route: GpxRoute | None,
+    *,
+    goal_type: str,
+) -> tuple[float | None, str | None]:
+    """Resolve the effective distance and its origin for a new goal.
+
+    Matches the legacy precedence exactly: a GPX distance wins, including a
+    zero-length route for race goals, and the caller value is the fallback.
+    The caller value is retained separately as the official measurement.
+    """
+    if (
+        route is not None
+        and route.distance_m is not None
+        and (route.distance_m > 0 or goal_type == "race")
+    ):
+        return route.distance_m, "gpx"
+    if caller_distance_m is not None:
+        return caller_distance_m, "official"
+    return None, None
+
+
+def _created_ascent_measurement(
+    caller_ascent_m: float | None,
+    route: GpxRoute | None,
+) -> tuple[float | None, str | None]:
+    """Resolve the effective ascent and its origin for a new goal.
+
+    ``route.ascent_m is None`` means the GPX carried no elevation data, so the
+    caller value is preserved. A present parsed ascent always wins.
+    """
+    if route is not None and route.ascent_m is not None:
+        return route.ascent_m, "gpx"
+    if caller_ascent_m is not None:
+        return caller_ascent_m, "official"
+    return None, None
+
+
 def _validate_performance_goal(goal: Goal) -> None:
     """Validate the explicit whole-activity benchmark on a new write.
 
@@ -2148,35 +2191,30 @@ class PlanningService:
         """Create a goal, legacy race-only or typed.
 
         Legacy race callers keep the original keyword surface and default
-        ``goal_type='race'``. GPX-parsed distance overrides the caller;
-        parsed ascent only overrides when present (``None`` means GPX had
-        no elevation data — caller value is preserved).
+        ``goal_type='race'``. Caller-supplied distance/ascent are preserved as
+        ``official_distance_m``/``official_ascent_m`` while the effective
+        ``distance_m``/``ascent_m`` keep the historical precedence: a GPX
+        distance overrides the caller (a zero-length GPX does so only for race
+        goals), and a parsed ascent overrides only when present. The origins of
+        the effective values are recorded in ``distance_source``/``ascent_source``.
         """
         route: GpxRoute | None = None
         if gpx_xml is not None:
             route = self._gpx_parser.parse(gpx_xml)
-        # A zero-length GPX is not a usable distance measurement for typed
-        # non-race goals. Legacy race goals keep the historical unconditional
-        # GPX override.
-        effective_distance: float | None
-        if (
-            route is not None
-            and route.distance_m is not None
-            and (route.distance_m > 0 or goal_type == "race")
-        ):
-            effective_distance = route.distance_m
-        else:
-            effective_distance = distance_m
-        if route is not None and route.ascent_m is not None:
-            effective_ascent: float | None = route.ascent_m
-        else:
-            effective_ascent = ascent_m
+        effective_distance, distance_source = _created_distance_measurement(
+            distance_m, route, goal_type=goal_type
+        )
+        effective_ascent, ascent_source = _created_ascent_measurement(ascent_m, route)
         now = self._clock.now(self._tz)
         goal = Goal(
             event=event,
             target_date=target_date,
             distance_m=effective_distance,
             ascent_m=effective_ascent,
+            official_distance_m=distance_m,
+            official_ascent_m=ascent_m,
+            distance_source=distance_source,
+            ascent_source=ascent_source,
             status=status,
             gpx_xml=gpx_xml,
             route=route,
@@ -2226,23 +2264,44 @@ class PlanningService:
             route: GpxRoute | None
             new_distance: float | None
             new_ascent: float | None
+            official_distance: float | None
+            official_ascent: float | None
+            distance_source: str | None
+            ascent_source: str | None
             if parsed_route is not None:
                 route = parsed_route
                 new_distance = route.distance_m
+                distance_source = None if new_distance is None else "gpx"
                 if route.ascent_m is not None:
                     new_ascent = route.ascent_m
+                    ascent_source = "gpx"
                 else:
                     new_ascent = current.ascent_m if ascent_m is None else ascent_m
+                    ascent_source = current.ascent_source if ascent_m is None else "official"
+                official_distance = (
+                    current.official_distance_m if distance_m is None else distance_m
+                )
+                official_ascent = current.official_ascent_m if ascent_m is None else ascent_m
             else:
                 route = current.route
                 new_distance = current.distance_m if distance_m is None else distance_m
+                official_distance = (
+                    current.official_distance_m if distance_m is None else distance_m
+                )
+                distance_source = current.distance_source if distance_m is None else "official"
                 new_ascent = current.ascent_m if ascent_m is None else ascent_m
+                official_ascent = current.official_ascent_m if ascent_m is None else ascent_m
+                ascent_source = current.ascent_source if ascent_m is None else "official"
             return replace(
                 current,
                 event=current.event if event is None else event,
                 target_date=current.target_date if target_date is None else target_date,
                 distance_m=new_distance,
                 ascent_m=new_ascent,
+                official_distance_m=official_distance,
+                official_ascent_m=official_ascent,
+                distance_source=distance_source,
+                ascent_source=ascent_source,
                 status=current.status if status is None else status,
                 gpx_xml=current.gpx_xml if gpx_xml is None else gpx_xml,
                 route=route,
@@ -2260,8 +2319,14 @@ class PlanningService:
         """Apply a typed goal patch with explicit null clears.
 
         Omitted keys keep their value; a present ``None`` clears an
-        optional field. Unknown keys, invalid metrics/units and target
-        ranges are rejected before persistence. The patch is re-applied to
+        optional field. ``distance_m``/``ascent_m`` keep the legacy meaning:
+        they set the effective measurement and, unless ``official_distance_m``/
+        ``official_ascent_m`` is supplied in the same patch, its official record.
+        The explicit official keys change only the caller-supplied official
+        measurement and leave the effective value and its source untouched, so a
+        GPX-derived effective value is never silently relabeled. Unknown keys,
+        invalid metrics/units and target ranges are rejected before
+        persistence. The patch is re-applied to
         the latest active row inside one transaction when the repository
         supports it, so concurrent patches to disjoint fields are preserved
         and a concurrently deleted goal is never resurrected.
@@ -2304,7 +2369,14 @@ class PlanningService:
             changes["effective_start"] = (
                 None if raw_start is None else _patch_date(raw_start, "effective_start")
             )
-        for key in ("distance_m", "ascent_m", "target_min", "target_max"):
+        for key in (
+            "distance_m",
+            "ascent_m",
+            "official_distance_m",
+            "official_ascent_m",
+            "target_min",
+            "target_max",
+        ):
             if key in item:
                 raw_number = item[key]
                 changes[key] = None if raw_number is None else _patch_number(raw_number, key)
@@ -2313,6 +2385,19 @@ class PlanningService:
             changes["target_time_s"] = (
                 None if raw_duration is None else _patch_positive_int(raw_duration, "target_time_s")
             )
+
+        distance_patched = "distance_m" in item
+        ascent_patched = "ascent_m" in item
+        if distance_patched:
+            # A caller-supplied distance is the official measurement unless the
+            # patch labels a different official value explicitly.
+            if "official_distance_m" not in item:
+                changes["official_distance_m"] = changes["distance_m"]
+            changes["distance_source"] = None if changes["distance_m"] is None else "official"
+        if ascent_patched:
+            if "official_ascent_m" not in item:
+                changes["official_ascent_m"] = changes["ascent_m"]
+            changes["ascent_source"] = None if changes["ascent_m"] is None else "official"
 
         if "gpx_xml" in item:
             raw_gpx = item["gpx_xml"]
@@ -2327,8 +2412,10 @@ class PlanningService:
                 # existing distance instead of erasing a real benchmark.
                 if parsed.distance_m is not None and parsed.distance_m > 0:
                     changes["distance_m"] = parsed.distance_m
+                    changes["distance_source"] = "gpx"
                 if parsed.ascent_m is not None:
                     changes["ascent_m"] = parsed.ascent_m
+                    changes["ascent_source"] = "gpx"
 
         validate = "goal_type" in item or any(
             key in item

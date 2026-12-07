@@ -232,6 +232,12 @@ class RunStreams:
 _GOAL_STATUSES = frozenset({"active", "completed", "archived", "draft", "cancelled"})
 _GOAL_TYPES = frozenset({"race", "volume", "consistency", "performance"})
 _GOAL_PRIORITIES = frozenset({"A", "B", "C"})
+# Provenance for the effective race distance/ascent. ``official`` is a
+# caller-supplied event value, ``gpx`` is derived from the stored GPX and
+# ``legacy_unknown`` marks rows migrated from a schema that never recorded
+# where the effective value came from. ``legacy_unknown`` is never written by
+# new application code; it only describes unverifiable history.
+_GOAL_MEASUREMENT_SOURCES = frozenset({"official", "gpx", "legacy_unknown"})
 _GOAL_METRICS = frozenset(
     {
         "run_distance",
@@ -261,6 +267,7 @@ _COUNT_METRICS = frozenset({"run_session_count", "strength_session_count"})
 _MEASURABLE_GOAL_TYPES = frozenset({"volume", "consistency"})
 _PLAN_TARGET_KINDS = frozenset({"long_run", "speed", "strength"})
 _PLAN_STATUSES = frozenset({"draft", "active", "completed", "archived"})
+_RACE_RESULT_STATUSES = frozenset({"finished", "dnf", "dns", "unknown"})
 _WORKOUT_TYPES = frozenset(
     {
         "easy",
@@ -330,6 +337,15 @@ class Goal:
     second goal store. ``gpx_xml`` is raw XML retained for re-parse; the
     parsed ``route`` is the normalised geometry/distance/ascent and is
     never exposed raw by MCP. Soft delete preserves historic plan links.
+
+    ``distance_m``/``ascent_m`` remain the legacy *effective* measurements
+    used by existing consumers (a GPX override still wins there). The
+    ``official_distance_m``/``official_ascent_m`` fields preserve the
+    caller-supplied event values independently, so a GPX-derived override
+    never erases an official measurement. ``distance_source``/``ascent_source``
+    record which origin produced the effective value: ``"official"``,
+    ``"gpx"`` or ``"legacy_unknown"`` for pre-v13 rows whose origin cannot be
+    reconstructed. ``None`` means no measurement is recorded.
     """
 
     id: int | None = None
@@ -337,6 +353,10 @@ class Goal:
     target_date: date | None = None
     distance_m: float | None = None
     ascent_m: float | None = None
+    official_distance_m: float | None = None
+    official_ascent_m: float | None = None
+    distance_source: str | None = None
+    ascent_source: str | None = None
     status: str = "active"
     gpx_xml: str | None = None
     route: GpxRoute | None = None
@@ -375,6 +395,26 @@ class Goal:
             raise ValueError(f"distance_m must be non-negative, got {self.distance_m}")
         if self.ascent_m is not None and self.ascent_m < 0:
             raise ValueError(f"ascent_m must be non-negative, got {self.ascent_m}")
+        for name in ("official_distance_m", "official_ascent_m"):
+            value = getattr(self, name)
+            if value is not None and value < 0:
+                raise ValueError(f"{name} must be non-negative, got {value}")
+        for name in ("distance_source", "ascent_source"):
+            value = getattr(self, name)
+            if value is not None and value not in _GOAL_MEASUREMENT_SOURCES:
+                raise ValueError(
+                    f"{name} must be one of {sorted(_GOAL_MEASUREMENT_SOURCES)}, got {value!r}"
+                )
+        # A recorded source describes a measurement; it may not outlive the
+        # value it explains. ``legacy_unknown`` is exempt so migrated rows that
+        # only ever had an effective value stay loadable.
+        for source_name, value_name in (
+            ("distance_source", "distance_m"),
+            ("ascent_source", "ascent_m"),
+        ):
+            source = getattr(self, source_name)
+            if source in {"official", "gpx"} and getattr(self, value_name) is None:
+                raise ValueError(f"{source_name}={source!r} requires a {value_name} value")
         if self.target_date is not None and type(self.target_date) is not date:
             raise ValueError("target_date must be a date or None")
         if self.effective_start is not None and type(self.effective_start) is not date:
@@ -458,6 +498,89 @@ class Goal:
                 raise ValueError(f"{self.goal_type} goals require target_min and/or target_max")
             if self.period == "once" and self.effective_start is None:
                 raise ValueError("one-off measurable goals require effective_start")
+
+
+@dataclass(frozen=True, kw_only=True)
+class RaceResult:
+    """An explicit actual result linked to one race goal.
+
+    A result is either a recorded activity reference, an explicitly reported
+    outcome, or both. It is never inferred from a date or distance match, and
+    it never changes the goal's status automatically. ``official_result`` is a
+    caller-supplied label (for example an official finish time or placing);
+    ``elapsed_time_s`` remains the machine-readable duration. ``is_primary``
+    marks the single result used for retrospective aggregation when multiple
+    recordings exist. Missing fields stay ``None``.
+    """
+
+    id: int | None = None
+    goal_id: int = 0
+    activity_source: str | None = None
+    external_activity_id: str | None = None
+    completion_status: str = "unknown"
+    elapsed_time_s: int | None = None
+    official_result: str | None = None
+    notes: str | None = None
+    source: str = "manual"
+    recorded_at: datetime | None = None
+    is_primary: bool = False
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if self.id is not None and (
+            isinstance(self.id, bool) or not isinstance(self.id, int) or self.id <= 0
+        ):
+            raise ValueError(f"race result id must be a positive integer, got {self.id!r}")
+        if isinstance(self.goal_id, bool) or not isinstance(self.goal_id, int) or self.goal_id <= 0:
+            raise ValueError(
+                f"race result goal_id must be a positive integer, got {self.goal_id!r}"
+            )
+        has_source = self.activity_source is not None
+        has_external = self.external_activity_id is not None
+        if has_source != has_external:
+            raise ValueError(
+                "race result activity_source and external_activity_id must be provided together"
+            )
+        if has_source:
+            _require_text(self.activity_source, "race result activity_source")
+            _require_text(self.external_activity_id, "race result external_activity_id")
+        if self.completion_status not in _RACE_RESULT_STATUSES:
+            raise ValueError(
+                "race result completion_status must be one of "
+                f"{sorted(_RACE_RESULT_STATUSES)}, got {self.completion_status!r}"
+            )
+        if self.elapsed_time_s is not None:
+            _require_positive_duration(self.elapsed_time_s, "race result elapsed_time_s")
+        _require_optional_text(self.official_result, "race result official_result")
+        _require_optional_text(self.notes, "race result notes")
+        _require_text(self.source, "race result source")
+        if self.recorded_at is None or self.recorded_at.tzinfo is None:
+            raise ValueError("race result recorded_at must be a timezone-aware datetime")
+        for name in ("created_at", "updated_at"):
+            value = getattr(self, name)
+            if value is not None and value.tzinfo is None:
+                raise ValueError(f"race result {name} must be timezone-aware")
+        if not isinstance(self.is_primary, bool):
+            raise TypeError("race result is_primary must be a boolean")
+        has_evidence = (
+            has_source
+            or self.completion_status != "unknown"
+            or self.elapsed_time_s is not None
+            or self.official_result is not None
+            or self.notes is not None
+        )
+        if not has_evidence:
+            raise ValueError(
+                "race result requires an activity reference or an explicit reported outcome"
+            )
+
+    @property
+    def evidence_type(self) -> str:
+        """Return how the result was established, without guessing."""
+        if self.activity_source is not None and self.external_activity_id is not None:
+            return "recorded_activity"
+        return "reported_result"
 
 
 @dataclass(frozen=True, kw_only=True)

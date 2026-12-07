@@ -151,7 +151,7 @@ async def test_v11_renames_legacy_column_and_preserves_attempt_rows(db_path) -> 
 
         await run_migrations(db)
 
-        assert await _user_version(db) == 11
+        assert await _user_version(db) == 13
         columns = await _columns(db, "dataset_sync_attempts")
         assert "error_reason" in columns
         assert "error_summary" not in columns
@@ -169,7 +169,7 @@ async def test_v11_normal_error_reason_column_is_unchanged(db_path) -> None:
 
         await run_migrations(db)
 
-        assert await _user_version(db) == 11
+        assert await _user_version(db) == 13
         assert await _columns(db, "dataset_sync_attempts") == before["columns"]
         assert await _attempt_rows(db) == before["rows"]
         assert await (await db.execute("PRAGMA foreign_key_check")).fetchall() == []
@@ -239,7 +239,7 @@ async def test_v11_migration_is_idempotent(db_path) -> None:
         await run_migrations(db)
         await run_migrations(db)
 
-        assert await _user_version(db) == 11
+        assert await _user_version(db) == 13
         assert "error_reason" in await _columns(db, "dataset_sync_attempts")
 
 
@@ -269,7 +269,7 @@ async def test_failed_v11_step_rolls_back_rename_and_version(
 
         monkeypatch.undo()
         await run_migrations(db)
-        assert await _user_version(db) == 11
+        assert await _user_version(db) == 13
         assert await _attempt_rows(db) == before["rows"]
 
 
@@ -285,7 +285,7 @@ async def test_v11_renames_case_variant_legacy_column(db_path) -> None:
 
         await run_migrations(db)
 
-        assert await _user_version(db) == 11
+        assert await _user_version(db) == 13
         columns = await _columns(db, "dataset_sync_attempts")
         assert "error_reason" in columns
         assert "error_summary" not in {name.casefold() for name in columns}
@@ -304,7 +304,7 @@ async def test_v11_accepts_case_variant_error_reason_without_rename(db_path) -> 
 
         await run_migrations(db)
 
-        assert await _user_version(db) == 11
+        assert await _user_version(db) == 13
         assert "ERROR_REASON" in await _columns(db, "dataset_sync_attempts")
         assert await _attempt_rows(db) == before_rows
         repository = SQLiteRepository(db)
@@ -352,7 +352,7 @@ async def test_concurrent_starters_migrate_legacy_v10_once(
 
     assert calls == 1
     async with aiosqlite.connect(db_path) as db:
-        assert await _user_version(db) == 11
+        assert await _user_version(db) == 13
         columns = await _columns(db, "dataset_sync_attempts")
         assert "error_reason" in columns
         assert "error_summary" not in columns

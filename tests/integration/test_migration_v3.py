@@ -98,7 +98,7 @@ async def test_v3_upgrades_populated_v2_without_changing_existing_rows(db_path) 
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 11
+        assert version_row[0] == 13
         assert (
             await _rows(db, f"SELECT {_GOAL_LEGACY_COLUMNS} FROM goals ORDER BY id") == before_goals
         )
@@ -152,7 +152,7 @@ async def test_v3_migration_is_idempotent(db_path) -> None:
         await run_migrations(db)
         await run_migrations(db)
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 11
+        assert version_row[0] == 13
         count = await (await db.execute("SELECT COUNT(*) FROM daily_wellness")).fetchone()
         assert count[0] == 1
 
