@@ -11,9 +11,10 @@ selected revision, or the unaudited live rows of a legacy plan.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, timedelta, tzinfo
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any, Protocol
 
 from pacebase.analytics.plan_adherence import (
@@ -42,11 +43,31 @@ class _AdherencePlanner(Protocol):
 
 
 class _AdherenceActivitySource(Protocol):
-    async def period_activities(self, *, start: date, end: date) -> Sequence[Activity]: ...
+    async def period_activities(
+        self, *, start: date, end: date, tz: Any = None
+    ) -> Sequence[Activity]: ...
 
-    async def period_training_summary(self, *, start: date, end: date) -> Any: ...
+    async def period_training_summary(self, *, start: date, end: date, tz: Any = None) -> Any: ...
 
     async def get_activity_by_source(self, source: str, external_id: str) -> Activity | None: ...
+
+
+def _accepts_tz_kwarg(method: Any) -> bool:
+    """Return whether ``method`` can take an optional ``tz`` keyword.
+
+    Legacy query/adherence implementations that predate the timezone override
+    keep working; they simply cannot align their boundaries with a different
+    caller timezone.
+    """
+    try:
+        parameters = inspect.signature(method).parameters
+    except TypeError, ValueError:
+        # Uninspectable callables are treated conservatively: never pass a
+        # keyword their signature cannot be shown to accept.
+        return False
+    return "tz" in parameters or any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -69,6 +90,10 @@ class PlanAdherenceService:
         self._planning_service = planning_service
         self._query_service = query_service
         self._tz = tz or UTC
+        # Track whether the timezone was explicitly configured. A default UTC
+        # fallback must not silently override a query reader that has its own
+        # configured timezone.
+        self._tz_explicit = tz is not None
 
     async def get_plan_adherence(
         self,
@@ -78,8 +103,18 @@ class PlanAdherenceService:
         end: date,
         revision: int | None = None,
         as_of: date | None = None,
+        tz: tzinfo | None = None,
     ) -> PlanAdherenceResult:
-        """Return bounded adherence evidence for one plan and local-date window."""
+        """Return bounded adherence evidence for one plan and local-date window.
+
+        ``tz`` optionally overrides the reader's configured athlete timezone for
+        this read. Callers composing adherence with other local-date analytics
+        (for example the performance progress report) pass their own timezone so
+        activity bucketing and revision date selection cannot silently differ.
+        An explicit override also defines the default ``as_of`` when omitted. A
+        constructor timezone that was not explicitly configured is never
+        forwarded to the query reader, so the reader's own boundaries survive.
+        """
         if isinstance(plan_id, bool) or not isinstance(plan_id, int) or plan_id <= 0:
             raise ValueError(f"plan_id must be a positive integer, got {plan_id!r}")
         if type(start) is not date or type(end) is not date:
@@ -94,8 +129,23 @@ class PlanAdherenceService:
             raise ValueError(f"revision must be a positive integer or None, got {revision!r}")
         if as_of is not None and type(as_of) is not date:
             raise ValueError("as_of must be a date or None")
+        if tz is not None and not isinstance(tz, tzinfo):
+            raise ValueError("tz must be a tzinfo instance or None")
 
-        resolved_as_of = as_of if as_of is not None else self._planning_service.local_today()
+        read_tz = tz if tz is not None else self._tz
+        tz_overridden = tz is not None or self._tz_explicit
+        if as_of is not None:
+            resolved_as_of = as_of
+        elif tz_overridden:
+            # An explicit read timezone also defines "today"; the planning
+            # service's local clock may use a different timezone.
+            resolved_as_of = datetime.now(tz=read_tz).date()
+        else:
+            resolved_as_of = self._planning_service.local_today()
+        # Only forward an explicitly configured timezone to the query reader.
+        # Passing the default UTC fallback would silently override a reader
+        # configured with the athlete's real timezone.
+        query_tz = read_tz if tz_overridden else None
         warnings: list[str] = []
         current_snapshot_available = True
 
@@ -153,7 +203,11 @@ class PlanAdherenceService:
             else:
                 warnings.append("original_plan_revision_unavailable")
 
-        activities = list(await self._query_service.period_activities(start=start, end=end))
+        period_activities = self._query_service.period_activities
+        if _accepts_tz_kwarg(period_activities):
+            activities = list(await period_activities(start=start, end=end, tz=query_tz))
+        else:
+            activities = list(await period_activities(start=start, end=end))
         returned_identities = {activity.identity for activity in activities}
         linked_identities = {
             (workout.activity_source, workout.external_activity_id)
@@ -178,11 +232,14 @@ class PlanAdherenceService:
             plan_id,
             current_plan,
             as_of=resolved_as_of,
+            tz=read_tz,
+            max_revision=revision,
         )
         provider_coverage = await self._coverage_payload(
             start=start,
             end=min(end, resolved_as_of),
             as_of=resolved_as_of,
+            tz=query_tz,
         )
         week_starts = {
             week.week_start
@@ -202,6 +259,7 @@ class PlanAdherenceService:
                 requested_start=start,
                 requested_end=end,
                 as_of=resolved_as_of,
+                tz=query_tz,
             )
         payload = build_plan_adherence(
             plan=current_plan,
@@ -210,7 +268,7 @@ class PlanAdherenceService:
             start=start,
             end=end,
             as_of=resolved_as_of,
-            tz=self._tz,
+            tz=read_tz,
             current_basis=current_basis,
             current_revision=current_revision,
             original_revision=original_revision,
@@ -232,15 +290,36 @@ class PlanAdherenceService:
         current_plan: TrainingPlan,
         *,
         as_of: date,
+        tz: tzinfo,
+        max_revision: int | None = None,
     ) -> tuple[set[int], bool, bool, set[date]]:
         current_by_week = _manual_untracked_by_week(current_plan)
         current_manual_ids = {workout_id for ids in current_by_week.values() for workout_id in ids}
         if not current_manual_ids and current_plan.current_revision == 0:
             return set(), False, False, set()
-        as_of_revision = await self._latest_revision_on_or_before(plan_id, as_of)
+        as_of_revision = await self._latest_revision_on_or_before(plan_id, as_of, tz=tz)
+        if (
+            max_revision is not None
+            and as_of_revision is not None
+            and int(as_of_revision.revision) > max_revision
+        ):
+            # An explicitly selected revision is the historical plan under
+            # review. Do not borrow a newer revision (for example one created on
+            # race day) to reconstruct manual completion state.
+            try:
+                as_of_revision = await self._planning_service.get_plan_revision(
+                    plan_id, max_revision
+                )
+            except NotFoundError:
+                return set(), bool(current_manual_ids), False, set(current_by_week)
         if as_of_revision is None:
             return set(), bool(current_manual_ids), False, set(current_by_week)
-        record = await self._planning_service.get_plan_revision(plan_id, as_of_revision.revision)
+        try:
+            record = await self._planning_service.get_plan_revision(
+                plan_id, as_of_revision.revision
+            )
+        except NotFoundError:
+            return set(), bool(current_manual_ids), False, set(current_by_week)
         snapshot = record.snapshot
         if snapshot is None:
             return set(), bool(current_manual_ids), False, set(current_by_week)
@@ -257,7 +336,13 @@ class PlanAdherenceService:
         }
         return proven, uncertain, history_differs, affected_weeks
 
-    async def _latest_revision_on_or_before(self, plan_id: int, as_of: date) -> Any | None:
+    async def _latest_revision_on_or_before(
+        self,
+        plan_id: int,
+        as_of: date,
+        *,
+        tz: tzinfo,
+    ) -> Any | None:
         offset = 0
         while True:
             page = await self._planning_service.list_plan_revisions(
@@ -269,16 +354,22 @@ class PlanAdherenceService:
                 created_at = revision.created_at
                 if created_at is None:
                     continue
-                if created_at.astimezone(self._tz).date() <= as_of:
+                if created_at.astimezone(tz).date() <= as_of:
                     return revision
             if len(page) < 100:
                 return None
             offset += len(page)
 
-    async def _coverage_payload(self, *, start: date, end: date, as_of: date) -> dict[str, Any]:
+    async def _coverage_payload(
+        self, *, start: date, end: date, as_of: date, tz: tzinfo | None
+    ) -> dict[str, Any]:
         if start > end:
             return _coverage_payload(None, start=start, end=end, as_of=as_of)
-        result = await self._query_service.period_training_summary(start=start, end=end)
+        method = self._query_service.period_training_summary
+        if _accepts_tz_kwarg(method):
+            result = await method(start=start, end=end, tz=tz)
+        else:
+            result = await method(start=start, end=end)
         return _coverage_payload(
             getattr(result, "summary", None),
             start=start,
@@ -294,6 +385,7 @@ class PlanAdherenceService:
         requested_start: date,
         requested_end: date,
         as_of: date,
+        tz: tzinfo | None,
     ) -> dict[str, Any]:
         observed_end = min(week_end, requested_end, as_of)
         if observed_end < week_start or as_of < week_start:
@@ -307,6 +399,7 @@ class PlanAdherenceService:
             start=max(week_start, requested_start),
             end=observed_end,
             as_of=as_of,
+            tz=tz,
         )
         required_observed_end = min(week_end, as_of)
         request_covers_full_observed_week = (

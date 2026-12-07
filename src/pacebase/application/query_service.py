@@ -229,19 +229,22 @@ class QueryService:
     def _today(self) -> date:
         return self._now().date()
 
-    async def _activity_range(self, start_day: date, end_day: date) -> Sequence[Activity]:
+    async def _activity_range(
+        self, start_day: date, end_day: date, *, tz: Any = None
+    ) -> Sequence[Activity]:
         """Return activities between ``start_day`` and ``end_day`` (inclusive).
 
-        Anchors athlete-local day boundaries in the configured timezone
-        (or UTC when unset), then converts to UTC so the repository
-        comparison uses instants rather than lexicographic ISO strings.
-        Sole activity-range logic for the trail-readiness use cases.
+        Anchors athlete-local day boundaries in the supplied ``tz`` (when given)
+        or the configured timezone (or UTC when unset), then converts to UTC so
+        the repository comparison uses instants rather than lexicographic ISO
+        strings. Sole activity-range logic for the trail-readiness use cases.
         """
+        effective_tz = tz if tz is not None else self._tz
+        effective_tz = effective_tz if effective_tz is not None else UTC
         start_dt = datetime.combine(start_day, datetime.min.time())
         end_dt = datetime.combine(end_day, datetime.max.time())
-        tz = self._tz if self._tz is not None else UTC
-        start_dt = start_dt.replace(tzinfo=tz)
-        end_dt = end_dt.replace(tzinfo=tz)
+        start_dt = start_dt.replace(tzinfo=effective_tz)
+        end_dt = end_dt.replace(tzinfo=effective_tz)
         start_utc = start_dt.astimezone(UTC)
         end_utc = end_dt.astimezone(UTC)
         return await self._repository.list_range(start_utc, end_utc)
@@ -335,33 +338,38 @@ class QueryService:
         return await self._repository.list_clean_coverage("activities")
 
     async def period_training_summary(
-        self, *, start: date, end: date
+        self, *, start: date, end: date, tz: Any = None
     ) -> PeriodTrainingSummaryResult:
         """Return exact inclusive aggregates for ``[start, end]``.
 
         Unlike the legacy ``training_summary``, totals cover exactly the
-        requested period and never imply a truncated rolling window.
+        requested period and never imply a truncated rolling window. ``tz``
+        optionally overrides the configured timezone for boundary anchoring.
         """
         self._validate_bounded_range(start, end)
-        activities = await self._activity_range(start, end)
+        effective_tz = tz if tz is not None else self._tz
+        activities = await self._activity_range(start, end, tz=tz)
         coverage = await self._activity_coverage()
         summary = calculate_period_summary(
             [self._activity_to_dict(a) for a in activities],
             start=start,
             end=end,
             coverage=coverage,
-            tz=self._tz,
+            tz=effective_tz,
         )
         return PeriodTrainingSummaryResult(summary=summary)
 
-    async def period_activities(self, *, start: date, end: date) -> Sequence[Activity]:
+    async def period_activities(
+        self, *, start: date, end: date, tz: Any = None
+    ) -> Sequence[Activity]:
         """Return whole activities in the inclusive athlete-local period.
 
         Used by deterministic benchmark progress; callers must not treat the
-        result as coverage evidence or as a complete real-world record.
+        result as coverage evidence or as a complete real-world record. ``tz``
+        optionally overrides the configured timezone for boundary anchoring.
         """
         self._validate_bounded_range(start, end)
-        return await self._activity_range(start, end)
+        return await self._activity_range(start, end, tz=tz)
 
     async def get_activity_by_source(self, source: str, external_id: str) -> Activity | None:
         """Return one stored activity by stable provider identity, if present."""

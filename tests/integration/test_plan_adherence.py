@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 from zoneinfo import ZoneInfo
 
 import pytest
 
+import pacebase.application.plan_adherence_service as plan_adherence_module
 from pacebase.adapters.sqlite.repositories import SQLiteRepository  # type: ignore[import-untyped]
 from pacebase.application.plan_adherence_service import (  # type: ignore[import-untyped]
     PlanAdherenceService,
@@ -1517,3 +1518,252 @@ async def test_adherence_window_is_bounded(
             revision=0,
             as_of=AS_OF,
         )
+
+
+@pytest.mark.asyncio
+async def test_timezone_override_applies_to_fetched_activities(
+    migrated_db: SQLiteRepository,
+) -> None:
+    planning = PlanningService(
+        repository=migrated_db,
+        gpx_parser=_NoGpxParser(),
+        tz=UTC,
+    )
+    plan = await planning.create_training_plan_v2(
+        title="Timezone boundary",
+        weeks=[
+            {
+                "week_start": "2026-12-07",
+                "workouts": [
+                    {
+                        "scheduled_date": "2026-12-07",
+                        "sport": "running",
+                        "workout_type": "easy",
+                    }
+                ],
+            }
+        ],
+    )
+    assert plan.id is not None
+    # 2026-12-06T23:30Z is 2026-12-07 00:30 in Europe/Berlin. A UTC-bounded
+    # query would drop it even though the adherence read is Berlin-local.
+    await migrated_db._db.execute(
+        "INSERT INTO activities (id, source, external_id, type, start_time, "
+        "duration, distance, elevation_gain) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            99,
+            "intervals",
+            "tz-boundary-run",
+            "Run",
+            "2026-12-06T23:30:00+00:00",
+            1800,
+            5000.0,
+            10.0,
+        ),
+    )
+    await migrated_db._db.commit()
+    adherence = PlanAdherenceService(
+        planning_service=planning,
+        query_service=QueryService(repository=migrated_db, tz=UTC),
+        tz=ZoneInfo("Europe/Berlin"),
+    )
+
+    result = await adherence.get_plan_adherence(
+        plan.id,
+        start=date(2026, 12, 7),
+        end=date(2026, 12, 13),
+        as_of=date(2026, 12, 10),
+    )
+
+    assert result.payload["totals"]["actual"]["distance_m"] == 5000.0
+
+
+@pytest.mark.asyncio
+async def test_explicit_revision_caps_manual_completion_state(
+    migrated_db: SQLiteRepository,
+) -> None:
+    planning, matching, adherence = _services(migrated_db)
+    plan = await planning.create_training_plan_v2(
+        title="Revision-capped manual state",
+        weeks=[
+            {
+                "week_start": "2026-12-07",
+                "targets": [{"metric": "strength_session_count", "unit": "count", "target": 1}],
+                "workouts": [
+                    {
+                        "scheduled_date": "2026-12-08",
+                        "sport": "strength",
+                        "workout_type": "strength",
+                    }
+                ],
+            }
+        ],
+    )
+    assert plan.id is not None
+    workout_id = plan.weeks[0].workouts[0].id
+    assert workout_id is not None
+    await matching.update_workout_status(
+        workout_id,
+        status="completed",
+        expected_version=0,
+        untracked=True,
+        reason="pre-race completion",
+    )
+    version = (await planning.get_training_plan_v2(plan.id)).version
+    await matching.update_workout_status(
+        workout_id,
+        status="planned",
+        expected_version=version,
+        reason="race-day correction",
+    )
+    # Revision 2 is pre-race; revision 3 is created on race day and must not be
+    # borrowed to reconstruct manual completion state at revision 2.
+    await migrated_db._db.execute(
+        "UPDATE plan_revisions SET created_at = ? WHERE plan_id = ? AND revision = 2",
+        ("2026-12-08T12:00:00+00:00", plan.id),
+    )
+    await migrated_db._db.execute(
+        "UPDATE plan_revisions SET created_at = ? WHERE plan_id = ? AND revision = 3",
+        ("2026-12-10T12:00:00+00:00", plan.id),
+    )
+    await migrated_db._db.commit()
+
+    result = await adherence.get_plan_adherence(
+        plan.id,
+        start=date(2026, 12, 7),
+        end=date(2026, 12, 13),
+        revision=2,
+        as_of=AS_OF,
+    )
+    payload = result.payload
+
+    assert "manual_untracked_as_of_differs_from_current" not in payload["warnings"]
+    assert payload["weeks"][0]["weekly_targets"]["manual_untracked_uncertain"] is False
+
+
+@pytest.mark.asyncio
+async def test_timezone_override_defines_default_as_of(
+    migrated_db: SQLiteRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    planning = PlanningService(
+        repository=migrated_db,
+        gpx_parser=_NoGpxParser(),
+        tz=UTC,
+    )
+    plan = await planning.create_training_plan_v2(
+        title="Override clock",
+        weeks=[{"week_start": "2026-12-07"}],
+    )
+    adherence = PlanAdherenceService(
+        planning_service=planning,
+        query_service=QueryService(repository=migrated_db, tz=UTC),
+        tz=None,
+    )
+
+    class _FixedDateTime:
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            instant = datetime(2026, 12, 10, 23, 30, tzinfo=UTC)
+            return instant if tz is None else instant.astimezone(tz)
+
+    monkeypatch.setattr(plan_adherence_module, "datetime", _FixedDateTime)
+
+    result = await adherence.get_plan_adherence(
+        plan.id,
+        start=date(2026, 12, 7),
+        end=date(2026, 12, 13),
+        tz=ZoneInfo("Europe/Berlin"),
+    )
+
+    # 2026-12-10T23:30Z is already 2026-12-11 in Berlin.
+    assert result.payload["window"]["as_of"] == "2026-12-11"
+
+
+@pytest.mark.asyncio
+async def test_default_constructor_tz_does_not_override_query_reader(
+    migrated_db: SQLiteRepository,
+) -> None:
+    planning = PlanningService(
+        repository=migrated_db,
+        gpx_parser=_NoGpxParser(),
+        tz=UTC,
+    )
+    plan = await planning.create_training_plan_v2(
+        title="Reader timezone",
+        weeks=[{"week_start": "2026-12-07"}],
+    )
+
+    class _RecordingQuery:
+        def __init__(self) -> None:
+            self.inner = QueryService(repository=migrated_db, tz=ZoneInfo("Europe/Berlin"))
+            self.seen: list[Any] = []
+
+        async def period_activities(
+            self, *, start: date, end: date, tz: Any = None
+        ) -> Sequence[Any]:
+            self.seen.append(tz)
+            return await self.inner.period_activities(start=start, end=end, tz=tz)
+
+        async def period_training_summary(self, *, start: date, end: date, tz: Any = None) -> Any:
+            self.seen.append(tz)
+            return await self.inner.period_training_summary(start=start, end=end, tz=tz)
+
+        async def get_activity_by_source(self, source: str, external_id: str) -> Any:
+            return await self.inner.get_activity_by_source(source, external_id)
+
+    query = _RecordingQuery()
+    adherence = PlanAdherenceService(
+        planning_service=planning,
+        query_service=query,
+        tz=None,
+    )
+
+    await adherence.get_plan_adherence(
+        plan.id,
+        start=date(2026, 12, 7),
+        end=date(2026, 12, 13),
+        as_of=AS_OF,
+    )
+
+    # The service's UTC constructor fallback must not be forwarded as an
+    # override; the query reader keeps its own Berlin boundaries.
+    assert query.seen
+    assert all(value is None for value in query.seen)
+
+
+@pytest.mark.asyncio
+async def test_period_training_summary_timezone_override_includes_boundary_activity(
+    migrated_db: SQLiteRepository,
+) -> None:
+    await migrated_db._db.execute(
+        "INSERT INTO activities (id, source, external_id, type, start_time, "
+        "duration, distance, elevation_gain) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            98,
+            "intervals",
+            "summary-tz-boundary",
+            "Run",
+            "2026-12-06T23:30:00+00:00",
+            1800,
+            5000.0,
+            10.0,
+        ),
+    )
+    await migrated_db._db.commit()
+    query = QueryService(repository=migrated_db, tz=UTC)
+
+    baseline = await query.period_training_summary(
+        start=date(2026, 12, 7),
+        end=date(2026, 12, 7),
+    )
+    overridden = await query.period_training_summary(
+        start=date(2026, 12, 7),
+        end=date(2026, 12, 7),
+        tz=ZoneInfo("Europe/Berlin"),
+    )
+
+    assert baseline.summary is not None
+    assert baseline.summary.by_category["running"].activity_count == 0
+    assert overridden.summary is not None
+    assert overridden.summary.by_category["running"].distance_m == 5000.0
