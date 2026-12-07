@@ -773,8 +773,9 @@ Instead expose high-level capabilities.
 The server factory ``create_server(query_service, planning_service=None,
 activity_feedback_service=None, workout_matching_service=None,
 plan_adherence_service=None, coaching_context_service=None,
-session_load_service=None)`` registers fifteen always-available read tools
-that serve normalized, computed data from the local SQLite store:
+session_load_service=None, performance_service=None)`` registers fifteen
+always-available read tools that serve normalized, computed data from the local
+SQLite store:
 
 | Tool | Purpose |
 |------|---------|
@@ -810,11 +811,12 @@ When the factory receives a ``planning_service`` argument
 43 additional planning/state tools, for 58 total. These include the legacy
 goals, plans and feelings below, typed goals, profile, constraints, plan
 lifecycle and revisions. The CLI supplies all optional services: four feedback
-tools, four matching/link tools, and one each for adherence, context and
-session load, yielding 69 tools. See the
+tools, four matching/link tools, one each for adherence, context and
+session load, and nine performance-analytics tools, yielding 78 tools. See the
 [Phase 1](coaching-v2-phase-1-contracts.md),
-[Phase 2](coaching-v2-phase-2-contracts.md), and
-[Phase 2c](coaching-v2-phase-2c-contracts.md) references for actual contracts.
+[Phase 2](coaching-v2-phase-2-contracts.md),
+[Phase 2c](coaching-v2-phase-2c-contracts.md), and
+[Phase 3](coaching-v2-phase-3-contracts.md) references for actual contracts.
 
 The context read composes additive recovery and data-quality evidence, local
 activity feedback, bounded goal progress and ordered upcoming races. Its

@@ -10,10 +10,12 @@ Pacebase pulls training and wellness data from Intervals.icu, persists
 immutable raw payloads with provenance, normalizes them into indexed
 SQLite tables, computes deterministic recovery and volume analytics at
 read time, and serves fitness-domain reads and local state writes over
-FastMCP stdio. The normal CLI runtime registers 69 tools: 15 always-available
+FastMCP stdio. The normal CLI runtime registers 78 tools: 15 always-available
 reads, 43 tools gated by the planning service, 4 activity feedback tools, and
 4 deterministic workout matching and explicit link tools, plus one each for
-adherence, coaching context, and versioned session-load projection.
+adherence, coaching context, and versioned session-load projection, and nine
+Phase 3 performance, race-preparation, result-linkage, retrospective and
+progress-report tools.
 
 ## Install
 
@@ -116,20 +118,29 @@ pacebase serve
 The MCP server runs over stdio (FastMCP's default transport). No HTTP
 listener is started. The factory accepts optional `planning_service`,
 `activity_feedback_service`, `workout_matching_service`,
-`plan_adherence_service`, `coaching_context_service`, and
-`session_load_service` arguments — when omitted the server exposes only the
-fifteen read tools below; the CLI runtime supplies all six, for 69 tools in
-total. The planning
+`plan_adherence_service`, `coaching_context_service`,
+`session_load_service`, and `performance_service` arguments — when omitted the
+server exposes only the fifteen read tools below; the CLI runtime supplies all
+seven, for 78 tools in total. The planning
 service gates the planning, typed-goal, athlete-state, partial-feedback,
 lifecycle, and revision tools (forty-three). The activity feedback service adds the
 four local feedback tools described below; the matching service adds
 deterministic match suggestions and explicit activity-link tools.
-The remaining services each register one read tool:
+The remaining services register one read tool each:
 `get_plan_adherence`, `get_coaching_context`, and `assess_session_load_v2`.
+The performance service adds nine Phase 3 analytics tools:
+`get_activity_analysis`, `get_intensity_distribution`, `get_fitness_trends`,
+`get_personal_bests`, `get_race_course_analysis`,
+`get_race_preparation_evidence`, `link_race_result`,
+`get_race_retrospective`, and `get_progress_report`.
 See the [Phase 2 contracts](docs/coaching-v2-phase-2-contracts.md) for plan
-lifecycle, revisions, matching and feedback, and the
+lifecycle, revisions, matching and feedback, the
 [Phase 2c contracts](docs/coaching-v2-phase-2c-contracts.md) for context,
-adherence and session-load projections, including examples and limitations.
+adherence and session-load projections, and the
+[Phase 3 contracts](docs/coaching-v2-phase-3-contracts.md) for workout,
+intensity, trend, benchmark, race-course, preparation, result-linkage,
+retrospective and progress-report analytics, including examples and
+limitations.
 Weekly context includes today's workouts, upcoming key sessions and capped
 weekly targets. Adherence distinguishes observed values from exact weekly
 target actuals when provider coverage or manual completion history is
