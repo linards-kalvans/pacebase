@@ -24,6 +24,7 @@ from pacebase.adapters.sqlite.database import open_database, run_migrations
 from pacebase.adapters.sqlite.repositories import SQLiteRepository
 from pacebase.application.activity_feedback_service import ActivityFeedbackService
 from pacebase.application.coaching_context_service import CoachingContextService
+from pacebase.application.performance_service import PerformanceService
 from pacebase.application.plan_adherence_service import PlanAdherenceService
 from pacebase.application.planning_service import PlanningService
 from pacebase.application.query_service import QueryService
@@ -48,6 +49,7 @@ class Runtime:
     plan_adherence_service: PlanAdherenceService | None = None
     coaching_context_service: CoachingContextService | None = None
     session_load_service: SessionLoadService | None = None
+    performance_service: PerformanceService | None = None
     mcp_server: Any = None
     _db_cm: Any = None
 
@@ -117,6 +119,13 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
             planning_service=planning_service,
             query_service=query_service,
             tz=cfg.timezone,
+        ),
+        performance_service=PerformanceService(
+            repository=repository,
+            gpx_parser=SafeGpxParser(),
+            tz=cfg.timezone,
+            plan_adherence_service=adherence_service,
+            activity_feedback_service=activity_feedback_service,
         ),
         _db_cm=db_cm,
     )
@@ -284,6 +293,7 @@ def _run_serve(runtime_factory: RuntimeFactory | None) -> int:
             adherence_service = runtime.plan_adherence_service
             coaching_service = runtime.coaching_context_service
             session_load_service = runtime.session_load_service
+            performance_service = runtime.performance_service
         else:
             _repo, _sync, query_service = await _resolve_async(runtime_factory)
             planning_service = None
@@ -292,6 +302,7 @@ def _run_serve(runtime_factory: RuntimeFactory | None) -> int:
             adherence_service = None
             coaching_service = None
             session_load_service = None
+            performance_service = None
         # Pass ``planning_service`` only when the (possibly monkeypatched)
         # ``create_server`` declares that parameter. Older 1-arg test
         # fakes must keep working without modification.
@@ -317,6 +328,8 @@ def _run_serve(runtime_factory: RuntimeFactory | None) -> int:
                 _params_kwargs["coaching_context_service"] = coaching_service
             if "session_load_service" in _params:
                 _params_kwargs["session_load_service"] = session_load_service
+            if "performance_service" in _params:
+                _params_kwargs["performance_service"] = performance_service
             server = create_server(query_service, **_params_kwargs)
         elif "planning_service" in _params:
             server = create_server(query_service, cast(Any, planning_service))

@@ -138,6 +138,7 @@ _LATER_TABLES = {
     "plan_revisions",
     "activity_feedback",
     "activity_feedback_idempotency",
+    "race_results",
 }
 
 
@@ -341,6 +342,7 @@ async def test_populated_v2_upgrades_to_current_version_without_losing_rows(
     assert _rows(db_path, "SELECT * FROM planned_workouts") == []
     assert _rows(db_path, "SELECT * FROM plan_revisions") == []
     assert _rows(db_path, "SELECT * FROM activity_feedback") == []
+    assert _rows(db_path, "SELECT * FROM race_results") == []
 
 
 @pytest.mark.asyncio
