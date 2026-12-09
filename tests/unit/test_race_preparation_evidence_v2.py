@@ -13,6 +13,9 @@ from datetime import UTC, date, datetime, timedelta, timezone
 import pytest
 
 from pacebase.analytics.race_preparation_evidence_v2 import (
+    APPLICABILITY_APPLICABLE,
+    APPLICABILITY_NOT_APPLICABLE,
+    APPLICABILITY_UNKNOWN,
     ASSESSMENT_INSUFFICIENT,
     ASSESSMENT_NOT_APPLICABLE,
     ASSESSMENT_NOT_ASSESSED,
@@ -21,23 +24,31 @@ from pacebase.analytics.race_preparation_evidence_v2 import (
     ASSESSMENT_SUPPORTED,
     METHOD,
     MISSING_ACTIVITY_START_TIME,
+    MISSING_ASSESSMENT_SUPPRESSED,
     MISSING_NO_COMPARABLE_TERRAIN,
     MISSING_NO_LOOKBACK_RUNS,
+    MISSING_RACE_CATEGORY_NOT_RUNNING,
+    MISSING_RACE_CATEGORY_UNKNOWN,
     MISSING_RACE_DISTANCE,
     MISSING_RACE_ELEVATION,
     MISSING_RACE_TERRAIN,
     MISSING_RUN_DISTANCE,
     MISSING_RUN_ELEVATION,
+    MISSING_SOURCE_COVERAGE_PARTIAL,
+    MISSING_SOURCE_COVERAGE_UNKNOWN,
     PREPARATION_HISTORY_HORIZON_DAYS,
     RACE_PREPARATION_HORIZON_DAYS,
     SCHEMA_VERSION,
+    SOURCE_COVERAGE_COMPLETE,
+    SOURCE_COVERAGE_PARTIAL,
+    SOURCE_COVERAGE_UNKNOWN,
     STATE_ASSESSED,
     STATE_DEFERRED_FAR_FUTURE,
     STATE_EVENT_PASSED,
     RacePreparationEvidence,
     calculate_race_preparation_evidence,
 )
-from pacebase.domain.entities import Activity
+from pacebase.domain.entities import Activity, DatasetCoverage
 
 ASSESSMENT = date(2026, 8, 15)
 DEFAULT_RACE = date(2026, 9, 20)  # 36 days after assessment
@@ -75,7 +86,13 @@ def _evidence(
     race_distance_m: float | None = 50_000.0,
     race_ascent_m: float | None = 2000.0,
     race_terrain: str | None = "trail",
+    race_category: str | None = "running",
+    source_coverage: list[DatasetCoverage] | None = None,
 ) -> RacePreparationEvidence:
+    # The helper models a fully synchronized assessment window by default so
+    # pre-coverage expectations stay meaningful. Pass ``[]`` for an unknown
+    # source interval and explicit intervals for partial coverage.
+    effective_coverage = _full_source_coverage() if source_coverage is None else source_coverage
     return calculate_race_preparation_evidence(
         activities,
         race_date=race_date,
@@ -83,9 +100,22 @@ def _evidence(
         race_distance_m=race_distance_m,
         race_ascent_m=race_ascent_m,
         race_terrain=race_terrain,
+        race_category=race_category,
+        source_coverage=effective_coverage,
         race_goal_id=42,
         tz=UTC,
     )
+
+
+def _full_source_coverage() -> list[DatasetCoverage]:
+    """Clean activity coverage across the full 180-day preparation horizon."""
+    return [
+        DatasetCoverage(
+            dataset="activities",
+            start=_day(-(PREPARATION_HISTORY_HORIZON_DAYS - 1)),
+            end=ASSESSMENT,
+        )
+    ]
 
 
 def _trail_week() -> list[Activity]:
@@ -353,6 +383,7 @@ def test_window_boundaries_use_athlete_local_dates() -> None:
         race_distance_m=50_000.0,
         race_ascent_m=2000.0,
         race_terrain="trail",
+        race_category="running",
         tz=west,
     )
     utc = calculate_race_preparation_evidence(
@@ -362,6 +393,7 @@ def test_window_boundaries_use_athlete_local_dates() -> None:
         race_distance_m=50_000.0,
         race_ascent_m=2000.0,
         race_terrain="trail",
+        race_category="running",
         tz=UTC,
     )
 
@@ -549,7 +581,7 @@ def test_missing_run_distance_lowers_coverage() -> None:
 
 
 def test_missing_evidence_is_not_ranked_as_primary_limiter() -> None:
-    result = _evidence([], race_ascent_m=0.0, race_terrain="road")
+    result = _evidence([], race_ascent_m=0.0, race_terrain="road", source_coverage=[])
 
     assert MISSING_NO_LOOKBACK_RUNS in result.missing_data
     assert result.primary_limiter is None
@@ -694,3 +726,338 @@ def test_no_probability_risk_or_prediction_fields() -> None:
     for dataclass_type in dimension_types:
         field_names = {field.name for field in dataclasses.fields(dataclass_type)}
         assert not field_names.intersection(prohibited)
+
+
+# ---------------------------------------------------------------------------
+# Running applicability
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_running_category_is_applicable() -> None:
+    result = _evidence(_trail_week(), race_category="running")
+
+    assert result.race_category == "running"
+    assert result.category_applicability == APPLICABILITY_APPLICABLE
+    assert result.primary_limiter == "preparation_history"
+    assert result.terrain_specificity is not None
+    assert result.terrain_specificity.assessment == ASSESSMENT_SUPPORTED
+
+
+def test_non_running_category_withholds_every_running_label() -> None:
+    result = _evidence(_trail_week(), race_category="cycling")
+
+    assert result.race_category == "cycling"
+    assert result.category_applicability == APPLICABILITY_NOT_APPLICABLE
+    assert result.primary_limiter is None
+    assert MISSING_RACE_CATEGORY_NOT_RUNNING in result.missing_data
+    for dimension in (
+        result.distance_exposure,
+        result.elevation_exposure,
+        result.recent_volume,
+        result.terrain_specificity,
+        result.preparation_history,
+    ):
+        assert dimension is not None
+        assert dimension.assessment == ASSESSMENT_NOT_APPLICABLE
+    # Observed values remain retrievable without running claims.
+    assert result.distance_exposure is not None
+    assert result.distance_exposure.longest_distance_m == 30_000.0
+    assert any("not applicable to a non-running" in item for item in result.limitations)
+
+
+def test_unknown_category_is_not_promoted_to_running() -> None:
+    result = _evidence(_trail_week(), race_category=None)
+
+    assert result.race_category is None
+    assert result.category_applicability == APPLICABILITY_UNKNOWN
+    assert result.primary_limiter is None
+    assert MISSING_RACE_CATEGORY_UNKNOWN in result.missing_data
+    assert result.distance_exposure is not None
+    assert result.distance_exposure.assessment == ASSESSMENT_NOT_APPLICABLE
+    assert any("category is unknown" in item for item in result.limitations)
+
+
+# ---------------------------------------------------------------------------
+# Source interval coverage versus metric coverage
+# ---------------------------------------------------------------------------
+
+
+def test_source_coverage_windows_are_reported_separately_from_metric_coverage() -> None:
+    result = _evidence(_trail_week(), source_coverage=_full_source_coverage())
+
+    assert [window.window_days for window in result.source_coverage] == [28, 90, 180]
+    for window in result.source_coverage:
+        assert window.status == SOURCE_COVERAGE_COMPLETE
+        assert window.covered_days == window.total_days
+        assert window.unknown_days == 0
+        assert window.basis == "current_reconstruction"
+    assert result.source_coverage_basis == "current_reconstruction"
+    # Metric coverage remains the retrieved-session ratio, not source days.
+    assert result.distance_exposure is not None
+    assert result.distance_exposure.coverage.metric_coverage_ratio == pytest.approx(1.0)
+    assert any("current reconstruction" in item.lower() for item in result.limitations)
+
+
+def test_partial_source_coverage_suppresses_negative_and_partial_labels() -> None:
+    coverage = [DatasetCoverage(dataset="activities", start=_day(-6), end=ASSESSMENT)]
+    result = _evidence(_trail_week(), source_coverage=coverage)
+
+    statuses = {window.window_days: window.status for window in result.source_coverage}
+    assert statuses == dict.fromkeys((28, 90, 180), SOURCE_COVERAGE_PARTIAL)
+    # Negative/partial conclusions could be reversed by an unobserved run.
+    assert result.distance_exposure is not None
+    assert result.distance_exposure.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.elevation_exposure is not None
+    assert result.elevation_exposure.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.preparation_history is not None
+    assert result.preparation_history.assessment == ASSESSMENT_INSUFFICIENT
+    # Supported positive evidence is retained.
+    assert result.recent_volume is not None
+    assert result.recent_volume.assessment == ASSESSMENT_SUPPORTED
+    assert result.terrain_specificity is not None
+    assert result.terrain_specificity.assessment == ASSESSMENT_SUPPORTED
+    assert result.primary_limiter is None
+    assert MISSING_SOURCE_COVERAGE_PARTIAL in result.missing_data
+    assert MISSING_ASSESSMENT_SUPPRESSED in result.missing_data
+
+
+def test_unknown_source_coverage_suppresses_negatives_and_keeps_positives() -> None:
+    result = _evidence(_trail_week(), source_coverage=[])
+
+    assert all(window.status == SOURCE_COVERAGE_UNKNOWN for window in result.source_coverage)
+    assert result.distance_exposure is not None
+    assert result.distance_exposure.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.recent_volume is not None
+    assert result.recent_volume.assessment == ASSESSMENT_SUPPORTED
+    assert result.terrain_specificity is not None
+    assert result.terrain_specificity.assessment == ASSESSMENT_SUPPORTED
+    assert result.primary_limiter is None
+    assert MISSING_SOURCE_COVERAGE_UNKNOWN in result.missing_data
+
+
+def test_complete_source_coverage_keeps_a_supported_negative_limiter() -> None:
+    activities = [
+        _activity(-3, distance=1_000.0, ascent=10.0, activity_type="run"),
+    ]
+    result = _evidence(
+        activities,
+        race_distance_m=50_000.0,
+        race_ascent_m=0.0,
+        race_terrain="road",
+        source_coverage=_full_source_coverage(),
+    )
+
+    assert result.recent_volume is not None
+    assert result.recent_volume.assessment == ASSESSMENT_NOT_SUPPORTED
+    assert result.primary_limiter == "distance_exposure"
+
+
+def test_known_rest_week_differs_from_an_unknown_week() -> None:
+    known_rest = _evidence(
+        [],
+        race_distance_m=50_000.0,
+        race_ascent_m=0.0,
+        race_terrain="road",
+        source_coverage=_full_source_coverage(),
+    )
+    unknown = _evidence(
+        [],
+        race_distance_m=50_000.0,
+        race_ascent_m=0.0,
+        race_terrain="road",
+        source_coverage=[],
+    )
+
+    assert known_rest.recent_volume is not None
+    assert known_rest.recent_volume.window_total_distance_m == 0.0
+    assert known_rest.recent_volume.active_week_count == 0
+    assert known_rest.recent_volume.assessment == ASSESSMENT_NOT_SUPPORTED
+    assert known_rest.primary_limiter == "recent_volume"
+
+    assert unknown.recent_volume is not None
+    assert unknown.recent_volume.window_total_distance_m is None
+    assert unknown.recent_volume.assessment == ASSESSMENT_INSUFFICIENT
+    assert unknown.primary_limiter is None
+    assert MISSING_SOURCE_COVERAGE_UNKNOWN in unknown.missing_data
+
+
+def test_missing_metric_suppresses_negative_despite_complete_source_coverage() -> None:
+    activities = [
+        _activity(-2, distance=1_000.0, ascent=100.0, activity_type="run"),
+        _activity(-1, distance=None, ascent=100.0, activity_type="run"),
+    ]
+    result = _evidence(
+        activities,
+        race_distance_m=50_000.0,
+        race_ascent_m=2_000.0,
+        race_terrain="road",
+        source_coverage=_full_source_coverage(),
+    )
+
+    assert result.distance_exposure is not None
+    # A missing distance could hide a qualifying run, so the negative label is
+    # withheld even though the source interval itself is fully covered.
+    assert result.distance_exposure.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.distance_exposure.coverage.metric_coverage_ratio == pytest.approx(0.5)
+    assert result.distance_exposure.longest_distance_m == 1_000.0
+    assert MISSING_ASSESSMENT_SUPPRESSED in result.missing_data
+    for window in result.source_coverage:
+        assert window.status == SOURCE_COVERAGE_COMPLETE
+
+
+def test_supported_positive_exposure_survives_incomplete_source_coverage() -> None:
+    coverage = [DatasetCoverage(dataset="activities", start=_day(-6), end=ASSESSMENT)]
+    result = _evidence(_trail_week(), source_coverage=coverage)
+
+    assert result.distance_exposure is not None
+    assert result.distance_exposure.longest_distance_m == 30_000.0
+    # The partial label is withheld, but the measured positive value stays.
+    assert result.distance_exposure.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.recent_volume is not None
+    assert result.recent_volume.assessment == ASSESSMENT_SUPPORTED
+    assert result.recent_volume.window_total_distance_m == pytest.approx(70_000.0)
+
+
+# ---------------------------------------------------------------------------
+# Terrain metric completeness and coverage denominator
+# ---------------------------------------------------------------------------
+
+
+def test_trail_distance_without_ascent_suppresses_reversible_partial() -> None:
+    activities = [_activity(-2, distance=30_000.0, ascent=None, activity_type="trailrun")]
+    result = _evidence(
+        activities,
+        race_distance_m=50_000.0,
+        race_ascent_m=1_000.0,
+        race_terrain="trail",
+    )
+
+    assert result.terrain_specificity is not None
+    # Distance is present, so the raw assessment is partial (0.6 of the race).
+    # The missing ascent could reverse it to supported, so the label is withheld.
+    assert result.terrain_specificity.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.terrain_specificity.coverage.qualifying_sessions == 1
+    assert result.terrain_specificity.coverage.sessions_with_metric == 0
+    assert MISSING_RUN_ELEVATION in result.missing_data
+    assert MISSING_ASSESSMENT_SUPPRESSED in result.missing_data
+
+
+def test_ascent_only_reference_with_missing_ascent_suppresses_partial() -> None:
+    activities = [
+        _activity(-2, distance=10_000.0, ascent=900.0, activity_type="trailrun"),
+        _activity(-1, distance=10_000.0, ascent=None, activity_type="trailrun"),
+    ]
+    result = _evidence(
+        activities,
+        race_distance_m=None,
+        race_ascent_m=1_000.0,
+        race_terrain="trail",
+    )
+
+    assert result.terrain_specificity is not None
+    assert result.terrain_specificity.comparable_session_count == 2
+    assert result.terrain_specificity.coverage.qualifying_sessions == 2
+    assert result.terrain_specificity.coverage.sessions_with_metric == 1
+    # A 900 m ascent would be partial, but the other session's missing ascent
+    # could supply a supported value, so no terrain label is emitted.
+    assert result.terrain_specificity.assessment == ASSESSMENT_INSUFFICIENT
+    assert MISSING_ASSESSMENT_SUPPRESSED in result.missing_data
+
+
+def test_terrain_denominator_excludes_known_other_terrain_sessions() -> None:
+    activities = [
+        _activity(index, distance=30_000.0, ascent=800.0, activity_type="trailrun")
+        for index in range(-5, -2)
+    ] + [
+        _activity(index, distance=20_000.0, ascent=100.0, activity_type="run")
+        for index in range(-10, -6)
+    ]
+    result = _evidence(
+        activities,
+        race_distance_m=50_000.0,
+        race_ascent_m=1_000.0,
+        race_terrain="trail",
+    )
+
+    assert result.terrain_specificity is not None
+    # Only the three known trail sessions are the terrain denominator; known
+    # road sessions are not treated as missing trail metrics.
+    assert result.terrain_specificity.coverage.qualifying_sessions == 3
+    assert result.terrain_specificity.coverage.sessions_with_metric == 3
+    assert result.terrain_specificity.coverage.metric_coverage_ratio == pytest.approx(1.0)
+    assert result.terrain_specificity.assessment == ASSESSMENT_SUPPORTED
+
+
+# ---------------------------------------------------------------------------
+# Gating when source coverage is not supplied, unknown-distance weeks, undated
+# ---------------------------------------------------------------------------
+
+
+def test_direct_analytics_without_source_coverage_does_not_emit_negative_label() -> None:
+    activity = _activity(-3, distance=1_000.0, ascent=10.0, activity_type="run")
+    result = calculate_race_preparation_evidence(
+        [activity],
+        race_date=DEFAULT_RACE,
+        assessment_date=ASSESSMENT,
+        race_distance_m=50_000.0,
+        race_ascent_m=0.0,
+        race_terrain="road",
+        race_category="running",
+        tz=UTC,
+    )
+
+    assert all(window.status == SOURCE_COVERAGE_UNKNOWN for window in result.source_coverage)
+    assert result.distance_exposure is not None
+    assert result.distance_exposure.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.recent_volume is not None
+    assert result.recent_volume.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.primary_limiter is None
+    assert MISSING_SOURCE_COVERAGE_UNKNOWN in result.missing_data
+
+
+def test_unknown_distance_weeks_cannot_falsely_support_volume() -> None:
+    activities = [
+        _activity(-20, distance=60_000.0, activity_type="run"),
+        _activity(-10, distance=None, activity_type="run"),
+        _activity(-3, distance=None, activity_type="run"),
+        _activity(-1, distance=None, activity_type="run"),
+    ]
+    result = _evidence(
+        activities,
+        race_distance_m=40_000.0,
+        race_ascent_m=0.0,
+        race_terrain="road",
+    )
+
+    assert result.recent_volume is not None
+    assert result.recent_volume.window_total_distance_m == pytest.approx(60_000.0)
+    assert result.recent_volume.active_week_count == 3
+    assert result.recent_volume.measured_week_count == 1
+    # The old active-week count could call this supported from one measured
+    # week; only distance-measured weeks may satisfy sustained volume.
+    assert result.recent_volume.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.primary_limiter != "recent_volume"
+
+
+def test_undated_running_input_suppresses_reversible_negatives() -> None:
+    undated = Activity(
+        activity_type="run",
+        start_time=None,
+        distance=100_000.0,
+        duration=10_800,
+        elevation_gain=1_000.0,
+    )
+    result = _evidence(
+        [_activity(-2, distance=1_000.0, ascent=10.0, activity_type="run"), undated],
+        race_distance_m=50_000.0,
+        race_ascent_m=0.0,
+        race_terrain="road",
+    )
+
+    assert MISSING_ACTIVITY_START_TIME in result.missing_data
+    assert result.distance_exposure is not None
+    assert result.distance_exposure.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.recent_volume is not None
+    assert result.recent_volume.assessment == ASSESSMENT_INSUFFICIENT
+    assert result.primary_limiter is None
+    assert MISSING_ASSESSMENT_SUPPRESSED in result.missing_data
