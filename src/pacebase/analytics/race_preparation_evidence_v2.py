@@ -15,8 +15,9 @@ no success probability):
 - ``elevation_exposure`` — the largest single-session ascent versus the race
   ascent, together with that same session's distance and duration.
 - ``recent_volume`` — a 28-day running-distance window total with a per-week
-  breakdown and an active-week count, so a single large week is not mistaken
-  for sustained volume. Weeks are rolling seven-day buckets ending on the
+  breakdown, an active-week count and a distance-measured-week count, so a
+  single large week or a week of unknown-distance runs is not mistaken for
+  sustained volume. Weeks are rolling seven-day buckets ending on the
   assessment date, not calendar weeks.
 - ``terrain_specificity`` — recent sessions whose raw activity type matches the
   race terrain (``trailrun`` for trail, ``run`` for road), with a bounded
@@ -28,9 +29,21 @@ no success probability):
   race-distance-equivalent session count. The equivalent count is ``None``
   when the race distance is unknown, never fabricated as zero.
 
-Each dimension reports its own coverage. ``primary_limiter`` names the weakest
-applicable dimension (or ``None``); ``missing_data`` lists data gaps;
-``limitations`` states what the module cannot know.
+Each dimension reports its own coverage. ``source_coverage`` separately
+reports clean activity-sync interval coverage for the 28/90/180-day windows;
+negative or partial conclusions are withheld when missing days or a missing
+metric could reverse them, while supported positive evidence is retained.
+``primary_limiter`` names the weakest applicable dimension (or ``None``);
+``missing_data`` lists data gaps; ``limitations`` states what the module cannot
+know.
+
+Running applicability
+---------------------
+The module is running-specific. ``race_category`` must be supplied; only an
+explicit ``"running"`` produces preparation labels. A non-running category is
+reported as ``not_applicable`` and an unknown category as ``unknown``. Both
+retain measured values but mark every dimension ``not_applicable`` and return
+no limiter. Unknown is never promoted to running.
 
 Session coherence
 -----------------
@@ -103,7 +116,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, tzinfo
 
 from pacebase.domain.activity_categories import is_running_activity_type
-from pacebase.domain.entities import Activity
+from pacebase.domain.entities import Activity, DatasetCoverage
 
 SCHEMA_VERSION = "1.0"
 METHOD = "race_preparation_evidence_v2_individual_dimensions"
@@ -119,6 +132,18 @@ ASSESSMENT_NOT_SUPPORTED = "not_supported"
 ASSESSMENT_INSUFFICIENT = "insufficient_evidence"
 ASSESSMENT_NOT_APPLICABLE = "not_applicable"
 ASSESSMENT_NOT_ASSESSED = "not_assessed"
+
+# Running-specific applicability. The module never promotes an unknown or
+# non-running race category to running.
+APPLICABILITY_APPLICABLE = "applicable"
+APPLICABILITY_NOT_APPLICABLE = "not_applicable"
+APPLICABILITY_UNKNOWN = "unknown"
+
+# Source interval coverage, kept separate from per-dimension metric coverage.
+SOURCE_COVERAGE_COMPLETE = "complete"
+SOURCE_COVERAGE_PARTIAL = "partial"
+SOURCE_COVERAGE_UNKNOWN = "unknown"
+SOURCE_COVERAGE_BASIS = "current_reconstruction"
 
 # Terrain tokens. Race terrain is explicit input; activity terrain is derived.
 RACE_TERRAIN_ROAD = "road"
@@ -150,7 +175,7 @@ TERRAIN_PARTIAL_ASCENT_RATIO = 0.25
 # Recent sustained volume thresholds.
 RECENT_VOLUME_SUPPORTED_RATIO = 1.0
 RECENT_VOLUME_PARTIAL_RATIO = 0.6
-RECENT_VOLUME_MIN_ACTIVE_WEEKS = 3
+RECENT_VOLUME_MIN_MEASURED_WEEKS = 3
 
 # Preparation history thresholds.
 PREP_HISTORY_SUPPORTED_DAYS = 56
@@ -177,6 +202,34 @@ MISSING_RUN_DISTANCE = "run_distance_missing_or_unusable"
 MISSING_RUN_ELEVATION = "run_elevation_missing_or_unusable"
 MISSING_RUN_DURATION = "run_duration_missing_or_unusable"
 MISSING_NO_COMPARABLE_TERRAIN = "no_comparable_terrain_sessions"
+MISSING_RACE_CATEGORY_UNKNOWN = "race_category_unknown"
+MISSING_RACE_CATEGORY_NOT_RUNNING = "race_category_not_running"
+MISSING_SOURCE_COVERAGE_PARTIAL = "activity_sync_coverage_partial"
+MISSING_SOURCE_COVERAGE_UNKNOWN = "activity_sync_coverage_unknown"
+MISSING_ASSESSMENT_SUPPRESSED = "incomplete_coverage_suppressed_assessment"
+
+# Source interval windows reported alongside the metric-only dimension
+# coverage. These are the recent-volume, evidence-lookback and preparation
+# history horizons.
+SOURCE_COVERAGE_WINDOWS: tuple[int, ...] = (
+    RECENT_VOLUME_WINDOW_DAYS,
+    EVIDENCE_LOOKBACK_DAYS,
+    PREPARATION_HISTORY_HORIZON_DAYS,
+)
+
+_SOURCE_COVERAGE_LIMITATION = (
+    "source interval coverage is a current reconstruction from currently "
+    "recorded clean activity sync requests; it is neither an as-of race-day "
+    "record nor proof that no runs were missing, and later imports can change it"
+)
+_NOT_APPLICABLE_LIMITATION = (
+    "running-specific preparation evidence is not applicable to a non-running "
+    "race goal; observed values are retained without running preparation labels"
+)
+_UNKNOWN_CATEGORY_LIMITATION = (
+    "the race category is unknown; running-specific preparation labels are "
+    "withheld until the goal is explicitly categorized as running"
+)
 
 LIMITATIONS: tuple[str, ...] = (
     "individual dimensions are evidence summaries, not a success probability",
@@ -209,11 +262,16 @@ _EVENT_PASSED_LIMITATION = (
 class Coverage:
     """Coverage for one dimension.
 
-    ``qualifying_sessions`` is the denominator (runs in the dimension window).
-    ``sessions_with_metric`` is how many supplied the metric the dimension
-    needs. ``metric_coverage_ratio`` is ``sessions_with_metric /
-    qualifying_sessions`` or ``None`` when the denominator is zero or the
-    metric cannot be matched (for example unknown race terrain).
+    ``qualifying_sessions`` is the dimension's relevant denominator: lookback
+    runs in each exposure or volume dimension's window, and sessions whose derived
+    terrain matches the race terrain for terrain specificity. Known sessions of
+    another terrain are not counted as missing terrain metrics.
+    ``sessions_with_metric`` is how many qualifying sessions supplied every
+    metric the dimension needs; for a trail race with a known positive ascent
+    that means both distance and ascent. ``metric_coverage_ratio`` is
+    ``sessions_with_metric / qualifying_sessions`` or ``None`` when the
+    denominator is zero or the needed metrics cannot be matched (for example
+    unknown race terrain).
     """
 
     window_days: int | None
@@ -222,6 +280,27 @@ class Coverage:
     qualifying_sessions: int
     sessions_with_metric: int
     metric_coverage_ratio: float | None
+
+
+@dataclass(frozen=True, kw_only=True)
+class SourceWindowCoverage:
+    """Clean source interval coverage for one preparation window.
+
+    This is deliberately separate from :class:`Coverage`, which only counts
+    retrieved sessions that supplied a metric. ``covered_days`` comes from
+    recorded clean activity sync requests, ``unknown_days`` is the remainder,
+    and ``basis`` discloses that the figure is a current reconstruction rather
+    than an as-of race-day record.
+    """
+
+    window_days: int
+    window_start: date
+    window_end: date
+    covered_days: int
+    unknown_days: int
+    total_days: int
+    status: str
+    basis: str = SOURCE_COVERAGE_BASIS
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -277,14 +356,18 @@ class RecentVolume:
     D-21]``, ``[D-20, D-14]``, ``[D-13, D-7]`` and ``[D-6, D]``. They are not
     calendar weeks. An entry is ``None`` when no run in that bucket reported
     distance. ``active_week_count`` counts buckets containing at least one run,
-    even when its distance is missing. ``race_distance_ratio`` is the window
-    total divided by the race distance when both are known.
+    even when its distance is missing. ``measured_week_count`` counts buckets
+    with at least one usable distance; only measured weeks can satisfy the
+    sustained-volume threshold, so unknown-distance runs cannot falsely support
+    it. ``race_distance_ratio`` is the window total divided by the race distance
+    when both are known.
     """
 
     assessment: str
     window_total_distance_m: float | None
     weekly_distance_m: tuple[float | None, ...]
     active_week_count: int
+    measured_week_count: int
     race_distance_ratio: float | None
     coverage: Coverage
 
@@ -341,11 +424,15 @@ class RacePreparationEvidence:
     race_distance_m: float | None = None
     race_ascent_m: float | None = None
     race_terrain: str | None = None
+    race_category: str | None = None
+    category_applicability: str = APPLICABILITY_UNKNOWN
     distance_exposure: DistanceExposure | None = None
     elevation_exposure: ElevationExposure | None = None
     recent_volume: RecentVolume | None = None
     terrain_specificity: TerrainSpecificity | None = None
     preparation_history: PreparationHistory | None = None
+    source_coverage: tuple[SourceWindowCoverage, ...] = ()
+    source_coverage_basis: str = SOURCE_COVERAGE_BASIS
     primary_limiter: str | None = None
     missing_data: tuple[str, ...] = ()
     limitations: tuple[str, ...] = LIMITATIONS
@@ -450,6 +537,112 @@ def _within_window(local_date: date, end_day: date, days: int) -> bool:
     """True for ``end_day - days < local_date <= end_day``."""
     cutoff = end_day - timedelta(days=days)
     return cutoff < local_date <= end_day
+
+
+# ---------------------------------------------------------------------------
+# Source interval coverage and applicability
+# ---------------------------------------------------------------------------
+
+
+def _normalize_race_category(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"race_category must be a string or None, got {type(value).__name__}")
+    token = value.strip().lower()
+    return token or None
+
+
+def _category_applicability(race_category: str | None) -> str:
+    if race_category is None:
+        return APPLICABILITY_UNKNOWN
+    if race_category == "running":
+        return APPLICABILITY_APPLICABLE
+    return APPLICABILITY_NOT_APPLICABLE
+
+
+def _merge_source_intervals(
+    coverage: Sequence[DatasetCoverage],
+) -> list[tuple[date, date]]:
+    intervals = [
+        (item.start, item.end)
+        for item in coverage
+        if item.start is not None and item.end is not None
+    ]
+    intervals.sort()
+    merged: list[tuple[date, date]] = []
+    for start, end in intervals:
+        if start > end:
+            continue
+        if merged and start <= merged[-1][1] + timedelta(days=1):
+            previous_start, previous_end = merged[-1]
+            merged[-1] = (previous_start, max(previous_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _build_source_windows(
+    coverage: Sequence[DatasetCoverage],
+    assessment_day: date,
+) -> tuple[SourceWindowCoverage, ...]:
+    merged = _merge_source_intervals(coverage)
+    windows: list[SourceWindowCoverage] = []
+    for window_days in SOURCE_COVERAGE_WINDOWS:
+        window_start = assessment_day - timedelta(days=window_days - 1)
+        window_end = assessment_day
+        covered = 0
+        for start, end in merged:
+            overlap_start = max(start, window_start)
+            overlap_end = min(end, window_end)
+            if overlap_start <= overlap_end:
+                covered += (overlap_end - overlap_start).days + 1
+        total_days = window_days
+        covered = min(covered, total_days)
+        unknown = total_days - covered
+        if covered == 0:
+            status = SOURCE_COVERAGE_UNKNOWN
+        elif unknown == 0:
+            status = SOURCE_COVERAGE_COMPLETE
+        else:
+            status = SOURCE_COVERAGE_PARTIAL
+        windows.append(
+            SourceWindowCoverage(
+                window_days=window_days,
+                window_start=window_start,
+                window_end=window_end,
+                covered_days=covered,
+                unknown_days=unknown,
+                total_days=total_days,
+                status=status,
+            )
+        )
+    return tuple(windows)
+
+
+def _metric_complete(coverage: Coverage) -> bool:
+    ratio = coverage.metric_coverage_ratio
+    return ratio is not None and ratio >= 1.0 - 1e-12
+
+
+def _suppressed_assessment(
+    assessment: str,
+    *,
+    metric_complete: bool,
+    source_complete: bool,
+) -> str:
+    """Downgrade a negative/partial conclusion when missing input could reverse it.
+
+    Supported evidence is retained: an observed long run or sustained volume
+    stays valid even when other days are unknown. Only ``not_supported`` and
+    ``partial`` conclusions are withheld, because an unsynchronized day or a
+    missing metric value could turn them into a stronger result.
+    """
+    if assessment not in (ASSESSMENT_NOT_SUPPORTED, ASSESSMENT_PARTIAL):
+        return assessment
+    if metric_complete and source_complete:
+        return assessment
+    return ASSESSMENT_INSUFFICIENT
 
 
 # ---------------------------------------------------------------------------
@@ -651,6 +844,7 @@ def _build_recent_volume(
     *,
     race_distance_m: float | None,
     assessment_day: date,
+    source_complete: bool = False,
 ) -> RecentVolume:
     qualifying = len(volume_window)
     measured = [item for item in volume_window if item.distance_m is not None]
@@ -664,6 +858,7 @@ def _build_recent_volume(
 
     weekly_distance: list[float | None] = []
     active_weeks = 0
+    measured_weeks = 0
     for index in range(RECENT_VOLUME_WEEKS):
         week_start = assessment_day - timedelta(days=RECENT_VOLUME_WINDOW_DAYS - 1 - 7 * index)
         week_end = week_start + timedelta(days=6)
@@ -672,9 +867,18 @@ def _build_recent_volume(
             active_weeks += 1
         distances = [item.distance_m for item in bucket if item.distance_m is not None]
         weekly_distance.append(_sorted_sum(distances) if distances else None)
+        if distances:
+            measured_weeks += 1
 
     distances_all = [item.distance_m for item in volume_window if item.distance_m is not None]
-    window_total: float | None = _sorted_sum(distances_all) if distances_all else None
+    if distances_all:
+        window_total: float | None = _sorted_sum(distances_all)
+    elif not volume_window and source_complete:
+        # Complete clean source coverage and no stored runs is a genuine rest
+        # period, not an unknown gap. Missing provider metrics still stay None.
+        window_total = 0.0
+    else:
+        window_total = None
 
     ratio: float | None = None
     if window_total is not None and race_distance_m is not None:
@@ -684,7 +888,7 @@ def _build_recent_volume(
         assessment = ASSESSMENT_INSUFFICIENT
     elif ratio < RECENT_VOLUME_PARTIAL_RATIO:
         assessment = ASSESSMENT_NOT_SUPPORTED
-    elif ratio < RECENT_VOLUME_SUPPORTED_RATIO or active_weeks < RECENT_VOLUME_MIN_ACTIVE_WEEKS:
+    elif ratio < RECENT_VOLUME_SUPPORTED_RATIO or measured_weeks < RECENT_VOLUME_MIN_MEASURED_WEEKS:
         assessment = ASSESSMENT_PARTIAL
     else:
         assessment = ASSESSMENT_SUPPORTED
@@ -694,6 +898,7 @@ def _build_recent_volume(
         window_total_distance_m=window_total,
         weekly_distance_m=tuple(weekly_distance),
         active_week_count=active_weeks,
+        measured_week_count=measured_weeks,
         race_distance_ratio=ratio,
         coverage=coverage,
     )
@@ -744,7 +949,6 @@ def _build_terrain_specificity(
     race_ascent_m: float | None,
     assessment_day: date,
 ) -> TerrainSpecificity:
-    qualifying = len(lookback)
     window_start = assessment_day - timedelta(days=EVIDENCE_LOOKBACK_DAYS - 1)
     window_end = assessment_day
 
@@ -753,7 +957,7 @@ def _build_terrain_specificity(
             window_days=EVIDENCE_LOOKBACK_DAYS,
             window_start=window_start,
             window_end=window_end,
-            qualifying_sessions=qualifying,
+            qualifying_sessions=0,
             sessions_with_metric=0,
             ratio_known=False,
         )
@@ -766,20 +970,29 @@ def _build_terrain_specificity(
             coverage=coverage,
         )
 
+    ascent_reference: float | None = None
+    if race_terrain == RACE_TERRAIN_TRAIL and race_ascent_m is not None and race_ascent_m > 0:
+        ascent_reference = race_ascent_m
+    needs_distance = race_distance_m is not None
+    needs_ascent = ascent_reference is not None
+
+    def _has_required_metrics(item: _DatedActivity) -> bool:
+        return not (
+            (needs_distance and item.distance_m is None) or (needs_ascent and item.ascent_m is None)
+        )
+
     terrain_matches = [item for item in lookback if item.terrain_class == race_terrain]
     terrain_matches.sort(key=_desc_key, reverse=True)
+    metric_complete_matches = [item for item in terrain_matches if _has_required_metrics(item)]
     measurable = [item for item in terrain_matches if item.distance_m is not None]
     coverage = _coverage(
         window_days=EVIDENCE_LOOKBACK_DAYS,
         window_start=window_start,
         window_end=window_end,
-        qualifying_sessions=qualifying,
-        sessions_with_metric=len(measurable),
+        qualifying_sessions=len(terrain_matches),
+        sessions_with_metric=len(metric_complete_matches),
+        ratio_known=(needs_distance or needs_ascent),
     )
-
-    ascent_reference: float | None = None
-    if race_terrain == RACE_TERRAIN_TRAIL and race_ascent_m is not None and race_ascent_m > 0:
-        ascent_reference = race_ascent_m
 
     snapshots = tuple(_snapshot(item) for item in terrain_matches[:MAX_COMPARABLE_SESSIONS])
 
@@ -967,6 +1180,8 @@ def calculate_race_preparation_evidence(
     race_distance_m: float | None,
     race_ascent_m: float | None = None,
     race_terrain: str | None = None,
+    race_category: str | None = None,
+    source_coverage: Sequence[DatasetCoverage] | None = None,
     race_goal_id: int | None = None,
     tz: tzinfo | None = None,
 ) -> RacePreparationEvidence:
@@ -977,6 +1192,24 @@ def calculate_race_preparation_evidence(
     guessing. ``race_ascent_m`` distinguishes ``None`` (unknown) from ``0.0``
     (explicitly flat). ``race_terrain`` must be ``"road"``, ``"trail"`` or
     ``None``; unknown terrain is reported, never inferred.
+
+    The evidence is running-specific. ``race_category`` must be supplied by a
+    caller that knows the goal category; only an explicit ``"running"``
+    produces running preparation labels. A non-running category yields
+    ``category_applicability="not_applicable"`` and an unknown category yields
+    ``"unknown"``; both suppress every dimension label and the limiter while
+    retaining measured values for retrieval. Unknown is never promoted to
+    running.
+
+    ``source_coverage`` is the clean activity sync interval list for the
+    assessment windows. It is reported separately from per-dimension metric
+    coverage as 28/90/180-day source windows. Negative or partial conclusions
+    are downgraded to ``insufficient_evidence`` when a window is not fully
+    covered or a relevant metric is missing, because an unobserved run could
+    reverse them. Supported positive evidence is kept. ``None`` (or an empty
+    sequence) means source coverage is unknown; unknown windows do not support
+    a negative conclusion. An undated running input is likewise treated as
+    possibly-reversing evidence because it cannot be placed in a window.
 
     Activities with a naive ``start_time`` raise ``ValueError``. Undated
     running activities are excluded and reported in ``missing_data``. The
@@ -1003,16 +1236,22 @@ def calculate_race_preparation_evidence(
         race_ascent_m = ascent
 
     normalized_terrain = _normalize_race_terrain(race_terrain)
+    normalized_category = _normalize_race_category(race_category)
+    applicability = _category_applicability(normalized_category)
+    source_windows = _build_source_windows(source_coverage or (), assessment_date)
+    source_status_by_days = {window.window_days: window.status for window in source_windows}
 
     running_inputs = [
         activity for activity in activities if is_running_activity_type(activity.activity_type)
     ]
 
     missing: set[str] = set()
+    has_undated_running = False
     dated: list[_DatedActivity] = []
     for activity in running_inputs:
         local_date = _local_date(activity, tz)
         if local_date is None:
+            has_undated_running = True
             missing.add(MISSING_ACTIVITY_START_TIME)
             continue
         dated.append(
@@ -1072,6 +1311,10 @@ def calculate_race_preparation_evidence(
         volume_window,
         race_distance_m=race_distance_m,
         assessment_day=assessment_date,
+        source_complete=(
+            source_status_by_days.get(RECENT_VOLUME_WINDOW_DAYS) == SOURCE_COVERAGE_COMPLETE
+            and not has_undated_running
+        ),
     )
     terrain_specificity = _build_terrain_specificity(
         lookback,
@@ -1086,6 +1329,77 @@ def calculate_race_preparation_evidence(
         history_window_start=history_window_start,
         assessment_day=assessment_date,
     )
+
+    suppressed_any = False
+    if applicability == APPLICABILITY_APPLICABLE:
+
+        def _source_complete(window_days: int) -> bool:
+            return source_status_by_days.get(window_days) == SOURCE_COVERAGE_COMPLETE
+
+        def _gate(assessment: str, *, window_days: int, metric_complete: bool) -> str:
+            return _suppressed_assessment(
+                assessment,
+                metric_complete=metric_complete and not has_undated_running,
+                source_complete=_source_complete(window_days),
+            )
+
+        gated = _gate(
+            distance_exposure.assessment,
+            window_days=EVIDENCE_LOOKBACK_DAYS,
+            metric_complete=_metric_complete(distance_exposure.coverage),
+        )
+        if gated != distance_exposure.assessment:
+            suppressed_any = True
+            distance_exposure = replace(distance_exposure, assessment=gated)
+
+        gated = _gate(
+            elevation_exposure.assessment,
+            window_days=EVIDENCE_LOOKBACK_DAYS,
+            metric_complete=_metric_complete(elevation_exposure.coverage),
+        )
+        if gated != elevation_exposure.assessment:
+            suppressed_any = True
+            elevation_exposure = replace(elevation_exposure, assessment=gated)
+
+        # No stored runs in a fully covered volume window is a genuine rest
+        # period, so the zero total established by the builder is a complete
+        # metric for gating purposes.
+        gated = _gate(
+            recent_volume.assessment,
+            window_days=RECENT_VOLUME_WINDOW_DAYS,
+            metric_complete=(not volume_window) or _metric_complete(recent_volume.coverage),
+        )
+        if gated != recent_volume.assessment:
+            suppressed_any = True
+            recent_volume = replace(recent_volume, assessment=gated)
+
+        gated = _gate(
+            terrain_specificity.assessment,
+            window_days=EVIDENCE_LOOKBACK_DAYS,
+            metric_complete=_metric_complete(terrain_specificity.coverage),
+        )
+        if gated != terrain_specificity.assessment:
+            suppressed_any = True
+            terrain_specificity = replace(terrain_specificity, assessment=gated)
+
+        # The preparation-history label depends on session count and span, not
+        # on a distance value, so a missing distance metric cannot reverse it.
+        gated = _gate(
+            preparation_history.assessment,
+            window_days=PREPARATION_HISTORY_HORIZON_DAYS,
+            metric_complete=True,
+        )
+        if gated != preparation_history.assessment:
+            suppressed_any = True
+            preparation_history = replace(preparation_history, assessment=gated)
+
+    statuses = {window.status for window in source_windows}
+    if SOURCE_COVERAGE_UNKNOWN in statuses:
+        missing.add(MISSING_SOURCE_COVERAGE_UNKNOWN)
+    elif SOURCE_COVERAGE_PARTIAL in statuses:
+        missing.add(MISSING_SOURCE_COVERAGE_PARTIAL)
+    if suppressed_any:
+        missing.add(MISSING_ASSESSMENT_SUPPRESSED)
 
     if (
         normalized_terrain is not None
@@ -1130,6 +1444,24 @@ def calculate_race_preparation_evidence(
             ),
         )
 
+    limitations = limitations + (_SOURCE_COVERAGE_LIMITATION,)
+
+    if applicability != APPLICABILITY_APPLICABLE:
+        # Keep observed measurements readable, but never emit a running
+        # preparation label or limiter for a non-running or uncategorized goal.
+        distance_exposure = replace(distance_exposure, assessment=ASSESSMENT_NOT_APPLICABLE)
+        elevation_exposure = replace(elevation_exposure, assessment=ASSESSMENT_NOT_APPLICABLE)
+        recent_volume = replace(recent_volume, assessment=ASSESSMENT_NOT_APPLICABLE)
+        terrain_specificity = replace(terrain_specificity, assessment=ASSESSMENT_NOT_APPLICABLE)
+        preparation_history = replace(preparation_history, assessment=ASSESSMENT_NOT_APPLICABLE)
+        primary_limiter = None
+        if applicability == APPLICABILITY_NOT_APPLICABLE:
+            missing.add(MISSING_RACE_CATEGORY_NOT_RUNNING)
+            limitations = limitations + (_NOT_APPLICABLE_LIMITATION,)
+        else:
+            missing.add(MISSING_RACE_CATEGORY_UNKNOWN)
+            limitations = limitations + (_UNKNOWN_CATEGORY_LIMITATION,)
+
     return RacePreparationEvidence(
         race_goal_id=race_goal_id,
         race_date=race_date,
@@ -1139,11 +1471,15 @@ def calculate_race_preparation_evidence(
         race_distance_m=race_distance_m,
         race_ascent_m=race_ascent_m,
         race_terrain=normalized_terrain,
+        race_category=normalized_category,
+        category_applicability=applicability,
         distance_exposure=distance_exposure,
         elevation_exposure=elevation_exposure,
         recent_volume=recent_volume,
         terrain_specificity=terrain_specificity,
         preparation_history=preparation_history,
+        source_coverage=source_windows,
+        source_coverage_basis=SOURCE_COVERAGE_BASIS,
         primary_limiter=primary_limiter,
         missing_data=tuple(sorted(missing)),
         limitations=limitations,
