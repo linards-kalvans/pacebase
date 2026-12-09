@@ -28,6 +28,8 @@ from pacebase.analytics.fitness_trends import (
     REASON_NO_QUALIFYING_COHORTS,
     REASON_STEADY_INTENSITY_NOT_VERIFIED,
     REASON_STEADY_INTENSITY_UNKNOWN,
+    REASON_SUBSET_SAMPLING_ASYMMETRIC,
+    REASON_SUBSET_SAMPLING_INCOMPLETE,
     STEADY_EVIDENCE_COVERAGE_BELOW_THRESHOLD,
     STEADY_EVIDENCE_HR_COVERAGE_UNKNOWN,
     STEADY_EVIDENCE_NOT_VERIFIED,
@@ -35,6 +37,7 @@ from pacebase.analytics.fitness_trends import (
     STEADY_EVIDENCE_VERIFIED,
     TERRAIN_FLAT,
     TERRAIN_UNKNOWN,
+    VERIFIED_STEADY_COVERAGE_INELIGIBLE,
     CohortComparison,
     FitnessTrendFilters,
     calculate_fitness_trends,
@@ -604,6 +607,239 @@ def test_non_finite_elevation_becomes_unknown_not_flat() -> None:
     )
     cohort = _cohort(result, category="running")
     assert cohort.terrain == TERRAIN_UNKNOWN
+
+
+# ---------------------------------------------------------------------------
+# Explicit verified-steady subset
+# ---------------------------------------------------------------------------
+
+
+def test_verified_steady_subset_survives_mixed_quality_sessions() -> None:
+    """A mixed cohort keeps full statistics but gains a qualified steady subset."""
+    activities = [
+        *_window(*range(1, 11), pace=330.0, coverage=0.95, steady=True),
+        _run(date(2026, 1, 12), pace=290.0, coverage=0.95, steady=False),
+        *_window(*range(35, 45), pace=320.0, coverage=0.95, steady=True),
+        _run(date(2026, 2, 16), pace=280.0, coverage=0.95, steady=False),
+    ]
+    result = calculate_fitness_trends(activities, start=START, end=END)
+
+    # The full-population comparison stays conservative: one interval session
+    # in each half suppresses direction for the mixed cohort.
+    cohort = _cohort(result, category="running", activity_type="run", terrain=TERRAIN_FLAT)
+    assert cohort.earlier.sample_size == 11
+    assert cohort.later.sample_size == 11
+    assert cohort.earlier.steady_verified_sample_count == 10
+    assert cohort.earlier.steady_non_verified_sample_count == 1
+    assert cohort.earlier.steady_unknown_sample_count == 0
+    assert cohort.direction is None
+    assert cohort.sufficient_evidence is False
+    assert REASON_STEADY_INTENSITY_NOT_VERIFIED in cohort.insufficient_reasons
+
+    # The separate projection is explicitly limited to verified steady runs.
+    subset = cohort.verified_steady_subset
+    assert subset is not None
+    assert subset.sufficient_evidence is True
+    assert subset.insufficient_reasons == ()
+    assert subset.direction == DIRECTION_FASTER
+    assert subset.earlier.sample_size == 10
+    assert subset.later.sample_size == 10
+    assert subset.earlier.median_pace_s_per_km == pytest.approx(330.0)
+    assert subset.later.median_pace_s_per_km == pytest.approx(320.0)
+    assert subset.pace_change_s_per_km == pytest.approx(-10.0)
+    assert subset.population_earlier.steady_non_verified_sample_count == 1
+    assert subset.population_later.steady_non_verified_sample_count == 1
+    assert any("not representative" in item for item in subset.limitations)
+    # The report-level verdict stays the full-population conservative one.
+    assert result.sufficient_evidence is False
+    assert REASON_COHORTS_INSUFFICIENT in result.insufficient_reasons
+
+
+def test_verified_steady_subset_discloses_asymmetric_missingness() -> None:
+    """Unknown steady evidence stays counted per window without blocking the subset."""
+    activities = _window(5, 6, 7, 8, 9, pace=330.0, coverage=0.95, steady=True)
+    activities.append(_run(date(2026, 1, 15), pace=330.0, coverage=0.95))
+    activities.append(_run(date(2026, 1, 16), pace=330.0, coverage=0.95))
+    activities.append(_run(date(2026, 1, 17), pace=330.0, coverage=0.95, steady=False))
+    activities += _window(35, 36, 37, 38, pace=320.0, coverage=0.95, steady=True)
+    activities.append(_run(date(2026, 2, 20), pace=320.0, coverage=0.95))
+    activities.append(_run(date(2026, 2, 21), pace=320.0, coverage=0.95))
+    activities.append(_run(date(2026, 2, 22), pace=320.0, coverage=0.95))
+
+    cohort = _cohort(calculate_fitness_trends(activities, start=START, end=END), category="running")
+
+    assert cohort.sufficient_evidence is False
+    assert cohort.verified_steady_subset is not None
+    subset = cohort.verified_steady_subset
+    assert subset.sufficient_evidence is True
+    assert subset.direction == DIRECTION_FASTER
+    assert subset.earlier.sample_size == 5
+    assert subset.later.sample_size == 4
+    assert subset.population_earlier.steady_verified_sample_count == 5
+    assert subset.population_earlier.steady_unknown_sample_count == 2
+    assert subset.population_earlier.steady_non_verified_sample_count == 1
+    assert subset.population_later.steady_verified_sample_count == 4
+    assert subset.population_later.steady_unknown_sample_count == 3
+    assert subset.population_later.steady_non_verified_sample_count == 0
+
+
+def test_verified_steady_subset_withholds_direction_for_severely_asymmetric_sampling() -> None:
+    """Severe per-window sampling imbalance suppresses the subset direction.
+
+    The later window still reaches the minimum verified sample, but most of its
+    cohort was budget-sampled to unknown evidence, so comparing the slices would
+    imply a confident direction from unrepresentative data.
+    """
+    activities = _window(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, pace=330.0, coverage=0.95, steady=True)
+    activities += _window(35, 36, 37, pace=320.0, coverage=0.95, steady=True)
+    activities += [_run(date(2026, 2, day)) for day in (20, 21, 22)]
+
+    cohort = _cohort(calculate_fitness_trends(activities, start=START, end=END), category="running")
+    subset = cohort.verified_steady_subset
+    assert subset is not None
+    assert subset.earlier.sample_size == 10
+    assert subset.later.sample_size == 3
+    assert subset.population_later.steady_unknown_sample_count == 3
+    assert subset.sufficient_evidence is False
+    assert subset.direction is None
+    assert REASON_SUBSET_SAMPLING_ASYMMETRIC in subset.insufficient_reasons
+    assert REASON_SUBSET_SAMPLING_INCOMPLETE not in subset.insufficient_reasons
+
+
+def test_verified_steady_subset_withholds_direction_when_sampling_incomplete() -> None:
+    """Too little known steady evidence in either window suppresses direction."""
+    activities = _window(5, 6, 7, pace=330.0, coverage=0.95, steady=True)
+    activities += [_run(date(2026, 1, day)) for day in (8, 9, 10, 11)]
+    activities += _window(35, 36, 37, pace=320.0, coverage=0.95, steady=True)
+    activities += [_run(date(2026, 2, day)) for day in (20, 21, 22, 23)]
+
+    cohort = _cohort(calculate_fitness_trends(activities, start=START, end=END), category="running")
+    subset = cohort.verified_steady_subset
+    assert subset is not None
+    assert subset.earlier.sample_size == 3
+    assert subset.later.sample_size == 3
+    assert subset.population_earlier.steady_unknown_sample_count == 4
+    assert subset.population_later.steady_unknown_sample_count == 4
+    assert subset.sufficient_evidence is False
+    assert subset.direction is None
+    assert REASON_SUBSET_SAMPLING_INCOMPLETE in subset.insufficient_reasons
+
+
+def test_verified_steady_subset_requires_minimum_samples_per_window() -> None:
+    """Too few verified steady samples in either window yield insufficient evidence."""
+    activities = [
+        _run(date(2026, 1, 5), pace=330.0, coverage=0.95, steady=True),
+        _run(date(2026, 1, 6), pace=330.0, coverage=0.95, steady=True),
+        _run(date(2026, 1, 7), pace=330.0, coverage=0.95, steady=False),
+        _run(date(2026, 2, 5), pace=320.0, coverage=0.95, steady=True),
+        _run(date(2026, 2, 6), pace=320.0, coverage=0.95, steady=True),
+        _run(date(2026, 2, 7), pace=320.0, coverage=0.95, steady=False),
+    ]
+    cohort = _cohort(calculate_fitness_trends(activities, start=START, end=END), category="running")
+
+    assert cohort.verified_steady_subset is not None
+    subset = cohort.verified_steady_subset
+    assert subset.sufficient_evidence is False
+    assert subset.direction is None
+    assert REASON_INSUFFICIENT_EARLIER_SAMPLES in subset.insufficient_reasons
+    assert REASON_INSUFFICIENT_LATER_SAMPLES in subset.insufficient_reasons
+
+
+def test_verified_steady_subset_excludes_verified_low_coverage_sessions() -> None:
+    """Verified steady sessions below the coverage bar never enter the subset."""
+    activities = [
+        *_window(5, 6, 7, pace=330.0, coverage=0.95, steady=True),
+        *_window(8, 9, 10, 11, pace=330.0, coverage=0.50, steady=True),
+        *_window(35, 36, 37, pace=320.0, coverage=0.95, steady=True),
+        *_window(38, 39, 40, 41, pace=320.0, coverage=0.50, steady=True),
+    ]
+    cohort = _cohort(calculate_fitness_trends(activities, start=START, end=END), category="running")
+
+    assert cohort.earlier.steady_verified_sample_count == 7
+    assert cohort.earlier.steady_verified_eligible_sample_count == 3
+    assert cohort.later.steady_verified_sample_count == 7
+    assert cohort.later.steady_verified_eligible_sample_count == 3
+    assert cohort.steady_intensity_evidence == STEADY_EVIDENCE_COVERAGE_BELOW_THRESHOLD
+    assert cohort.verified_steady_subset is not None
+    subset = cohort.verified_steady_subset
+    assert subset.earlier.sample_size == 3
+    assert subset.later.sample_size == 3
+    assert subset.direction == DIRECTION_FASTER
+    assert subset.sufficient_evidence is True
+    assert subset.coverage_ineligible_sample_count == 8
+    assert VERIFIED_STEADY_COVERAGE_INELIGIBLE in subset.warnings
+
+
+def test_verified_steady_subset_excludes_verified_absent_coverage_sessions() -> None:
+    """Verified steady sessions with unknown coverage cannot satisfy the subset."""
+    activities = [
+        *_window(5, 6, 7, pace=330.0, coverage=None, steady=True),
+        *_window(35, 36, 37, pace=320.0, coverage=None, steady=True),
+    ]
+    cohort = _cohort(calculate_fitness_trends(activities, start=START, end=END), category="running")
+
+    assert cohort.earlier.steady_verified_sample_count == 3
+    assert cohort.earlier.steady_verified_eligible_sample_count == 0
+    assert cohort.later.steady_verified_sample_count == 3
+    assert cohort.later.steady_verified_eligible_sample_count == 0
+    assert cohort.steady_intensity_evidence == STEADY_EVIDENCE_HR_COVERAGE_UNKNOWN
+    assert cohort.verified_steady_subset is not None
+    subset = cohort.verified_steady_subset
+    assert subset.earlier.sample_size == 0
+    assert subset.later.sample_size == 0
+    assert subset.sufficient_evidence is False
+    assert subset.direction is None
+    assert REASON_INSUFFICIENT_EARLIER_SAMPLES in subset.insufficient_reasons
+    assert REASON_INSUFFICIENT_LATER_SAMPLES in subset.insufficient_reasons
+    assert subset.coverage_ineligible_sample_count == 6
+    assert VERIFIED_STEADY_COVERAGE_INELIGIBLE in subset.warnings
+
+
+def test_verified_steady_subset_allows_direction_when_surplus_verified_are_coverage_ineligible() -> (
+    None
+):
+    """Coverage-ineligible verified sessions are exclusions, not unknown sampling.
+
+    Ten verified sessions per window fall below the HR-coverage threshold while
+    three qualify. That surplus is disclosed via ``coverage_ineligible_sample_count``
+    and its warning; it is not stream-budget sampling, so it does not make the
+    subset incomplete or asymmetric. The direction stays supported.
+    """
+    activities = _window(5, 6, 7, pace=330.0, coverage=0.95, steady=True)
+    activities += _window(*range(8, 18), pace=330.0, coverage=0.50, steady=True)
+    activities += _window(35, 36, 37, pace=320.0, coverage=0.95, steady=True)
+    activities += _window(*range(38, 48), pace=320.0, coverage=0.50, steady=True)
+
+    cohort = _cohort(calculate_fitness_trends(activities, start=START, end=END), category="running")
+    subset = cohort.verified_steady_subset
+    assert subset is not None
+    assert subset.earlier.sample_size == 3
+    assert subset.later.sample_size == 3
+    assert subset.coverage_ineligible_sample_count == 20
+    assert subset.sufficient_evidence is True
+    assert subset.insufficient_reasons == ()
+    assert subset.direction == DIRECTION_FASTER
+    assert VERIFIED_STEADY_COVERAGE_INELIGIBLE in subset.warnings
+
+
+def test_verified_steady_subset_keeps_road_and_trail_separate() -> None:
+    """Terrain separation applies to the subset exactly as to the full cohort."""
+    activities = [
+        *_window(5, 6, 7, 8, pace=330.0, coverage=0.95, steady=True, elevation=20.0),
+        *_window(35, 36, 37, 38, pace=320.0, coverage=0.95, steady=True, elevation=20.0),
+        *_window(5, 6, 7, 8, pace=400.0, coverage=0.95, steady=True, elevation=500.0),
+    ]
+    activities += _window(35, 36, 37, 38, pace=390.0, coverage=0.95, steady=True, elevation=500.0)
+    result = calculate_fitness_trends(activities, start=START, end=END)
+
+    flat = _cohort(result, category="running", terrain=TERRAIN_FLAT)
+    hilly = _cohort(result, category="running", terrain="hilly")
+    assert flat.verified_steady_subset is not None
+    assert hilly.verified_steady_subset is not None
+    assert flat.verified_steady_subset.direction == DIRECTION_FASTER
+    assert hilly.verified_steady_subset.direction == DIRECTION_FASTER
+    assert flat.verified_steady_subset.earlier.median_pace_s_per_km == pytest.approx(330.0)
+    assert hilly.verified_steady_subset.earlier.median_pace_s_per_km == pytest.approx(400.0)
 
 
 # ---------------------------------------------------------------------------

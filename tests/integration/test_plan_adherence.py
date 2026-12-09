@@ -23,6 +23,9 @@ from pacebase.domain.entities import PlanTarget, PlanWeek
 
 UTC = ZoneInfo("UTC")
 AS_OF = date(2026, 12, 10)
+# Fixture syncs use virtual dates that may lie after the real wall clock. Pin a
+# completion after AS_OF so requested ranges are coherently fully observed.
+_COHERENT_COMPLETION = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
 
 
 class _NoGpxParser:
@@ -510,7 +513,9 @@ async def test_target_only_weeks_are_reported_without_workout_metrics(
         requested_start=date(2026, 12, 7),
         requested_end=AS_OF,
     )
-    await migrated_db.finish_dataset_attempt(complete.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        complete.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     completed_response = await adherence.get_plan_adherence(
         plan.id,
@@ -566,7 +571,9 @@ async def test_clipped_midweek_request_keeps_weekly_target_actual_unknown(
         requested_start=date(2026, 12, 7),
         requested_end=AS_OF,
     )
-    await migrated_db.finish_dataset_attempt(coverage.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        coverage.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     response = await adherence.get_plan_adherence(
         plan.id,
@@ -644,7 +651,9 @@ async def test_proven_manual_completions_keep_exact_weekly_actual(
         requested_start=date(2026, 12, 7),
         requested_end=AS_OF,
     )
-    await migrated_db.finish_dataset_attempt(coverage.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        coverage.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     response = await adherence.get_plan_adherence(
         plan.id,
@@ -764,7 +773,9 @@ async def test_weekly_strength_frequency_filters_manual_untracked_completions(
         requested_start=date(2026, 12, 7),
         requested_end=AS_OF,
     )
-    await migrated_db.finish_dataset_attempt(coverage.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        coverage.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     response = await adherence.get_plan_adherence(
         plan.id,
@@ -1228,7 +1239,9 @@ async def test_manual_untracked_completion_requires_audit_timestamp_before_as_of
         requested_start=date(2026, 12, 7),
         requested_end=AS_OF,
     )
-    await migrated_db.finish_dataset_attempt(coverage.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        coverage.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     response = await adherence.get_plan_adherence(
         plan.id,
@@ -1301,7 +1314,9 @@ async def test_manual_completion_present_as_of_then_corrected_later_warns(
         requested_start=date(2026, 12, 7),
         requested_end=AS_OF,
     )
-    await migrated_db.finish_dataset_attempt(coverage.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        coverage.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     response = await adherence.get_plan_adherence(
         plan.id,
@@ -1362,7 +1377,9 @@ async def test_legacy_manual_completion_without_audit_history_is_unknown(
         requested_start=date(2026, 12, 7),
         requested_end=AS_OF,
     )
-    await migrated_db.finish_dataset_attempt(coverage.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        coverage.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     response = await adherence.get_plan_adherence(
         plan.id,
@@ -1398,7 +1415,9 @@ async def test_provider_coverage_is_reported_with_partial_and_complete_warnings(
         requested_start=date(2026, 12, 7),
         requested_end=date(2026, 12, 9),
     )
-    await migrated_db.finish_dataset_attempt(partial.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        partial.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     response = await adherence.get_plan_adherence(
         plan.id,
@@ -1427,7 +1446,9 @@ async def test_provider_coverage_is_reported_with_partial_and_complete_warnings(
         requested_start=date(2026, 12, 10),
         requested_end=date(2026, 12, 13),
     )
-    await migrated_db.finish_dataset_attempt(complete.id or 0, "clean")
+    await migrated_db.finish_dataset_attempt(
+        complete.id or 0, "clean", completed_at=_COHERENT_COMPLETION
+    )
 
     response = await adherence.get_plan_adherence(
         plan.id,

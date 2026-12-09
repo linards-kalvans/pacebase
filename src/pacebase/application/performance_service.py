@@ -19,11 +19,13 @@ calendar dates in the configured timezone.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from typing import Any, Final, Protocol, cast
 
 from pacebase.analytics.coaching_context import MAX_ACTIVE_GOALS
@@ -91,6 +93,7 @@ from pacebase.domain.entities import (
     PlannedWorkout,
     RaceResult,
     TrainingPlan,
+    apply_race_result_patch,
 )
 from pacebase.domain.errors import GpxTooLargeError, NotFoundError
 from pacebase.domain.plan_revisions import plan_from_snapshot
@@ -120,10 +123,42 @@ INTENSITY_STREAM_SELECTION_BASIS = "evenly_spaced_running_activities"
 REASON_ACTIVE_GOALS_TRUNCATED = "active_goals_truncated"
 REASON_GOAL_HISTORY_EXCEEDS_LOOKBACK = "goal_history_exceeds_lookback"
 REASON_REPORT_PERIOD_NOT_YET_OBSERVED = "report_period_not_yet_observed"
+REASON_REQUESTED_RANGE_NOT_YET_OBSERVED = "requested_range_not_yet_observed"
 REASON_FUTURE_DATED_EVIDENCE_EXCLUDED = "future_dated_evidence_excluded"
 RACE_COURSE_SCHEMA_VERSION = "1.0"
 RACE_RETROSPECTIVE_SCHEMA_VERSION = "1.0"
 RACE_RETROSPECTIVE_METHOD = "race_retrospective_v1"
+
+
+def race_result_fingerprint(
+    *,
+    goal_id: int,
+    completion_status: str,
+    elapsed_time_s: int | None,
+    official_result: str | None,
+    notes: str | None,
+    source: str,
+    recorded_at: datetime | None,
+    is_primary: bool,
+) -> str:
+    """Canonical fingerprint for a reported-only creation retry."""
+    payload: dict[str, Any] = {
+        "goal_id": goal_id,
+        "completion_status": completion_status,
+        "elapsed_time_s": elapsed_time_s,
+        "official_result": official_result,
+        "notes": notes,
+        "source": source,
+        # Normalize to UTC so the same instant written with a different offset
+        # is recognized as an identical retry instead of a conflicting request.
+        "recorded_at": (
+            recorded_at.astimezone(UTC).isoformat() if recorded_at is not None else None
+        ),
+        "is_primary": is_primary,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
 
 # Effective goal measurement attribution for the race-course read. The stored
 # `distance_source`/`ascent_source` describe where the effective value came
@@ -229,7 +264,9 @@ class _PerformanceReader(Protocol):
         offset: int = 0,
     ) -> Sequence[Any]: ...
 
-    async def list_clean_coverage(self, dataset: str) -> Sequence[DatasetCoverage]: ...
+    async def list_clean_coverage(
+        self, dataset: str, *, timezone: tzinfo | None = None
+    ) -> Sequence[DatasetCoverage]: ...
 
     async def list_goals(
         self,
@@ -248,7 +285,21 @@ class _PerformanceReader(Protocol):
 
     async def save_race_result(self, result: RaceResult) -> RaceResult: ...
 
-    async def list_race_results(self, goal_id: int) -> list[RaceResult]: ...
+    async def apply_race_result_patch(
+        self,
+        *,
+        goal_id: int,
+        result_id: int | None = None,
+        activity_source: str | None = None,
+        external_activity_id: str | None = None,
+        apply: Any,
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
+    ) -> RaceResult: ...
+
+    async def list_race_results(
+        self, goal_id: int, *, include_invalidated: bool = False
+    ) -> list[RaceResult]: ...
 
     async def list_race_results_in_range(
         self, *, start: date, end: date
@@ -334,6 +385,8 @@ class IntensityDistributionReport:
     method: str = INTENSITY_METHOD
     start: date | None = None
     end: date | None = None
+    observed_start: date | None = None
+    observed_end: date | None = None
     sport: str | None = None
     group_by: str = "calendar_week"
     zone_method: str | None = None
@@ -341,10 +394,12 @@ class IntensityDistributionReport:
     groups: tuple[IntensityDistributionGroup, ...] = ()
     activity_count: int = 0
     excluded_activity_count: int = 0
+    future_activity_excluded_count: int = 0
     stream_read_count: int = 0
     stream_budget_excluded_activity_count: int = 0
     stream_selection_basis: str = INTENSITY_STREAM_SELECTION_BASIS
     missing_data: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
     limitations: tuple[str, ...] = INTENSITY_LIMITATIONS
 
 
@@ -908,6 +963,9 @@ class PerformanceService:
         ``sport`` accepts a domain category or an exact raw provider type.
         ``method`` selects a compatible zone-method family; when omitted the
         analytics selector uses the latest compatible effective family.
+        Observation stops at the athlete-local current day: future-dated
+        activities are counted and excluded, and requested/observed bounds are
+        both returned. A wholly future request safely returns an empty report.
         """
         self._validate_range(start, end)
         if group_by not in VALID_GROUP_BY:
@@ -920,6 +978,14 @@ class PerformanceService:
         activities = list(await self._activities(start, end))
         filtered = [activity for activity in activities if self._matches_sport(activity, sport)]
 
+        today = self._today()
+        observed_start = start if start <= today else None
+        observed_end = min(end, today) if observed_start is not None else None
+        # For a wholly future request there is no observed bucket range; the
+        # safe outcome is an explicit empty report, never a fabricated window.
+        bucket_start = observed_start if observed_start is not None else start
+        bucket_end = observed_end if observed_end is not None else end
+
         profile = await self._repository.get_athlete_profile()
         zones = profile.zones if profile is not None else []
 
@@ -927,6 +993,7 @@ class PerformanceService:
         bucket_budget: dict[tuple[date, date], int] = {}
         excluded = 0
         budget_excluded = 0
+        future_excluded = 0
         stream_reads = 0
         missing: set[str] = set()
         considered = 0
@@ -941,7 +1008,11 @@ class PerformanceService:
                 excluded += 1
                 missing.add("activity_start_time_not_timezone_aware")
                 continue
-            eligible.append((activity, self._local_date(activity.start_time)))
+            local_date = self._local_date(activity.start_time)
+            if local_date > today:
+                future_excluded += 1
+                continue
+            eligible.append((activity, local_date))
         eligible.sort(key=lambda item: (item[0].start_time, item[0].id or 0, item[0].external_id))
 
         # Only run activities retain streams. Select an evenly spread subset of
@@ -964,7 +1035,7 @@ class PerformanceService:
                 else:
                     stream_reads += 1
                     streams = await self._repository.get_streams(activity.id)
-            bucket = self._bucket(local_date, start, end, group_by)
+            bucket = self._bucket(local_date, bucket_start, bucket_end, group_by)
             distribution = self._activity_distribution(
                 activity,
                 streams,
@@ -1004,10 +1075,18 @@ class PerformanceService:
             missing.add("athlete_zones_not_configured")
         if considered == 0:
             missing.add("no_matching_activities")
+        warnings: list[str] = []
+        if future_excluded:
+            warnings.append(REASON_FUTURE_DATED_EVIDENCE_EXCLUDED)
+        if observed_start is None:
+            warnings.append(REASON_REQUESTED_RANGE_NOT_YET_OBSERVED)
+            missing.add(REASON_REQUESTED_RANGE_NOT_YET_OBSERVED)
 
         return IntensityDistributionReport(
             start=start,
             end=end,
+            observed_start=observed_start,
+            observed_end=observed_end,
             sport=sport,
             group_by=group_by,
             zone_method=method,
@@ -1015,9 +1094,11 @@ class PerformanceService:
             groups=group_tuple,
             activity_count=considered,
             excluded_activity_count=excluded,
+            future_activity_excluded_count=future_excluded,
             stream_read_count=stream_reads,
             stream_budget_excluded_activity_count=budget_excluded,
             missing_data=tuple(sorted(missing)),
+            warnings=tuple(warnings),
         )
 
     @staticmethod
@@ -1030,6 +1111,13 @@ class PerformanceService:
         return activity.activity_type.strip().lower() == requested.lower()
 
     def _bucket(self, local_date: date, start: date, end: date, group_by: str) -> tuple[date, date]:
+        """Return the inclusive bucket bounds clipped to the observed range.
+
+        Calendar weeks and months are aligned to the calendar, but their
+        displayed bounds are clipped to ``[start, end]`` (the observed range).
+        An unclipped calendar end could otherwise imply coverage of future or
+        not-yet-observed days even though their evidence is already excluded.
+        """
         if group_by == "none":
             return start, end
         if group_by == "calendar_day":
@@ -1040,9 +1128,9 @@ class PerformanceService:
                 next_month = month_start.replace(year=month_start.year + 1, month=1)
             else:
                 next_month = month_start.replace(month=month_start.month + 1)
-            return month_start, next_month - timedelta(days=1)
+            return max(month_start, start), min(next_month - timedelta(days=1), end)
         week_start = local_date - timedelta(days=local_date.weekday())
-        return week_start, week_start + timedelta(days=6)
+        return max(week_start, start), min(week_start + timedelta(days=6), end)
 
     def _activity_distribution(
         self,
@@ -1228,7 +1316,12 @@ class PerformanceService:
         cohorts are conservatively insufficient and disclosed through counts
         and warnings. Non-running, filtered, undated
         and metrics-incomplete activities consume no reads and are counted as
-        out of evidence scope. The result remains an uncontrolled observational
+        out of evidence scope. Observation stops at the athlete-local current
+        day: future-dated activities are excluded before any read, the split is
+        the midpoint of the observed interval, and requested/observed bounds and
+        future counts are returned. Each cohort also carries a separate
+        ``verified_steady_subset`` projection that never relaxes the
+        full-population gates. The result remains an uncontrolled observational
         comparison.
         """
         self._validate_range(start, end)
@@ -1246,15 +1339,50 @@ class PerformanceService:
             else None
         )
         activities = await self._activities(start, end)
-        rows = [self._activity_summary(activity) for activity in activities]
+        today = self._today()
+        observed_start = start if start <= today else None
+        observed_end = min(end, today) if observed_start is not None else None
+        future_excluded = sum(
+            1 for activity in activities if self._is_future_activity(activity, today)
+        )
+        active_activities = [
+            activity for activity in activities if not self._is_future_activity(activity, today)
+        ]
+        rows = [self._activity_summary(activity) for activity in active_activities]
 
-        split = start + timedelta(days=(end - start).days // 2)
+        warnings: list[str] = []
+        if future_excluded:
+            warnings.append(REASON_FUTURE_DATED_EVIDENCE_EXCLUDED)
+
+        if observed_start is None:
+            # A wholly future range is not an error, but it has no observed
+            # window to split and must never fabricate a comparison.
+            result = calculate_fitness_trends(
+                [],
+                start=start,
+                end=end,
+                filters=filters,
+                tz=self._tz,
+                min_sample_per_window=min_sample_per_window,
+            )
+            warnings.append(REASON_REQUESTED_RANGE_NOT_YET_OBSERVED)
+            return replace(
+                result,
+                comparison_split_date=None,
+                observed_start=None,
+                observed_end=None,
+                future_activity_excluded_count=future_excluded,
+                warnings=tuple(warnings),
+            )
+        assert observed_end is not None
+
+        split = observed_start + timedelta(days=(observed_end - observed_start).days // 2)
         windows: dict[str, list[tuple[tuple[Any, ...], Activity, dict[str, Any]]]] = {
             "earlier": [],
             "later": [],
         }
         out_of_scope = 0
-        for activity, row in zip(activities, rows, strict=True):
+        for activity, row in zip(active_activities, rows, strict=True):
             if not self._is_fitness_trend_candidate(activity, row, filters):
                 out_of_scope += 1
                 continue
@@ -1289,24 +1417,25 @@ class PerformanceService:
         # Their presence makes the containing cohort conservatively insufficient
         # instead of silently removing activities or cohorts. Cohorts report
         # their full sample size and unknown counts, so a sampled subset cannot
-        # masquerade as complete coverage.
+        # masquerade as complete coverage. The separate verified-steady subset
+        # is an explicitly qualified projection, not a replacement population.
         result = calculate_fitness_trends(
             rows,
-            start=start,
-            end=end,
+            start=observed_start,
+            end=observed_end,
             filters=filters,
             tz=self._tz,
             min_sample_per_window=min_sample_per_window,
         )
-        warnings: list[str] = []
         limitations = result.limitations
+        steady_warnings: list[str] = []
         if unavailable:
-            warnings.append(STEADY_EVIDENCE_WARNING_UNAVAILABLE)
+            steady_warnings.append(STEADY_EVIDENCE_WARNING_UNAVAILABLE)
         if budget_skipped:
-            warnings.extend(
+            steady_warnings.extend(
                 (STEADY_EVIDENCE_WARNING_BUDGET, STEADY_EVIDENCE_WARNING_SAMPLED_SUBSET)
             )
-        if warnings:
+        if unavailable or budget_skipped:
             limitations = (
                 *limitations,
                 (
@@ -1314,13 +1443,20 @@ class PerformanceService:
                     f"{STEADY_EVIDENCE_MAX_READS_PER_WINDOW} activities per earlier/later "
                     "comparison window; sampled-out activities remain in the population as "
                     "unknown evidence, so any cohort containing one is conservatively "
-                    "insufficient and pace direction is suppressed"
+                    "insufficient and the verified-steady subset is limited to evaluated "
+                    "sessions"
                 ),
             )
         sampling_denominator = attempted + budget_skipped
         sampling_fraction = attempted / sampling_denominator if sampling_denominator > 0 else None
         return replace(
             result,
+            start=start,
+            end=end,
+            observed_start=observed_start,
+            observed_end=observed_end,
+            future_activity_excluded_count=future_excluded,
+            warnings=tuple(warnings),
             steady_evidence_method=STEADY_EVIDENCE_METHOD,
             steady_evidence_attempted_read_count=attempted,
             steady_evidence_evaluated_activity_count=evaluated,
@@ -1328,7 +1464,7 @@ class PerformanceService:
             steady_evidence_budget_skipped_activity_count=budget_skipped,
             steady_evidence_out_of_scope_activity_count=out_of_scope,
             steady_evidence_sampling_fraction=sampling_fraction,
-            steady_evidence_warnings=tuple(warnings),
+            steady_evidence_warnings=tuple(steady_warnings),
             limitations=limitations,
         )
 
@@ -1384,12 +1520,35 @@ class PerformanceService:
         official event distance when present, otherwise the effective goal
         distance is labelled as such and never called official. A race goal
         must store category ``running``; unknown categories are excluded from a
-        running-only benchmark list.
+        running-only benchmark list. Observation stops at the athlete-local
+        current day: future-dated activities and race results are counted and
+        excluded, requested/observed bounds are returned, and later-entered
+        historical results remain current knowledge rather than invented as-of
+        state.
         """
         self._validate_range(start, end)
+        today = self._today()
+        observed_start = start if start <= today else None
+        observed_end = min(end, today) if observed_start is not None else None
         activities = await self._activities(start, end)
+        future_activity_excluded = sum(
+            1 for activity in activities if self._is_future_activity(activity, today)
+        )
+        observed_activities = [
+            activity for activity in activities if self._is_observable_activity(activity, today)
+        ]
         confirmed_results: list[dict[str, object]] = []
-        for goal, result in await self._repository.list_race_results_in_range(start=start, end=end):
+        future_result_excluded = 0
+        for goal, race_result in await self._repository.list_race_results_in_range(
+            start=start, end=end
+        ):
+            if race_result.invalidated_at is not None:
+                continue
+            if goal.target_date is not None and goal.target_date > today:
+                # A recorded future race outcome is current knowledge, not
+                # evidence observed by today; never let it lift a benchmark.
+                future_result_excluded += 1
+                continue
             official_distance = goal.official_distance_m
             distance: float | None
             if official_distance is not None and official_distance > 0:
@@ -1406,21 +1565,40 @@ class PerformanceService:
                     "goal_category": goal.category,
                     "distance_m": distance,
                     "distance_basis": distance_basis,
-                    "result_id": result.id,
-                    "elapsed_time_s": result.elapsed_time_s,
-                    "completion_status": result.completion_status,
-                    "official_result_label": result.official_result,
-                    "source": result.source,
+                    "result_id": race_result.id,
+                    "elapsed_time_s": race_result.elapsed_time_s,
+                    "completion_status": race_result.completion_status,
+                    "official_result_label": race_result.official_result,
+                    "source": race_result.source,
                 }
             )
-        return calculate_personal_bests(
-            [self._activity_summary(activity) for activity in activities],
+        warnings: list[str] = []
+        if future_activity_excluded or future_result_excluded:
+            warnings.append(REASON_FUTURE_DATED_EVIDENCE_EXCLUDED)
+        if observed_start is None:
+            warnings.append(REASON_REQUESTED_RANGE_NOT_YET_OBSERVED)
+            end_for_calculation = end
+        else:
+            assert observed_end is not None
+            end_for_calculation = observed_end
+        bests = calculate_personal_bests(
+            [self._activity_summary(activity) for activity in observed_activities],
             category="running",
             activity_type=activity_type,
             start=start,
-            end=end,
+            end=end_for_calculation,
             tz=self._tz,
             confirmed_results=confirmed_results,
+        )
+        return replace(
+            bests,
+            start=start,
+            end=end,
+            observed_start=observed_start,
+            observed_end=observed_end,
+            future_activity_excluded_count=future_activity_excluded,
+            future_result_excluded_count=future_result_excluded,
+            warnings=tuple(warnings),
         )
 
     # ------------------------------------------------------------------
@@ -1515,7 +1693,9 @@ class PerformanceService:
         )
         goals_truncated = len(fetched_goals) > MAX_ACTIVE_GOALS
         goals = fetched_goals[:MAX_ACTIVE_GOALS]
-        raw_coverage = list(await self._repository.list_clean_coverage("activities"))
+        raw_coverage = list(
+            await self._repository.list_clean_coverage("activities", timezone=self._tz)
+        )
         coverage, _ = self._clip_coverage(raw_coverage, observation_cutoff)
         # Future coverage is measured against the athlete-local current day,
         # not only the (possibly earlier) explicit ``as_of`` cutoff.
@@ -1837,6 +2017,7 @@ class PerformanceService:
         source: str | None = None,
         recorded_at: datetime | None = None,
         is_primary: bool | None = None,
+        idempotency_key: str | None = None,
     ) -> RaceResult:
         """Link an explicit actual result to one race goal.
 
@@ -1848,15 +2029,29 @@ class PerformanceService:
         ``is_primary=False`` to clear primary status. The goal status is not
         changed.
 
+        The patch is merged into the latest committed row inside one
+        transaction, so concurrent disjoint corrections keep both updates and a
+        concurrently soft-deleted or retyped goal is rejected. Primary flags
+        clear the previous primary for the goal in that same transaction.
+
         A reported-only result (no activity reference) can be corrected by
         passing its ``result_id``. The id must belong to ``goal_id`` and
         unspecified fields are preserved, so a reported result is updated in
         place instead of inserting a duplicate row. An activity-linked result
         can also be corrected by id; when ``activity_id`` is also supplied it
         must resolve to the same stable identity already linked to that result.
+        Attaching, replacing or unlinking an activity identity, and explicit
+        null clears, use :meth:`correct_race_result`; retraction uses
+        :meth:`retract_race_result`.
+
+        ``idempotency_key`` is accepted only for a new reported-only result. An
+        identical retry returns the row created by that key in its current
+        state instead of inserting a duplicate; reusing the key with a
+        different request is rejected with ``ConflictError``.
         """
         goal = await self._require_race_goal(goal_id)
         assert goal.id is not None
+        goal_identifier = goal.id
         if result_id is not None and (
             isinstance(result_id, bool) or not isinstance(result_id, int) or result_id <= 0
         ):
@@ -1880,80 +2075,251 @@ class PerformanceService:
             raise ValueError("completion_status must be a non-empty string or null")
         if recorded_at is not None and recorded_at.tzinfo is None:
             raise ValueError("recorded_at must be a timezone-aware datetime")
+        if idempotency_key is not None:
+            if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+                raise ValueError("idempotency_key must be a non-blank string")
+            if result_id is not None or activity is not None:
+                raise ValueError("idempotency keys apply only to new reported-only race results")
 
-        existing: RaceResult | None = None
-        if result_id is not None:
-            existing = next(
-                (
-                    result
-                    for result in await self._repository.list_race_results(goal.id)
-                    if result.id == result_id
-                ),
-                None,
-            )
-            if existing is None:
-                # The result either does not exist or belongs to another goal;
-                # never update across goals.
-                raise NotFoundError(f"race result id={result_id} not found for goal id={goal.id}")
-            if activity is not None and (
-                existing.activity_source != activity.source
-                or existing.external_activity_id != activity.external_id
-            ):
-                if existing.activity_source is None or existing.external_activity_id is None:
-                    raise ValueError(
-                        "result_id refers to a reported-only result; omit activity_id "
-                        "or link the activity by its stable identity"
+        effective_completion = (
+            completion_status.strip().lower() if isinstance(completion_status, str) else "unknown"
+        )
+        effective_source = source if source is not None else "manual"
+        effective_primary = is_primary if is_primary is not None else False
+
+        changes: dict[str, object] = {}
+        if isinstance(completion_status, str):
+            changes["completion_status"] = effective_completion
+        if elapsed_time_s is not None:
+            changes["elapsed_time_s"] = elapsed_time_s
+        if official_result is not None:
+            changes["official_result"] = official_result
+        if notes is not None:
+            changes["notes"] = notes
+        if source is not None:
+            changes["source"] = source
+        if recorded_at is not None:
+            changes["recorded_at"] = recorded_at
+        if is_primary is not None:
+            changes["is_primary"] = is_primary
+
+        def apply(latest: RaceResult | None) -> RaceResult:
+            # The audit instant is captured here, inside the write lock, so two
+            # corrections can never record a corrected_at that goes backwards
+            # relative to the row they actually merged into.
+            now = datetime.now(tz=UTC)
+            if latest is not None:
+                # Identity and retraction are re-checked against the row read
+                # under the write lock, never against a pre-transaction snapshot.
+                if latest.invalidated_at is not None:
+                    raise NotFoundError(
+                        f"race result id={latest.id} not found for goal id={goal_identifier}"
                     )
-                raise ValueError("result_id is already linked to a different activity identity")
-        elif activity is not None:
-            existing = next(
-                (
-                    result
-                    for result in await self._repository.list_race_results(goal.id)
-                    if result.activity_source == activity.source
-                    and result.external_activity_id == activity.external_id
-                ),
-                None,
+                if activity is not None and (
+                    latest.activity_source != activity.source
+                    or latest.external_activity_id != activity.external_id
+                ):
+                    if latest.activity_source is None or latest.external_activity_id is None:
+                        raise ValueError(
+                            "result_id refers to a reported-only result; use "
+                            "correct_race_result to attach the activity"
+                        )
+                    raise ValueError("result_id is already linked to a different activity identity")
+                if not changes:
+                    return latest
+                merged = apply_race_result_patch(latest, changes)
+                if merged == latest:
+                    # An identical relink is not a correction; keep the stored
+                    # correction audit and updated_at untouched.
+                    return latest
+                return replace(merged, corrected_at=now)
+            return RaceResult(
+                goal_id=goal_identifier,
+                activity_source=activity.source if activity is not None else None,
+                external_activity_id=activity.external_id if activity is not None else None,
+                completion_status=effective_completion,
+                elapsed_time_s=elapsed_time_s,
+                official_result=official_result,
+                notes=notes,
+                source=effective_source,
+                recorded_at=recorded_at or now,
+                is_primary=effective_primary,
             )
 
-        if existing is not None:
-            record = replace(
-                existing,
-                completion_status=(
-                    completion_status.strip().lower()
-                    if isinstance(completion_status, str)
-                    else existing.completion_status
-                ),
-                elapsed_time_s=(
-                    elapsed_time_s if elapsed_time_s is not None else existing.elapsed_time_s
-                ),
-                official_result=(
-                    official_result if official_result is not None else existing.official_result
-                ),
-                notes=notes if notes is not None else existing.notes,
-                source=source if source is not None else existing.source,
-                recorded_at=recorded_at if recorded_at is not None else existing.recorded_at,
-                is_primary=is_primary if is_primary is not None else existing.is_primary,
+        fingerprint: str | None = None
+        if idempotency_key is not None:
+            fingerprint = race_result_fingerprint(
+                goal_id=goal_identifier,
+                completion_status=effective_completion,
+                elapsed_time_s=elapsed_time_s,
+                official_result=official_result,
+                notes=notes,
+                source=effective_source,
+                recorded_at=recorded_at,
+                is_primary=effective_primary,
             )
-            return await self._repository.save_race_result(record)
-
-        record = RaceResult(
-            goal_id=goal.id,
+        return await self._repository.apply_race_result_patch(
+            goal_id=goal_identifier,
+            result_id=result_id,
             activity_source=activity.source if activity is not None else None,
             external_activity_id=activity.external_id if activity is not None else None,
-            completion_status=(
-                completion_status.strip().lower()
-                if isinstance(completion_status, str)
-                else "unknown"
-            ),
-            elapsed_time_s=elapsed_time_s,
-            official_result=official_result,
-            notes=notes,
-            source=source if source is not None else "manual",
-            recorded_at=recorded_at or datetime.now(tz=UTC),
-            is_primary=is_primary if is_primary is not None else False,
+            apply=apply,
+            idempotency_key=idempotency_key,
+            request_fingerprint=fingerprint,
         )
-        return await self._repository.save_race_result(record)
+
+    async def correct_race_result(
+        self,
+        *,
+        goal_id: int,
+        result_id: int,
+        patch: Mapping[str, object],
+        reason: str | None = None,
+    ) -> RaceResult:
+        """Correct one explicit result with explicit omission versus null.
+
+        Omitted keys keep their stored value; a present ``None`` clears
+        ``elapsed_time_s``, ``official_result`` or ``notes``. ``activity_id`` is
+        a mutable link field: an integer attaches or replaces the recorded
+        activity after validating that it exists, and ``None`` unlinks it. The
+        corrected record must still carry an activity reference or a reported
+        outcome. A supplied reason is stored as the latest correction reason and
+        the correction instant is always recorded. The merge re-reads the latest
+        row under one transaction, so concurrent disjoint corrections are kept.
+        A retracted result cannot be corrected.
+        """
+        goal = await self._require_race_goal(goal_id)
+        assert goal.id is not None
+        if isinstance(result_id, bool) or not isinstance(result_id, int) or result_id <= 0:
+            raise ValueError(f"result_id must be a positive integer, got {result_id!r}")
+        if not isinstance(patch, Mapping):
+            raise TypeError(f"patch must be a mapping, got {patch!r}")
+        if not patch:
+            raise ValueError("patch must contain at least one field")
+        if reason is not None and (not isinstance(reason, str) or not reason.strip()):
+            raise ValueError("reason must be a non-blank string or null")
+        reason_text = reason.strip() if isinstance(reason, str) else None
+
+        changes = dict(patch)
+        reserved = {"activity_source", "external_activity_id"} & set(changes)
+        if reserved:
+            # The raw identity pair would bypass activity existence validation
+            # and the public link contract.
+            raise ValueError(
+                "activity_source and external_activity_id are reserved; use activity_id"
+            )
+        if "activity_id" in changes:
+            raw_activity_id = changes.pop("activity_id")
+            if raw_activity_id is None:
+                changes["activity_source"] = None
+                changes["external_activity_id"] = None
+            else:
+                if (
+                    isinstance(raw_activity_id, bool)
+                    or not isinstance(raw_activity_id, int)
+                    or raw_activity_id <= 0
+                ):
+                    raise ValueError(
+                        f"activity_id must be a positive integer or null, got {raw_activity_id!r}"
+                    )
+                activity = await self._repository.get_activity_by_id(raw_activity_id)
+                if activity is None:
+                    raise NotFoundError(f"activity id={raw_activity_id} not found")
+                changes["activity_source"] = activity.source
+                changes["external_activity_id"] = activity.external_id
+
+        existing = next(
+            (
+                result
+                for result in await self._repository.list_race_results(goal.id)
+                if result.id == result_id
+            ),
+            None,
+        )
+        if existing is None:
+            raise NotFoundError(f"race result id={result_id} not found for goal id={goal.id}")
+
+        def apply(latest: RaceResult | None) -> RaceResult:
+            if latest is None:
+                raise NotFoundError(f"race result id={result_id} not found for goal id={goal.id}")
+            if latest.invalidated_at is not None:
+                raise NotFoundError(f"race result id={result_id} not found for goal id={goal.id}")
+            updated = apply_race_result_patch(latest, changes)
+            # Capture the audit instant inside the lock so a delayed correction
+            # cannot store a corrected_at older than a correction it merged on
+            # top of.
+            now = datetime.now(tz=UTC)
+            return replace(
+                updated,
+                corrected_at=now,
+                correction_reason=(
+                    reason_text if reason_text is not None else updated.correction_reason
+                ),
+            )
+
+        return await self._repository.apply_race_result_patch(
+            goal_id=goal.id,
+            result_id=result_id,
+            apply=apply,
+        )
+
+    async def retract_race_result(
+        self,
+        *,
+        goal_id: int,
+        result_id: int,
+        reason: str,
+    ) -> RaceResult:
+        """Retract one explicit result without deleting it or its activity.
+
+        A non-blank reason is required and stored with the retraction instant.
+        The row remains as historical evidence, is cleared of primary status and
+        is excluded from retrospective selection, benchmark and preparation
+        consumers. Retracting an already retracted result is a no-op that keeps
+        the original reason. A missing or cross-goal id is rejected.
+        """
+        goal = await self._require_race_goal(goal_id)
+        assert goal.id is not None
+        if isinstance(result_id, bool) or not isinstance(result_id, int) or result_id <= 0:
+            raise ValueError(f"result_id must be a positive integer, got {result_id!r}")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("reason must be a non-blank string")
+        reason_text = reason.strip()
+
+        existing = next(
+            (
+                result
+                for result in await self._repository.list_race_results(
+                    goal.id, include_invalidated=True
+                )
+                if result.id == result_id
+            ),
+            None,
+        )
+        if existing is None:
+            raise NotFoundError(f"race result id={result_id} not found for goal id={goal.id}")
+
+        def apply(latest: RaceResult | None) -> RaceResult:
+            if latest is None:
+                raise NotFoundError(f"race result id={result_id} not found for goal id={goal.id}")
+            if latest.invalidated_at is not None:
+                return latest
+            # Capture the retraction instant inside the lock so contention
+            # cannot record an invalidated_at older than the row it retracts.
+            now = datetime.now(tz=UTC)
+            return replace(
+                latest,
+                invalidated_at=now,
+                invalidation_reason=reason_text,
+                is_primary=False,
+                updated_at=now,
+            )
+
+        return await self._repository.apply_race_result_patch(
+            goal_id=goal.id,
+            result_id=result_id,
+            apply=apply,
+        )
 
     async def race_retrospective(self, *, goal_id: int) -> RaceRetrospective:
         """Return goal, course, explicit actual result and as-of preparation.
@@ -1979,7 +2345,8 @@ class PerformanceService:
             # Without a race start bound, use the last full pre-race day.
             assessment_date = race_date - timedelta(days=1)
         course = await self.race_course_analysis(goal_id=goal.id, include_segments=False)
-        results = await self._repository.list_race_results(goal.id)
+        all_results = await self._repository.list_race_results(goal.id, include_invalidated=True)
+        results = tuple(result for result in all_results if result.invalidated_at is None)
         selected_result, reason = self._select_race_result(results)
         excluded_result_identities = {
             (result.activity_source, result.external_activity_id)
@@ -2008,6 +2375,11 @@ class PerformanceService:
                 "historical evidence this retrospective reports"
             ),
             (
+                "preparation source coverage is reconstructed from currently recorded "
+                "clean activity sync intervals; it is not the synchronization state on "
+                "race day, and later imports can change both observations and coverage"
+            ),
+            (
                 "linked plans come from current goal-plan links, not a historical link "
                 "record; a plan linked after the race can appear and a removed link can "
                 "disappear"
@@ -2021,6 +2393,11 @@ class PerformanceService:
             ),
             "a single event or small history does not calibrate success probabilities",
             "no finish-time, completion, medical or injury-risk claim is produced",
+            (
+                "retracted results remain listed as historical evidence in results, but "
+                "they are excluded from selection, preparation-activity exclusion, feedback "
+                "collection and benchmark consumers"
+            ),
         ]
 
         if race_date is None:
@@ -2083,7 +2460,7 @@ class PerformanceService:
             expected_distance_m=goal.distance_m,
             expected_ascent_m=goal.ascent_m,
             course=course,
-            results=tuple(results),
+            results=tuple(all_results),
             selected_result=selected_result,
             selected_result_reason=reason,
             result_activities=tuple(result_activities),
@@ -2119,6 +2496,9 @@ class PerformanceService:
         if not terrain:
             terrain = None
         recognized_terrain = terrain if terrain in SUPPORTED_RACE_TERRAINS else None
+        category = goal.category.strip().lower() if isinstance(goal.category, str) else None
+        if not category:
+            category = None
         distance = goal.distance_m if goal.distance_m is not None and goal.distance_m > 0 else None
         start_day = assessment_date - timedelta(days=PREPARATION_HISTORY_HORIZON_DAYS - 1)
         activities = [
@@ -2126,6 +2506,10 @@ class PerformanceService:
             for activity in await self._activities(start_day, assessment_date)
             if excluded_identities is None or activity.identity not in excluded_identities
         ]
+        raw_coverage = list(
+            await self._repository.list_clean_coverage("activities", timezone=self._tz)
+        )
+        coverage, _ = self._clip_coverage(raw_coverage, assessment_date)
         result = calculate_race_preparation_evidence(
             activities,
             race_date=goal.target_date,
@@ -2133,6 +2517,8 @@ class PerformanceService:
             race_distance_m=distance,
             race_ascent_m=goal.ascent_m,
             race_terrain=recognized_terrain,
+            race_category=category,
+            source_coverage=coverage,
             race_goal_id=goal.id,
             tz=self._tz,
         )
@@ -2149,13 +2535,14 @@ class PerformanceService:
     def _select_race_result(
         results: Sequence[RaceResult],
     ) -> tuple[RaceResult | None, str | None]:
-        if not results:
+        valid = [result for result in results if result.invalidated_at is None]
+        if not valid:
             return None, "no_explicit_result_linked"
-        primary = [result for result in results if result.is_primary]
+        primary = [result for result in valid if result.is_primary]
         if len(primary) == 1:
             return primary[0], None
-        if len(results) == 1:
-            return results[0], None
+        if len(valid) == 1:
+            return valid[0], None
         return None, "multiple_results_without_primary"
 
     async def _plan_adherence_summaries(

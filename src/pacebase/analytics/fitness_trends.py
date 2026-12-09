@@ -61,6 +61,18 @@ reasons and unavailable adjustments are always returned. This is an
 uncontrolled observational comparison, not a causal fitness claim and not a
 fitted regression.
 
+Separately, each cohort exposes a ``verified_steady_subset`` projection built
+only from samples explicitly marked ``steady_intensity_verified=True`` with
+known HR coverage at or above the threshold. The full-population windows and
+their conservative gates are unchanged; the subset never replaces them. It is
+evaluated only when both halves contain enough verified steady samples and
+holds the same HR-comparability requirement. Its population window copies keep
+eligible, non-steady and unknown counts visible, and its limitations state that
+the subset is not representative of the complete cohort. A subset can therefore
+support a direction for comparable steady sessions while the mixed cohort stays
+insufficient, but that direction is never claimed for the full population or as
+causal fitness improvement.
+
 Deliberate limitations
 ----------------------
 - No weather, route identity, surface, gradient profile, interval structure,
@@ -123,6 +135,7 @@ from pacebase.domain.activity_categories import (
 
 SCHEMA_VERSION = "1.0"
 FITNESS_TREND_METHOD = "cohort_median_pace_at_comparable_effort_v3"
+VERIFIED_STEADY_SUBSET_METHOD = "explicit_verified_steady_subset_v1"
 PERSONAL_BEST_METHOD = "provider_activity_summary_distance_bands_v3"
 CONFIRMED_BENCHMARK_METHOD = "linked_race_result_confirmed_benchmarks_v1"
 
@@ -130,6 +143,12 @@ MIN_COHORT_SAMPLE = 3
 HR_COMPARABILITY_BPM = 3.0
 MIN_HR_COVERAGE_RATIO = 0.90
 DIRECTION_THRESHOLD_RATIO = 0.01
+# The verified-steady subset may only support a direction when stream-budget
+# sampling left a defensible share of each window's steady evidence known.
+# Below the minimum known share, or with too large a gap between windows, the
+# sampled subset is too incomplete or too asymmetric to compare.
+MIN_KNOWN_STEADY_SHARE = 0.50
+MAX_SUBSET_SAMPLING_ASYMMETRY = 0.34
 DURATION_BUCKET_SHORT_MAX_S = 45 * 60
 DURATION_BUCKET_MEDIUM_MAX_S = 90 * 60
 TERRAIN_FLAT_MAX_M_PER_KM = 10.0
@@ -173,6 +192,9 @@ REASON_STEADY_INTENSITY_UNKNOWN = "steady_intensity_evidence_unknown"
 REASON_STEADY_INTENSITY_NOT_VERIFIED = "steady_intensity_not_verified"
 REASON_HR_COVERAGE_UNKNOWN = "hr_coverage_unknown"
 REASON_HR_COVERAGE_BELOW_THRESHOLD = "hr_coverage_below_threshold"
+REASON_SUBSET_SAMPLING_INCOMPLETE = "verified_steady_sampling_incomplete"
+REASON_SUBSET_SAMPLING_ASYMMETRIC = "verified_steady_sampling_asymmetric"
+VERIFIED_STEADY_COVERAGE_INELIGIBLE = "verified_steady_coverage_ineligible_excluded"
 
 FITNESS_LIMITATIONS: tuple[str, ...] = (
     "uncontrolled observational comparison; change is not attributed to fitness",
@@ -197,6 +219,29 @@ UNAVAILABLE_ADJUSTMENTS: tuple[str, ...] = (
     "surface",
     "gradient_profile",
     "interval_structure",
+)
+
+VERIFIED_STEADY_SUBSET_LIMITATIONS: tuple[str, ...] = (
+    (
+        "the subset contains only activities explicitly verified steady by the "
+        "caller and with known HR coverage at or above the threshold"
+    ),
+    (
+        "the subset is not representative of the complete cohort; non-steady and "
+        "unknown activities are excluded and disclosed by count"
+    ),
+    (
+        "uncontrolled observational comparison within the subset; pace change is "
+        "not attributed to fitness"
+    ),
+    (
+        "budget-skipped or stream-unavailable activities remain unknown and can "
+        "still hide comparable steady sessions"
+    ),
+    (
+        "a direction is withheld when too little of either window's steady evidence "
+        "was observed or the two windows were sampled too asymmetrically"
+    ),
 )
 
 BENCHMARK_LIMITATIONS: tuple[str, ...] = (
@@ -251,6 +296,10 @@ class CohortWindowStats:
     stay ``None``/zero when no activity supplied ``hr_coverage_ratio``.
     ``steady_verified_sample_count`` and ``steady_unknown_sample_count``
     separate explicit verification from missing evidence.
+    ``steady_verified_eligible_sample_count`` counts only verified samples that
+    also have known HR coverage at or above ``MIN_HR_COVERAGE_RATIO``; verified
+    samples below that bar stay in ``steady_verified_sample_count`` but cannot
+    enter the qualified subset.
     """
 
     label: str
@@ -265,7 +314,42 @@ class CohortWindowStats:
     covered_sample_count: int = 0
     median_hr_coverage_ratio: float | None = None
     steady_verified_sample_count: int = 0
+    steady_verified_eligible_sample_count: int = 0
+    steady_non_verified_sample_count: int = 0
     steady_unknown_sample_count: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class VerifiedSteadySubset:
+    """Explicitly qualified projection over verified steady sessions only.
+
+    This projection never replaces the full-population windows. It includes
+    only samples with ``steady_intensity_verified is True`` and still requires
+    known HR coverage at or above ``MIN_HR_COVERAGE_RATIO``, the minimum sample
+    in both windows and comparable median HR. ``population_*`` windows preserve
+    the complete cohort counts so excluded non-steady and unknown sessions stay
+    visible. ``steady_verified_eligible_sample_count`` is the verified count
+    that also has coverage at or above the threshold; the difference from
+    ``steady_verified_sample_count`` is surfaced as
+    ``coverage_ineligible_sample_count`` with an explicit warning. Direction is
+    an observational within-subset comparison, never a claim about the full
+    cohort or causal fitness change.
+    """
+
+    method: str = VERIFIED_STEADY_SUBSET_METHOD
+    selection_criteria: tuple[str, ...] = ()
+    population_earlier: CohortWindowStats
+    population_later: CohortWindowStats
+    earlier: CohortWindowStats
+    later: CohortWindowStats
+    coverage_ineligible_sample_count: int = 0
+    pace_change_s_per_km: float | None = None
+    pace_change_ratio: float | None = None
+    direction: str | None = None
+    sufficient_evidence: bool = False
+    insufficient_reasons: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
+    limitations: tuple[str, ...] = VERIFIED_STEADY_SUBSET_LIMITATIONS
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -296,6 +380,7 @@ class CohortComparison:
     steady_intensity_evidence: str = STEADY_EVIDENCE_UNKNOWN
     sufficient_evidence: bool = False
     insufficient_reasons: tuple[str, ...] = ()
+    verified_steady_subset: VerifiedSteadySubset | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -314,13 +399,17 @@ class FitnessTrendsResult:
     method: str = FITNESS_TREND_METHOD
     start: date | None = None
     end: date | None = None
+    observed_start: date | None = None
+    observed_end: date | None = None
     comparison_split_date: date | None = None
     min_sample_per_window: int = MIN_COHORT_SAMPLE
     cohorts: list[CohortComparison] = field(default_factory=list)
     excluded_activity_count: int = 0
     undated_activity_count: int = 0
+    future_activity_excluded_count: int = 0
     sufficient_evidence: bool = False
     insufficient_reasons: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
     steady_evidence_method: str | None = None
     steady_evidence_attempted_read_count: int = 0
     steady_evidence_evaluated_activity_count: int = 0
@@ -400,8 +489,15 @@ class PersonalBestsResult:
     schema_version: str = SCHEMA_VERSION
     method: str = PERSONAL_BEST_METHOD
     category: ActivityCategory = "running"
+    start: date | None = None
+    end: date | None = None
+    observed_start: date | None = None
+    observed_end: date | None = None
     distance_tolerance_ratio: float = BENCHMARK_DISTANCE_TOLERANCE_RATIO
     stream_data_used: bool = False
+    future_activity_excluded_count: int = 0
+    future_result_excluded_count: int = 0
+    warnings: tuple[str, ...] = ()
     benchmarks: list[PersonalBest] = field(default_factory=list)
     official_benchmarks: list[ConfirmedBenchmark] = field(default_factory=list)
     confirmed_benchmarks_method: str = CONFIRMED_BENCHMARK_METHOD
@@ -621,6 +717,20 @@ def _sort_key(key: _CohortKey) -> tuple[int, str, int, int]:
     )
 
 
+def _is_verified_steady_eligible(sample: _CohortSample) -> bool:
+    """Return whether a sample meets the advertised verified-steady subset contract.
+
+    Both conditions are required: an explicit caller steady verification and a
+    known HR coverage ratio at or above the threshold. Steady verification alone
+    is never enough to enter the qualified subset.
+    """
+    return (
+        sample.steady_intensity_verified is True
+        and sample.hr_coverage_ratio is not None
+        and sample.hr_coverage_ratio >= MIN_HR_COVERAGE_RATIO
+    )
+
+
 def _collect_samples(
     activities: list[dict[str, Any]],
     *,
@@ -697,6 +807,12 @@ def _window_stats(
     steady_verified = sum(
         1 for sample in window_samples if sample.steady_intensity_verified is True
     )
+    steady_verified_eligible = sum(
+        1 for sample in window_samples if _is_verified_steady_eligible(sample)
+    )
+    steady_non_verified = sum(
+        1 for sample in window_samples if sample.steady_intensity_verified is False
+    )
     steady_unknown = sum(1 for sample in window_samples if sample.steady_intensity_verified is None)
     return CohortWindowStats(
         label=label,
@@ -711,6 +827,8 @@ def _window_stats(
         covered_sample_count=len(coverages),
         median_hr_coverage_ratio=_median_or_none(coverages),
         steady_verified_sample_count=steady_verified,
+        steady_verified_eligible_sample_count=steady_verified_eligible,
+        steady_non_verified_sample_count=steady_non_verified,
         steady_unknown_sample_count=steady_unknown,
     )
 
@@ -763,6 +881,120 @@ def _steady_evidence(earlier: CohortWindowStats, later: CohortWindowStats) -> tu
         reasons.append(REASON_HR_COVERAGE_BELOW_THRESHOLD)
         return STEADY_EVIDENCE_COVERAGE_BELOW_THRESHOLD, reasons
     return STEADY_EVIDENCE_VERIFIED, reasons
+
+
+def _subset_selection_criteria(key: _CohortKey, min_sample_per_window: int) -> tuple[str, ...]:
+    return (
+        f"category={key.category}",
+        f"activity_type={key.activity_type}",
+        f"terrain_bucket={key.terrain} (reported ascent per km; unknown when absent)",
+        f"duration_bucket={key.duration_bucket}",
+        "steady_intensity_verified=true from the caller's documented stream variability gate",
+        "known hr_coverage_ratio at or above the threshold",
+        f"at least {min_sample_per_window} eligible verified steady activities in each half",
+        "non-steady, unknown and coverage-ineligible sessions are excluded and counted",
+    )
+
+
+def _known_steady_share(population: CohortWindowStats) -> float | None:
+    """Return the share of a window whose steady evidence was actually known.
+
+    Budget-skipped and stream-unavailable sessions stay in the population with
+    unknown steady evidence. A low share means the verified subset was drawn
+    from a small, possibly biased slice rather than the cohort.
+    """
+    if population.sample_size <= 0:
+        return None
+    known = population.steady_verified_sample_count + population.steady_non_verified_sample_count
+    return known / population.sample_size
+
+
+def _verified_steady_subset(
+    key: _CohortKey,
+    cohort_samples: list[_CohortSample],
+    *,
+    population_earlier: CohortWindowStats,
+    population_later: CohortWindowStats,
+    start: date,
+    split: date,
+    end: date,
+    min_sample_per_window: int,
+) -> VerifiedSteadySubset:
+    earlier_samples = [
+        sample
+        for sample in cohort_samples
+        if sample.local_date <= split and _is_verified_steady_eligible(sample)
+    ]
+    later_samples = [
+        sample
+        for sample in cohort_samples
+        if sample.local_date > split and _is_verified_steady_eligible(sample)
+    ]
+    earlier = _window_stats("earlier", earlier_samples, window_start=start, window_end=split)
+    later = _window_stats(
+        "later", later_samples, window_start=split + timedelta(days=1), window_end=end
+    )
+
+    reasons: list[str] = []
+    if earlier.sample_size < min_sample_per_window:
+        reasons.append(REASON_INSUFFICIENT_EARLIER_SAMPLES)
+    if later.sample_size < min_sample_per_window:
+        reasons.append(REASON_INSUFFICIENT_LATER_SAMPLES)
+    earlier_share = _known_steady_share(population_earlier)
+    later_share = _known_steady_share(population_later)
+    if earlier_share is not None and later_share is not None:
+        # A direction from a sampled subset is only defensible when enough of
+        # each window's steady evidence was observed and both windows were
+        # sampled similarly. Severe incompleteness or asymmetry can otherwise
+        # turn an unrepresentative slice into a confident-looking direction.
+        if min(earlier_share, later_share) < MIN_KNOWN_STEADY_SHARE:
+            reasons.append(REASON_SUBSET_SAMPLING_INCOMPLETE)
+        if abs(earlier_share - later_share) > MAX_SUBSET_SAMPLING_ASYMMETRY:
+            reasons.append(REASON_SUBSET_SAMPLING_ASYMMETRIC)
+    if (
+        earlier.median_hr_bpm is not None
+        and later.median_hr_bpm is not None
+        and abs(later.median_hr_bpm - earlier.median_hr_bpm) > HR_COMPARABILITY_BPM
+    ):
+        reasons.append(REASON_MEDIAN_HR_NOT_COMPARABLE)
+
+    coverage_ineligible = (
+        population_earlier.steady_verified_sample_count
+        - population_earlier.steady_verified_eligible_sample_count
+    ) + (
+        population_later.steady_verified_sample_count
+        - population_later.steady_verified_eligible_sample_count
+    )
+    warnings = (VERIFIED_STEADY_COVERAGE_INELIGIBLE,) if coverage_ineligible > 0 else ()
+
+    pace_change: float | None = None
+    pace_change_ratio: float | None = None
+    direction: str | None = None
+    if earlier.median_pace_s_per_km is not None and later.median_pace_s_per_km is not None:
+        pace_change = later.median_pace_s_per_km - earlier.median_pace_s_per_km
+        pace_change_ratio = pace_change / earlier.median_pace_s_per_km
+        if abs(pace_change_ratio) < DIRECTION_THRESHOLD_RATIO:
+            direction = DIRECTION_UNCHANGED
+        elif pace_change_ratio < 0:
+            direction = DIRECTION_FASTER
+        else:
+            direction = DIRECTION_SLOWER
+
+    sufficient = not reasons
+    return VerifiedSteadySubset(
+        selection_criteria=_subset_selection_criteria(key, min_sample_per_window),
+        population_earlier=population_earlier,
+        population_later=population_later,
+        earlier=earlier,
+        later=later,
+        coverage_ineligible_sample_count=coverage_ineligible,
+        pace_change_s_per_km=pace_change,
+        pace_change_ratio=pace_change_ratio,
+        direction=direction if sufficient else None,
+        sufficient_evidence=sufficient,
+        insufficient_reasons=tuple(reasons),
+        warnings=warnings,
+    )
 
 
 def _compare_cohort(
@@ -826,6 +1058,16 @@ def _compare_cohort(
         steady_intensity_evidence=steady_evidence,
         sufficient_evidence=sufficient,
         insufficient_reasons=tuple(reasons),
+        verified_steady_subset=_verified_steady_subset(
+            key,
+            cohort_samples,
+            population_earlier=earlier,
+            population_later=later,
+            start=start,
+            split=split,
+            end=end,
+            min_sample_per_window=min_sample_per_window,
+        ),
     )
 
 

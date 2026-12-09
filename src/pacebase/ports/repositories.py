@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, tzinfo
 from typing import Protocol, runtime_checkable
 
 from pacebase.domain.entities import (
@@ -119,11 +119,17 @@ class SyncStateReader(Protocol):
         """Return the newest clean completed attempt, optionally by request kind."""
         ...
 
-    async def list_clean_coverage(self, dataset: str) -> Sequence[DatasetCoverage]:
-        """Return merged inclusive intervals covered by clean completed attempts.
+    async def list_clean_coverage(
+        self, dataset: str, *, timezone: tzinfo | None = None
+    ) -> Sequence[DatasetCoverage]:
+        """Return merged inclusive intervals proven fully observed by clean attempts.
 
-        Only ``outcome='clean'`` rows with a completion timestamp count.
-        Empty, overlapping, and adjacent requested windows are merged.
+        Only ``outcome='clean'`` rows with a completion timestamp count. The
+        completion day is excluded unless a later clean attempt re-covers it:
+        a fetch that finishes during a day cannot prove that day's remainder
+        was observed. ``timezone`` anchors the completion day to the athlete's
+        calendar; it defaults to UTC. Empty, overlapping, and adjacent
+        intervals are merged.
         """
         ...
 
@@ -162,10 +168,14 @@ class SyncStateWriter(Protocol):
         attempt_id: int,
         outcome: str,
         error_reason: str | None = None,
+        *,
+        completed_at: datetime | None = None,
     ) -> None:
         """Record a terminal ``clean``/``partial``/``failed`` outcome.
 
         ``error_reason`` is a fixed safe code, never raw exception text.
+        ``completed_at`` defaults to the current instant; tests inject a fixed
+        value to keep coverage fixtures coherent with their virtual dates.
         """
         ...
 

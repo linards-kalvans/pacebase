@@ -8,7 +8,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from functools import wraps
 from typing import Any, cast
 
@@ -80,6 +80,32 @@ def _parse_iso_date(value: str | None) -> date | None:
     if value is None:
         return None
     return date.fromisoformat(value)
+
+
+def _fully_observed_day_end(
+    requested_end: date,
+    completed_at: datetime,
+    timezone: tzinfo | None,
+) -> date:
+    """Return the last day a clean attempt can prove was fully observed.
+
+    A clean fetch proves the requested days only up to the local calendar day
+    *before* the attempt completed: the completion day itself may still receive
+    records after the fetch. Without this guard a same-day clean sync marks the
+    current day as covered, letting a later activity silently reverse a
+    ``not_supported`` or ``partial`` conclusion. Days before the completion day
+    stay covered, so genuinely complete historical conclusions are retained. A
+    requested end after the completion day is also capped: those future or
+    never-observed days are never reported as covered.
+    """
+    if completed_at.tzinfo is None:
+        completed_at = completed_at.replace(tzinfo=UTC)
+    zone = timezone if timezone is not None else UTC
+    completion_day = completed_at.astimezone(zone).date()
+    # Always cap at the day before completion, even when the request somehow
+    # extends past it: days after completion were never observed and must never
+    # be reported as covered.
+    return min(requested_end, completion_day - timedelta(days=1))
 
 
 def _row_to_activity(row: aiosqlite.Row) -> Activity:
@@ -225,6 +251,14 @@ def _row_to_race_result(row: aiosqlite.Row) -> RaceResult:
         source=row["source"],
         recorded_at=_parse_iso_dt(row["recorded_at"]),
         is_primary=bool(row["is_primary"]),
+        invalidated_at=(
+            _parse_iso_dt(row["invalidated_at"]) if row["invalidated_at"] is not None else None
+        ),
+        invalidation_reason=row["invalidation_reason"],
+        corrected_at=(
+            _parse_iso_dt(row["corrected_at"]) if row["corrected_at"] is not None else None
+        ),
+        correction_reason=row["correction_reason"],
         created_at=_parse_iso_dt(row["created_at"]),
         updated_at=_parse_iso_dt(row["updated_at"]),
     )
@@ -824,18 +858,29 @@ class SQLiteRepository:
         return _row_to_dataset_attempt(row)
 
     @_serialized_read
-    async def list_clean_coverage(self, dataset: str) -> Sequence[DatasetCoverage]:
+    async def list_clean_coverage(
+        self, dataset: str, *, timezone: tzinfo | None = None
+    ) -> Sequence[DatasetCoverage]:
         cursor = await self._db.execute(
-            "SELECT requested_start, requested_end FROM dataset_sync_attempts "
+            "SELECT requested_start, requested_end, completed_at "
+            "FROM dataset_sync_attempts "
             "WHERE dataset = ? AND outcome = 'clean' AND completed_at IS NOT NULL "
             "ORDER BY requested_start, requested_end",
             (dataset,),
         )
         rows = await cursor.fetchall()
-        intervals: list[tuple[date, date]] = [
-            (date.fromisoformat(row["requested_start"]), date.fromisoformat(row["requested_end"]))
-            for row in rows
-        ]
+        intervals: list[tuple[date, date]] = []
+        for row in rows:
+            start = date.fromisoformat(row["requested_start"])
+            requested_end = date.fromisoformat(row["requested_end"])
+            completed_at = _parse_iso_dt(row["completed_at"])
+            if completed_at is None:
+                continue
+            # Exclude the completion day unless a later attempt re-covers it:
+            # only fully observed days can support a negative conclusion.
+            end = _fully_observed_day_end(requested_end, completed_at, timezone)
+            if end >= start:
+                intervals.append((start, end))
         merged: list[tuple[date, date]] = []
         for start, end in intervals:
             if merged and start <= merged[-1][1] + timedelta(days=1):
@@ -968,10 +1013,12 @@ class SQLiteRepository:
         attempt_id: int,
         outcome: str,
         error_reason: str | None = None,
+        *,
+        completed_at: datetime | None = None,
     ) -> None:
         if outcome not in {"clean", "partial", "failed"}:
             raise ValueError(f"invalid dataset attempt outcome: {outcome!r}")
-        now = datetime.now().astimezone()
+        now = completed_at if completed_at is not None else datetime.now().astimezone()
         await self._db.execute(
             "UPDATE dataset_sync_attempts "
             "SET completed_at = ?, outcome = ?, error_reason = ? WHERE id = ?",
@@ -1452,50 +1499,71 @@ class SQLiteRepository:
         rows = await cursor.fetchall()
         return [_row_to_goal(r) for r in rows]
 
-    @_transactional_write
-    async def save_race_result(self, result: RaceResult) -> RaceResult:
-        """Persist one explicit race result, idempotent by activity identity.
+    async def _require_live_race_goal(self, goal_id: int) -> None:
+        """Reject a missing, soft-deleted or non-race goal inside a transaction."""
+        cursor = await self._db.execute(
+            "SELECT deleted_at, goal_type FROM goals WHERE id = ?", (goal_id,)
+        )
+        row = await cursor.fetchone()
+        if row is None or row["deleted_at"] is not None:
+            raise NotFoundError(f"goal id={goal_id} not found")
+        if row["goal_type"] != "race":
+            raise ValueError(f"goal id={goal_id} is not a race goal")
 
-        Re-linking the same goal and recorded activity updates that row instead
-        of duplicating the recording. Marking a row primary clears any previous
-        primary result for the same goal in the same transaction. The goal is
-        never completed or otherwise mutated here.
+    async def _race_result_by_id(self, result_id: int) -> RaceResult | None:
+        cursor = await self._db.execute("SELECT * FROM race_results WHERE id = ?", (result_id,))
+        row = await cursor.fetchone()
+        return None if row is None else _row_to_race_result(row)
+
+    async def _race_result_id_by_identity(
+        self,
+        *,
+        goal_id: int,
+        activity_source: str,
+        external_activity_id: str,
+    ) -> int | None:
+        # A retracted row keeps its identity as historical evidence but must not
+        # capture a corrected re-link. Only live rows participate in identity
+        # matching, mirroring the partial unique index from v14.
+        cursor = await self._db.execute(
+            "SELECT id FROM race_results WHERE goal_id = ? "
+            "AND activity_source = ? AND external_activity_id = ? "
+            "AND invalidated_at IS NULL",
+            (goal_id, activity_source, external_activity_id),
+        )
+        row = await cursor.fetchone()
+        return None if row is None else int(row["id"])
+
+    async def _race_result_idempotent_replay(
+        self,
+        *,
+        goal_id: int,
+        idempotency_key: str,
+        request_fingerprint: str,
+    ) -> RaceResult | None:
+        """Return the row created for ``idempotency_key`` in its current state.
+
+        Replay returns the latest stored row, including any later correction or
+        retraction, instead of resurrecting the original creation snapshot or
+        inserting a duplicate. A retracted row therefore stays retracted on
+        replay; only an explicit create with a fresh key can produce a live row.
         """
-        now = datetime.now(tz=UTC)
-        existing_id: int | None = None
-        if result.id is not None:
-            cursor = await self._db.execute(
-                "SELECT id, goal_id FROM race_results WHERE id = ?",
-                (result.id,),
-            )
-            existing = await cursor.fetchone()
-            if existing is None or int(existing["goal_id"]) != result.goal_id:
-                raise NotFoundError(f"race result id={result.id} not found")
-            existing_id = int(existing["id"])
-        elif result.activity_source is not None and result.external_activity_id is not None:
-            cursor = await self._db.execute(
-                "SELECT id FROM race_results WHERE goal_id = ? "
-                "AND activity_source = ? AND external_activity_id = ?",
-                (result.goal_id, result.activity_source, result.external_activity_id),
-            )
-            row = await cursor.fetchone()
-            if row is not None:
-                existing_id = int(row["id"])
+        cursor = await self._db.execute(
+            "SELECT request_fingerprint, race_result_id FROM race_result_idempotency "
+            "WHERE idempotency_key = ?",
+            (idempotency_key,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        if str(row["request_fingerprint"]) != request_fingerprint:
+            raise ConflictError("idempotency key was already used for a different request")
+        stored = await self._race_result_by_id(int(row["race_result_id"]))
+        if stored is None or stored.goal_id != goal_id:
+            raise ConflictError("idempotency key refers to a race result that no longer exists")
+        return stored
 
-        if result.is_primary:
-            if existing_id is None:
-                await self._db.execute(
-                    "UPDATE race_results SET is_primary = 0, updated_at = ? "
-                    "WHERE goal_id = ? AND is_primary = 1",
-                    (_iso(now), result.goal_id),
-                )
-            else:
-                await self._db.execute(
-                    "UPDATE race_results SET is_primary = 0, updated_at = ? "
-                    "WHERE goal_id = ? AND is_primary = 1 AND id <> ?",
-                    (_iso(now), result.goal_id, existing_id),
-                )
-
+    async def _write_race_result_row(self, result: RaceResult, *, now: datetime) -> int:
         values = (
             result.goal_id,
             result.activity_source,
@@ -1507,39 +1575,224 @@ class SQLiteRepository:
             result.source,
             _iso(result.recorded_at),
             1 if result.is_primary else 0,
+            _iso(result.invalidated_at) if result.invalidated_at is not None else None,
+            result.invalidation_reason,
+            _iso(result.corrected_at) if result.corrected_at is not None else None,
+            result.correction_reason,
         )
-        if existing_id is None:
+        if result.id is None:
             cursor = await self._db.execute(
-                "INSERT INTO race_results (goal_id, activity_source, "
-                "external_activity_id, completion_status, elapsed_time_s, "
-                "official_result, notes, source, recorded_at, is_primary, "
-                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (*values, _iso(now), _iso(now)),
+                "INSERT INTO race_results (goal_id, activity_source, external_activity_id, "
+                "completion_status, elapsed_time_s, official_result, notes, source, "
+                "recorded_at, is_primary, invalidated_at, invalidation_reason, "
+                "corrected_at, correction_reason, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*values, _iso(result.created_at or now), _iso(result.updated_at or now)),
             )
             assert cursor.lastrowid is not None
-            result_id = int(cursor.lastrowid)
-        else:
-            await self._db.execute(
-                "UPDATE race_results SET goal_id = ?, activity_source = ?, "
-                "external_activity_id = ?, completion_status = ?, elapsed_time_s = ?, "
-                "official_result = ?, notes = ?, source = ?, recorded_at = ?, "
-                "is_primary = ?, updated_at = ? WHERE id = ?",
-                (*values, _iso(now), existing_id),
-            )
-            result_id = existing_id
+            return int(cursor.lastrowid)
+        await self._db.execute(
+            "UPDATE race_results SET goal_id = ?, activity_source = ?, "
+            "external_activity_id = ?, completion_status = ?, elapsed_time_s = ?, "
+            "official_result = ?, notes = ?, source = ?, recorded_at = ?, "
+            "is_primary = ?, invalidated_at = ?, invalidation_reason = ?, "
+            "corrected_at = ?, correction_reason = ?, updated_at = ? WHERE id = ?",
+            (*values, _iso(now), result.id),
+        )
+        return int(result.id)
 
-        cursor = await self._db.execute("SELECT * FROM race_results WHERE id = ?", (result_id,))
-        row = await cursor.fetchone()
-        assert row is not None
-        return _row_to_race_result(row)
+    async def _apply_race_result_patch_locked(
+        self,
+        *,
+        goal_id: int,
+        result_id: int | None,
+        activity_source: str | None,
+        external_activity_id: str | None,
+        apply: Callable[[RaceResult | None], RaceResult],
+        idempotency_key: str | None,
+        request_fingerprint: str | None,
+    ) -> RaceResult:
+        if (activity_source is None) != (external_activity_id is None):
+            raise ValueError("activity_source and external_activity_id must be provided together")
+        # The goal is validated against the latest committed row under the write
+        # lock, so a concurrent soft delete or type change cannot admit a link.
+        await self._require_live_race_goal(goal_id)
+        if idempotency_key is not None:
+            if result_id is not None or activity_source is not None:
+                raise ValueError("idempotency keys apply only to new reported-only race results")
+            if not request_fingerprint:
+                raise ValueError("request_fingerprint is required with an idempotency key")
+            replay = await self._race_result_idempotent_replay(
+                goal_id=goal_id,
+                idempotency_key=idempotency_key,
+                request_fingerprint=request_fingerprint,
+            )
+            if replay is not None:
+                return replay
+
+        existing: RaceResult | None = None
+        if result_id is not None:
+            existing = await self._race_result_by_id(result_id)
+            if existing is None or existing.goal_id != goal_id:
+                raise NotFoundError(f"race result id={result_id} not found for goal id={goal_id}")
+        elif activity_source is not None:
+            matched_id = await self._race_result_id_by_identity(
+                goal_id=goal_id,
+                activity_source=activity_source,
+                external_activity_id=external_activity_id or "",
+            )
+            if matched_id is not None:
+                existing = await self._race_result_by_id(matched_id)
+
+        candidate = apply(existing)
+        if not isinstance(candidate, RaceResult):
+            raise TypeError("race result patch must return a RaceResult")
+        if candidate.goal_id != goal_id:
+            raise ValueError("atomic race result update must preserve the goal id")
+        if existing is None:
+            if candidate.id is not None:
+                raise ValueError("new race result must not carry an id")
+        elif candidate.id != existing.id:
+            raise ValueError("atomic race result update must preserve the result id")
+
+        # An apply callback that reconstructs the stored row byte-for-byte is a
+        # true no-op: keep the original updated_at and correction/retraction
+        # provenance instead of recording a phantom mutation.
+        if existing is not None and candidate == existing:
+            return existing
+
+        now = datetime.now(tz=UTC)
+        if candidate.is_primary:
+            if existing is None:
+                await self._db.execute(
+                    "UPDATE race_results SET is_primary = 0, updated_at = ? "
+                    "WHERE goal_id = ? AND is_primary = 1",
+                    (_iso(now), goal_id),
+                )
+            elif not existing.is_primary:
+                await self._db.execute(
+                    "UPDATE race_results SET is_primary = 0, updated_at = ? "
+                    "WHERE goal_id = ? AND is_primary = 1 AND id <> ?",
+                    (_iso(now), goal_id, existing.id),
+                )
+
+        try:
+            saved_id = await self._write_race_result_row(candidate, now=now)
+            if existing is None and idempotency_key is not None:
+                await self._db.execute(
+                    "INSERT INTO race_result_idempotency ("
+                    "idempotency_key, request_fingerprint, race_result_id, created_at"
+                    ") VALUES (?, ?, ?, ?)",
+                    (
+                        idempotency_key,
+                        request_fingerprint or "",
+                        saved_id,
+                        _iso(now),
+                    ),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise ConflictError("race result conflicts with existing data") from exc
+        saved = await self._race_result_by_id(saved_id)
+        assert saved is not None
+        return saved
+
+    @_transactional_write
+    async def save_race_result(
+        self,
+        result: RaceResult,
+        *,
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
+    ) -> RaceResult:
+        """Persist one caller-supplied race result inside one transaction.
+
+        This remains the full-row primitive used for seeding and compatibility:
+        every supplied field is written and an omitted field is not preserved.
+        Atomic corrections and concurrent-safe linking go through
+        :meth:`apply_race_result_patch` instead. Re-linking the same goal and
+        recorded activity updates that row instead of duplicating it; marking a
+        row primary clears any previous primary for the same goal in the same
+        transaction. The goal must still exist, be undeleted and be a race goal
+        at commit time.
+
+        Full-row replacement must not resurrect a retracted row: a supplied
+        ``id`` that names an invalidated result is rejected with
+        ``ConflictError`` rather than silently clearing its retraction. Creating
+        a new result for the same activity identity is allowed and leaves the
+        tombstone intact, because identity matching ignores retracted rows.
+        """
+
+        def full_row(existing: RaceResult | None) -> RaceResult:
+            if existing is None:
+                return result
+            if existing.invalidated_at is not None:
+                raise ConflictError(
+                    f"race result id={existing.id} is retracted and cannot be overwritten"
+                )
+            return replace(result, id=existing.id)
+
+        return await self._apply_race_result_patch_locked(
+            goal_id=result.goal_id,
+            result_id=result.id,
+            activity_source=result.activity_source,
+            external_activity_id=result.external_activity_id,
+            apply=full_row,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
+        )
+
+    @_transactional_write
+    async def apply_race_result_patch(
+        self,
+        *,
+        goal_id: int,
+        result_id: int | None = None,
+        activity_source: str | None = None,
+        external_activity_id: str | None = None,
+        apply: Callable[[RaceResult | None], RaceResult],
+        idempotency_key: str | None = None,
+        request_fingerprint: str | None = None,
+    ) -> RaceResult:
+        """Merge a race-result patch into the latest committed row atomically.
+
+        The goal and any existing result are re-read after ``BEGIN IMMEDIATE``
+        acquires the write lock, so concurrent disjoint corrections cannot
+        overwrite each other, two first links to the same activity keep both
+        callers' complementary fields, and a concurrently soft-deleted or
+        retyped goal is rejected instead of receiving an invalid link. ``apply``
+        is the application-supplied merge/validation callback; it receives the
+        latest row (or ``None`` when creating) and must preserve the goal id and
+        any existing result id. Primary flags clear the previous primary for the
+        goal in the same transaction. A reported-only creation may carry an
+        idempotency key: the same key and request fingerprint returns the
+        original row, while a different fingerprint raises ``ConflictError``.
+        """
+        return await self._apply_race_result_patch_locked(
+            goal_id=goal_id,
+            result_id=result_id,
+            activity_source=activity_source,
+            external_activity_id=external_activity_id,
+            apply=apply,
+            idempotency_key=idempotency_key,
+            request_fingerprint=request_fingerprint,
+        )
 
     @_serialized_read
-    async def list_race_results(self, goal_id: int) -> list[RaceResult]:
-        """Return explicit race results for one goal in deterministic order."""
-        cursor = await self._db.execute(
-            "SELECT * FROM race_results WHERE goal_id = ? ORDER BY recorded_at, id",
-            (goal_id,),
-        )
+    async def list_race_results(
+        self, goal_id: int, *, include_invalidated: bool = False
+    ) -> list[RaceResult]:
+        """Return explicit race results for one goal in deterministic order.
+
+        Retracted results stay stored as historical evidence but are excluded
+        from consumers by default, so they cannot affect selection, benchmark
+        or preparation logic. Pass ``include_invalidated=True`` only for an
+        audit-style read.
+        """
+        query = "SELECT * FROM race_results WHERE goal_id = ?"
+        if not include_invalidated:
+            query += " AND invalidated_at IS NULL"
+        query += " ORDER BY recorded_at, id"
+        cursor = await self._db.execute(query, (goal_id,))
         rows = await cursor.fetchall()
         return [_row_to_race_result(row) for row in rows]
 
@@ -1583,6 +1836,7 @@ class SQLiteRepository:
         placeholders = ", ".join("?" for _ in goals)
         cursor = await self._db.execute(
             f"SELECT * FROM race_results WHERE goal_id IN ({placeholders}) "
+            "AND invalidated_at IS NULL "
             "ORDER BY goal_id, recorded_at, id",
             tuple(goals),
         )

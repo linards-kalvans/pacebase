@@ -174,7 +174,11 @@ async def test_empty_success_is_clean_and_distinct_from_failure(
 
     quality = await QueryService(repository=migrated_db, tz=UTC).data_quality(as_of=today)
     assert quality.operational["activities"].status == "failed"
-    assert quality.observations["activities"].freshness == "fresh"
+    # A clean fetch that completed today cannot prove today was fully observed,
+    # so coverage stops at yesterday and freshness reports the one-day gap. The
+    # empty successful run is still "clean", never "failed".
+    assert quality.observations["activities"].freshness == "delayed"
+    assert "coverage_does_not_reach_as_of" in quality.observations["activities"].warnings
 
 
 @pytest.mark.asyncio
@@ -257,6 +261,60 @@ async def test_coverage_merges_overlapping_and_adjacent_clean_windows(
 
     assert [(c.start, c.end) for c in coverage] == [
         (date(2026, 8, 1), date(2026, 8, 12)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_clean_coverage_excludes_completion_day_but_keeps_history(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """Only fully elapsed days are proven covered by a clean attempt.
+
+    A same-day clean fetch leaves the completion day partially observed, while a
+    historical request that finished later stays fully covered.
+    """
+    today = datetime.now(tz=UTC).date()
+    current = await migrated_db.start_dataset_attempt(
+        dataset="activities",
+        request_kind="scheduled",
+        requested_start=today - timedelta(days=3),
+        requested_end=today,
+    )
+    await migrated_db.finish_dataset_attempt(current.id or 0, "clean")
+    historical = await migrated_db.start_dataset_attempt(
+        dataset="activities",
+        request_kind="scheduled",
+        requested_start=today - timedelta(days=10),
+        requested_end=today - timedelta(days=5),
+    )
+    await migrated_db.finish_dataset_attempt(historical.id or 0, "clean")
+
+    coverage = await migrated_db.list_clean_coverage("activities", timezone=UTC)
+
+    assert [(item.start, item.end) for item in coverage] == [
+        (today - timedelta(days=10), today - timedelta(days=5)),
+        (today - timedelta(days=3), today - timedelta(days=1)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_clean_coverage_never_extends_past_completion(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """A future requested end is capped at the day before completion."""
+    today = datetime.now(tz=UTC).date()
+    attempt = await migrated_db.start_dataset_attempt(
+        dataset="activities",
+        request_kind="scheduled",
+        requested_start=today - timedelta(days=2),
+        requested_end=today + timedelta(days=5),
+    )
+    await migrated_db.finish_dataset_attempt(attempt.id or 0, "clean")
+
+    coverage = await migrated_db.list_clean_coverage("activities", timezone=UTC)
+
+    assert [(item.start, item.end) for item in coverage] == [
+        (today - timedelta(days=2), today - timedelta(days=1))
     ]
 
 
@@ -589,6 +647,27 @@ async def test_repository_raw_payloads_remain_append_only(
     await migrated_db.finish_dataset_attempt(attempt.id or 0, "clean")
 
     assert await migrated_db.raw_payload_count("activity", "a1") == 1
+
+
+def test_fully_observed_day_end_excludes_in_day_completion() -> None:
+    """A fetch completed during a past day cannot prove that whole day.
+
+    The rule is date-relative, not wall-clock-relative, so a historical
+    assessment day whose only sync finished earlier that day is still partial
+    while a later sync fully covers it.
+    """
+    from pacebase.adapters.sqlite.repositories import _fully_observed_day_end
+
+    assert _fully_observed_day_end(
+        date(2026, 1, 5), datetime(2026, 1, 5, 8, 0, tzinfo=UTC), UTC
+    ) == date(2026, 1, 4)
+    assert _fully_observed_day_end(
+        date(2026, 1, 5), datetime(2026, 1, 6, 0, 30, tzinfo=UTC), UTC
+    ) == date(2026, 1, 5)
+    # A requested end after the completion day is capped, never invented.
+    assert _fully_observed_day_end(
+        date(2026, 1, 10), datetime(2026, 1, 5, 8, 0, tzinfo=UTC), UTC
+    ) == date(2026, 1, 4)
 
 
 def test_sync_date_window_is_inclusive() -> None:

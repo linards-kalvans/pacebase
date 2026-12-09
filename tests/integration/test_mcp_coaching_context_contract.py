@@ -857,7 +857,13 @@ async def _clean_dataset_attempt(
         requested_start=start,
         requested_end=end,
     )
-    await repository.finish_dataset_attempt(attempt.id or 0, "clean")
+    # Complete after the requested end so a virtual (possibly future) date is
+    # still coherently fully observed. Completion timestamps drive coverage now.
+    await repository.finish_dataset_attempt(
+        attempt.id or 0,
+        "clean",
+        completed_at=datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=UTC),
+    )
 
 
 @pytest.mark.asyncio

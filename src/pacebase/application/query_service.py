@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any, Protocol
 
 from pacebase.analytics.history import (
@@ -87,7 +87,9 @@ class _Reader(Protocol):
         self, dataset: str, *, request_kind: str | None = None
     ) -> DatasetSyncAttempt | None: ...
 
-    async def list_clean_coverage(self, dataset: str) -> Sequence[DatasetCoverage]: ...
+    async def list_clean_coverage(
+        self, dataset: str, *, timezone: tzinfo | None = None
+    ) -> Sequence[DatasetCoverage]: ...
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -335,7 +337,7 @@ class QueryService:
             raise ValueError(f"date range must be at most {MAX_DAYS} days")
 
     async def _activity_coverage(self) -> Sequence[DatasetCoverage]:
-        return await self._repository.list_clean_coverage("activities")
+        return await self._repository.list_clean_coverage("activities", timezone=self._tz)
 
     async def period_training_summary(
         self, *, start: date, end: date, tz: Any = None
@@ -581,7 +583,7 @@ class QueryService:
         last_scheduled_clean = await self._repository.latest_clean_dataset_attempt(
             dataset, request_kind="scheduled"
         )
-        coverage = list(await self._repository.list_clean_coverage(dataset))
+        coverage = list(await self._repository.list_clean_coverage(dataset, timezone=self._tz))
         if last_attempt is None:
             status = "unknown"
         else:

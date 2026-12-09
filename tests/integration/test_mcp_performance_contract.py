@@ -52,6 +52,8 @@ PERFORMANCE_TOOLS = {
     "get_race_course_analysis",
     "get_race_preparation_evidence",
     "link_race_result",
+    "correct_race_result",
+    "retract_race_result",
     "get_race_retrospective",
     "get_progress_report",
 }
@@ -140,15 +142,27 @@ async def _seed_page(
     )
 
 
-async def _cover(repository: SQLiteRepository, start: date, end: date) -> None:
-    """Record one clean completed activity request covering an inclusive range."""
+async def _cover(
+    repository: SQLiteRepository,
+    start: date,
+    end: date,
+    *,
+    completed_at: datetime | None = None,
+) -> None:
+    """Record one clean completed activity request covering an inclusive range.
+
+    The completion instant is explicit so coverage does not depend on the real
+    wall clock. The default completes after ``end``, proving it fully observed.
+    """
     attempt = await repository.start_dataset_attempt(
         dataset="activities",
         request_kind="scheduled",
         requested_start=start,
         requested_end=end,
     )
-    await repository.finish_dataset_attempt(attempt.id or 0, "clean")
+    if completed_at is None:
+        completed_at = datetime(end.year, end.month, end.day, 12, 0, tzinfo=UTC) + timedelta(days=1)
+    await repository.finish_dataset_attempt(attempt.id or 0, "clean", completed_at=completed_at)
 
 
 async def _seed_hr_zones(repository: SQLiteRepository) -> None:
@@ -253,7 +267,7 @@ def _constant_stream(
 
 @pytest.mark.asyncio
 async def test_performance_tools_are_optional_and_additive(migrated_db: SQLiteRepository) -> None:
-    """A performance service adds exactly nine tools; the base server is unchanged."""
+    """A performance service adds only its own tools; the base server is unchanged."""
     base = create_server(QueryService(repository=migrated_db, tz=UTC_ZONE))
     base_names = {tool.name for tool in await base.list_tools()}
     assert PERFORMANCE_TOOLS.isdisjoint(base_names)
@@ -1121,6 +1135,7 @@ def _dated_race_goal(
     distance_m: float = 10_000.0,
     ascent_m: float = 100.0,
     terrain: str = "road",
+    category: str | None = "running",
     status: str = "active",
 ) -> Goal:
     return Goal(
@@ -1132,6 +1147,7 @@ def _dated_race_goal(
         status=status,
         priority="A",
         terrain=terrain,
+        category=category,
     )
 
 
@@ -3412,6 +3428,76 @@ async def test_intensity_distribution_bounds_stream_reads(
 
 
 @pytest.mark.asyncio
+async def test_intensity_calendar_week_buckets_clip_to_observed_bounds(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """Calendar-week groups never advertise days outside the observed range."""
+    fixed_today = date(2026, 2, 11)  # Wednesday
+    await _seed_hr_zones(migrated_db)
+    early = datetime(2026, 2, 4, 8, 0, tzinfo=UTC)  # prior week
+    current = datetime(2026, 2, 11, 8, 0, tzinfo=UTC)  # week containing today
+    await _seed_page(
+        migrated_db,
+        [
+            _activity(external_id="clip-week-early", start_time=early, duration=60, distance=200),
+            _activity(
+                external_id="clip-week-current", start_time=current, duration=60, distance=200
+            ),
+        ],
+        {
+            "clip-week-early": _constant_stream(early, value=120.0, sample_type="hr"),
+            "clip-week-current": _constant_stream(current, value=150.0, sample_type="hr"),
+        },
+    )
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, fixed_today),
+        "get_intensity_distribution",
+        start="2026-02-04",
+        end="2026-02-28",
+        sport="running",
+        group_by="calendar_week",
+    )
+
+    assert payload["observed_end"] == fixed_today.isoformat()
+    groups = {group["start_date"]: group for group in payload["groups"]}
+    # The first partial week is clipped to the requested start, not Monday Feb 2.
+    assert groups["2026-02-04"]["end_date"] == "2026-02-08"
+    # The week containing today is clipped to the observed end, not Sunday Feb 15.
+    assert groups["2026-02-09"]["end_date"] == fixed_today.isoformat()
+    assert all(group["end_date"] <= payload["observed_end"] for group in payload["groups"])
+
+
+@pytest.mark.asyncio
+async def test_intensity_calendar_month_buckets_clip_to_observed_bounds(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """Calendar-month groups never advertise days outside the observed range."""
+    fixed_today = date(2026, 2, 11)
+    await _seed_hr_zones(migrated_db)
+    run_start = datetime(2026, 2, 5, 8, 0, tzinfo=UTC)
+    await _seed_page(
+        migrated_db,
+        [_activity(external_id="clip-month-run", start_time=run_start, duration=60, distance=200)],
+        {"clip-month-run": _constant_stream(run_start, value=120.0, sample_type="hr")},
+    )
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, fixed_today),
+        "get_intensity_distribution",
+        start="2026-02-04",
+        end="2026-03-31",
+        sport="running",
+        group_by="calendar_month",
+    )
+
+    assert len(payload["groups"]) == 1
+    group = payload["groups"][0]
+    assert group["start_date"] == "2026-02-04"
+    assert group["end_date"] == fixed_today.isoformat()
+
+
+@pytest.mark.asyncio
 async def test_intensity_non_running_activities_do_not_consume_stream_budget(
     migrated_db: SQLiteRepository,
     monkeypatch: pytest.MonkeyPatch,
@@ -3483,7 +3569,7 @@ async def test_fitness_trends_budget_sampling_retains_unknown_population(
     await _seed_trend_activities(migrated_db, pace_by_date={**earlier, **later}, with_streams=True)
 
     payload = await _invoke(
-        _make_server(migrated_db),
+        _make_server_with_clock(migrated_db, date(2026, 3, 1)),
         "get_fitness_trends",
         start=TREND_START.isoformat(),
         end=TREND_END.isoformat(),
@@ -3495,7 +3581,9 @@ async def test_fitness_trends_budget_sampling_retains_unknown_population(
     assert payload["steady_evidence_sampling_fraction"] == pytest.approx(6 / 7)
     assert "steady_evidence_sampled_subset" in payload["steady_evidence_warnings"]
     # The sampled-out row stays in the population as unknown evidence. The
-    # cohort cannot claim sufficient evidence from the sampled subset.
+    # full mixed cohort cannot claim sufficient evidence, but the separately
+    # qualified verified-steady subset still can when each window keeps the
+    # minimum number of evaluated steady runs.
     cohort = payload["cohorts"][0]
     assert cohort["earlier"]["sample_size"] == 4
     assert cohort["earlier"]["steady_verified_sample_count"] == 3
@@ -3503,7 +3591,395 @@ async def test_fitness_trends_budget_sampling_retains_unknown_population(
     assert cohort["later"]["sample_size"] == 3
     assert cohort["sufficient_evidence"] is False
     assert cohort["direction"] is None
+    subset = cohort["verified_steady_subset"]
+    assert subset["sufficient_evidence"] is True
+    assert subset["direction"] == "faster"
+    assert subset["earlier"]["sample_size"] == 3
+    assert subset["later"]["sample_size"] == 3
+    assert subset["population_earlier"]["steady_unknown_sample_count"] == 1
     assert payload["sufficient_evidence"] is False
+
+
+@pytest.mark.asyncio
+async def test_fitness_trends_budget_sampled_subset_is_disclosed_and_bounded(
+    migrated_db: SQLiteRepository,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Budget sampling limits the steady subset without hiding the population."""
+    monkeypatch.setattr(performance_service_module, "STEADY_EVIDENCE_MAX_READS_PER_WINDOW", 2)
+    earlier = {date(2026, 1, day): 330.0 for day in (5, 10, 15, 20)}
+    later = {date(2026, 2, day): 320.0 for day in (5, 10, 15, 20)}
+    await _seed_trend_activities(migrated_db, pace_by_date={**earlier, **later}, with_streams=True)
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, date(2026, 3, 1)),
+        "get_fitness_trends",
+        start=TREND_START.isoformat(),
+        end=TREND_END.isoformat(),
+    )
+
+    cohort = payload["cohorts"][0]
+    subset = cohort["verified_steady_subset"]
+    assert cohort["earlier"]["sample_size"] == 4
+    assert cohort["earlier"]["steady_unknown_sample_count"] == 2
+    assert subset["earlier"]["sample_size"] == 2
+    assert subset["later"]["sample_size"] == 2
+    # Two evaluated steady runs per window cannot meet the minimum sample.
+    assert subset["sufficient_evidence"] is False
+    assert subset["direction"] is None
+    assert "insufficient_earlier_samples" in subset["insufficient_reasons"]
+    assert "insufficient_later_samples" in subset["insufficient_reasons"]
+    assert subset["population_earlier"]["steady_unknown_sample_count"] == 2
+    assert "steady_evidence_sampled_subset" in payload["steady_evidence_warnings"]
+
+
+# ---------------------------------------------------------------------------
+# Athlete-local observed range for standalone reads
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_intensity_distribution_excludes_future_activity_and_reports_bounds(
+    migrated_db: SQLiteRepository,
+) -> None:
+    fixed_today = date(2026, 2, 10)
+    await _seed_page(
+        migrated_db,
+        [
+            _activity(
+                external_id="observed-run",
+                start_time=datetime(2026, 2, 5, 8, 0, tzinfo=UTC),
+                duration=1800,
+                distance=6000.0,
+            ),
+            _activity(
+                external_id="future-run",
+                start_time=datetime(2026, 2, 20, 8, 0, tzinfo=UTC),
+                duration=1800,
+                distance=90_000.0,
+            ),
+        ],
+    )
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, fixed_today),
+        "get_intensity_distribution",
+        start="2026-02-01",
+        end="2026-02-28",
+        group_by="none",
+    )
+
+    assert payload["start"] == "2026-02-01"
+    assert payload["end"] == "2026-02-28"
+    assert payload["observed_start"] == "2026-02-01"
+    assert payload["observed_end"] == fixed_today.isoformat()
+    assert payload["activity_count"] == 1
+    assert payload["future_activity_excluded_count"] == 1
+    assert "future_dated_evidence_excluded" in payload["warnings"]
+    group = payload["groups"][0]
+    assert group["start_date"] == "2026-02-01"
+    assert group["end_date"] == fixed_today.isoformat()
+
+
+@pytest.mark.asyncio
+async def test_intensity_distribution_wholly_future_range_is_safe(
+    migrated_db: SQLiteRepository,
+) -> None:
+    fixed_today = date(2026, 2, 10)
+    await _seed_page(
+        migrated_db,
+        [
+            _activity(
+                external_id="still-future-run",
+                start_time=datetime(2026, 3, 5, 8, 0, tzinfo=UTC),
+                distance=6000.0,
+            )
+        ],
+    )
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, fixed_today),
+        "get_intensity_distribution",
+        start="2026-03-01",
+        end="2026-03-31",
+    )
+
+    assert payload["start"] == "2026-03-01"
+    assert payload["end"] == "2026-03-31"
+    assert payload["observed_start"] is None
+    assert payload["observed_end"] is None
+    assert payload["activity_count"] == 0
+    assert payload["groups"] == []
+    assert payload["future_activity_excluded_count"] == 1
+    assert "requested_range_not_yet_observed" in payload["warnings"]
+    assert "future_dated_evidence_excluded" in payload["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_fitness_trends_clip_future_days_and_split_observed_range(
+    migrated_db: SQLiteRepository,
+) -> None:
+    fixed_today = date(2026, 2, 14)
+    earlier = {date(2026, 1, 2): 330.0, date(2026, 1, 3): 330.0, date(2026, 1, 4): 330.0}
+    later = {
+        date(2026, 2, 10): 320.0,
+        date(2026, 2, 11): 320.0,
+        date(2026, 2, 12): 320.0,
+    }
+    future = {date(2026, 2, 25): 250.0}
+    await _seed_trend_activities(
+        migrated_db,
+        pace_by_date={**earlier, **later, **future},
+        with_streams=True,
+    )
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, fixed_today),
+        "get_fitness_trends",
+        start=TREND_START.isoformat(),
+        end=TREND_END.isoformat(),
+    )
+
+    assert payload["start"] == TREND_START.isoformat()
+    assert payload["end"] == TREND_END.isoformat()
+    assert payload["observed_start"] == TREND_START.isoformat()
+    assert payload["observed_end"] == fixed_today.isoformat()
+    # The split is the midpoint of the observed interval, not the requested one.
+    assert payload["comparison_split_date"] == "2026-01-23"
+    assert payload["future_activity_excluded_count"] == 1
+    assert "future_dated_evidence_excluded" in payload["warnings"]
+    cohort = payload["cohorts"][0]
+    assert cohort["earlier"]["sample_size"] == 3
+    assert cohort["later"]["sample_size"] == 3
+    assert cohort["direction"] == "faster"
+    assert payload["steady_evidence_attempted_read_count"] == 6
+
+
+@pytest.mark.asyncio
+async def test_fitness_trends_wholly_future_range_is_safe(
+    migrated_db: SQLiteRepository,
+) -> None:
+    fixed_today = date(2026, 2, 14)
+    await _seed_trend_activities(
+        migrated_db,
+        pace_by_date={date(2026, 3, 5): 320.0},
+        with_streams=True,
+    )
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, fixed_today),
+        "get_fitness_trends",
+        start="2026-03-01",
+        end="2026-03-31",
+    )
+
+    assert payload["observed_start"] is None
+    assert payload["observed_end"] is None
+    assert payload["comparison_split_date"] is None
+    assert payload["cohorts"] == []
+    assert payload["future_activity_excluded_count"] == 1
+    assert "no_qualifying_cohorts" in payload["insufficient_reasons"]
+    assert "requested_range_not_yet_observed" in payload["warnings"]
+
+
+@pytest.mark.asyncio
+async def test_personal_bests_exclude_future_activity_and_race_result(
+    migrated_db: SQLiteRepository,
+) -> None:
+    fixed_today = date(2026, 5, 1)
+    past_goal = await migrated_db.save_goal(
+        Goal(
+            event="Past 5k",
+            goal_type="race",
+            target_date=date(2026, 4, 15),
+            distance_m=5000.0,
+            official_distance_m=5000.0,
+            distance_source="official",
+            status="active",
+            category="running",
+        )
+    )
+    assert past_goal.id is not None
+    await migrated_db.save_race_result(
+        RaceResult(
+            goal_id=past_goal.id,
+            completion_status="finished",
+            elapsed_time_s=1300,
+            source="official_results",
+            recorded_at=datetime(2026, 4, 16, 9, 0, tzinfo=UTC),
+        )
+    )
+    future_goal = await migrated_db.save_goal(
+        Goal(
+            event="Future 5k",
+            goal_type="race",
+            target_date=date(2026, 6, 15),
+            distance_m=5000.0,
+            official_distance_m=5000.0,
+            distance_source="official",
+            status="active",
+            category="running",
+        )
+    )
+    assert future_goal.id is not None
+    await migrated_db.save_race_result(
+        RaceResult(
+            goal_id=future_goal.id,
+            completion_status="finished",
+            elapsed_time_s=1100,
+            source="official_results",
+            recorded_at=datetime(2026, 5, 2, 9, 0, tzinfo=UTC),
+        )
+    )
+    await migrated_db.save_race_result(
+        RaceResult(
+            goal_id=future_goal.id,
+            completion_status="dnf",
+            source="manual",
+            recorded_at=datetime(2026, 5, 3, 9, 0, tzinfo=UTC),
+        )
+    )
+    await _seed_page(
+        migrated_db,
+        [
+            _activity(
+                external_id="past-10k",
+                start_time=datetime(2026, 4, 1, 8, 0, tzinfo=UTC),
+                duration=3000,
+                distance=10000.0,
+                average_speed=1000.0 / 300.0,
+            ),
+            _activity(
+                external_id="future-10k",
+                start_time=datetime(2026, 6, 1, 8, 0, tzinfo=UTC),
+                duration=2500,
+                distance=10000.0,
+                average_speed=1000.0 / 250.0,
+            ),
+        ],
+    )
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, fixed_today),
+        "get_personal_bests",
+        start="2026-01-01",
+        end="2026-12-31",
+    )
+
+    assert payload["start"] == "2026-01-01"
+    assert payload["end"] == "2026-12-31"
+    assert payload["observed_start"] == "2026-01-01"
+    assert payload["observed_end"] == fixed_today.isoformat()
+    assert payload["future_activity_excluded_count"] == 1
+    # Counts result rows, not distinct goals: the future goal has two rows.
+    assert payload["future_result_excluded_count"] == 2
+    assert "future_dated_evidence_excluded" in payload["warnings"]
+    assert [entry["external_id"] for entry in payload["benchmarks"]] == ["past-10k"]
+    assert payload["benchmarks"][0]["pace_s_per_km"] == pytest.approx(300.0)
+    assert [entry["goal_id"] for entry in payload["official_benchmarks"]] == [past_goal.id]
+
+
+@pytest.mark.asyncio
+async def test_personal_bests_include_activity_at_athlete_local_today(
+    migrated_db: SQLiteRepository,
+) -> None:
+    fixed_today = date(2026, 5, 1)
+    await _seed_page(
+        migrated_db,
+        [
+            _activity(
+                external_id="today-boundary-10k",
+                start_time=datetime(2026, 5, 1, 0, 0, tzinfo=UTC),
+                duration=3000,
+                distance=10000.0,
+                average_speed=1000.0 / 300.0,
+            )
+        ],
+    )
+
+    payload = await _invoke(
+        _make_server_with_clock(migrated_db, fixed_today),
+        "get_personal_bests",
+        start="2026-01-01",
+        end="2026-12-31",
+    )
+
+    assert [entry["external_id"] for entry in payload["benchmarks"]] == ["today-boundary-10k"]
+    assert payload["future_activity_excluded_count"] == 0
+    assert payload["warnings"] == []
+
+
+@pytest.mark.asyncio
+async def test_standalone_observed_windows_match_progress_report(
+    migrated_db: SQLiteRepository,
+) -> None:
+    fixed_today = date(2026, 2, 10)
+    await _seed_hr_zones(migrated_db)
+    start_time = datetime(2026, 2, 3, 8, 0, tzinfo=UTC)
+    await _seed_page(
+        migrated_db,
+        [
+            _activity(
+                external_id="report-window-run",
+                start_time=start_time,
+                duration=1800,
+                distance=6000.0,
+                average_speed=1000.0 / 300.0,
+            )
+        ],
+        {"report-window-run": _steady_streams(start_time)},
+    )
+    # A future result must not lift the report's benchmark window.
+    goal = await migrated_db.save_goal(
+        Goal(
+            event="Later 10k",
+            goal_type="race",
+            target_date=date(2026, 3, 20),
+            distance_m=10000.0,
+            official_distance_m=10000.0,
+            distance_source="official",
+            status="active",
+            category="running",
+        )
+    )
+    assert goal.id is not None
+    await migrated_db.save_race_result(
+        RaceResult(
+            goal_id=goal.id,
+            completion_status="finished",
+            elapsed_time_s=2400,
+            source="official_results",
+            recorded_at=datetime(2026, 2, 1, 9, 0, tzinfo=UTC),
+        )
+    )
+    server = _make_server_with_clock(migrated_db, fixed_today)
+    report = await _invoke(
+        server,
+        "get_progress_report",
+        start="2026-02-01",
+        end="2026-02-28",
+    )
+    intensity = await _invoke(
+        server,
+        "get_intensity_distribution",
+        start="2026-02-01",
+        end=report["current"]["observed_end"],
+        group_by="none",
+    )
+    bests = await _invoke(
+        server,
+        "get_personal_bests",
+        start="2026-02-01",
+        end=report["current"]["observed_end"],
+    )
+
+    assert report["current"]["observed_end"] == fixed_today.isoformat()
+    assert intensity["observed_end"] == report["current"]["observed_end"]
+    assert bests["observed_end"] == report["current"]["observed_end"]
+    assert intensity["activity_count"] == report["intensity"]["payload"]["activity_count"]
+    report_bests = report["benchmarks"]["payload"]["current"]["personal_bests"]
+    assert bests["benchmarks"] == report_bests["benchmarks"]
+    assert bests["official_benchmarks"] == report_bests["official_benchmarks"]
 
 
 def test_fitness_trend_candidate_rejects_nonfinite_metrics() -> None:
@@ -3665,3 +4141,175 @@ async def test_intensity_suppresses_coverage_only_in_sampled_out_buckets(
         assert "stream_read_budget_excluded" in distribution["missing_data"]
         assert "no_stream" not in distribution["missing_data"]
         assert distribution["unobserved_seconds"] == pytest.approx(60.0)
+
+
+# ---------------------------------------------------------------------------
+# Race-result correction, retraction and retry (Phase 3 F1/F4 corrective pass)
+# ---------------------------------------------------------------------------
+
+
+def _running_race_goal(target_date: date) -> Goal:
+    return Goal(
+        event="Correction race",
+        goal_type="race",
+        target_date=target_date,
+        distance_m=10_000.0,
+        official_distance_m=10_000.0,
+        distance_source="official",
+        status="active",
+        category="running",
+        terrain="road",
+    )
+
+
+@pytest.mark.asyncio
+async def test_correct_race_result_tool_attaches_late_activity_and_clears_values(
+    migrated_db: SQLiteRepository,
+) -> None:
+    goal = await migrated_db.save_goal(_running_race_goal(date(2026, 11, 1)))
+    assert goal.id is not None
+    activity = _activity(
+        external_id="late-race-import",
+        start_time=datetime(2026, 11, 1, 9, 0, tzinfo=UTC),
+        distance=10_050.0,
+        duration=3_000,
+    )
+    await _seed_page(migrated_db, [activity])
+    stored = await migrated_db.get_activity_by_source("intervals", "late-race-import")
+    assert stored is not None and stored.id is not None
+    server = _make_server(migrated_db)
+
+    reported = await _invoke(
+        server,
+        "link_race_result",
+        goal_id=goal.id,
+        completion_status="finished",
+        elapsed_time_s=3_100,
+        official_result="mistaken label",
+        notes="entered before sync",
+    )
+    corrected = await _invoke(
+        server,
+        "correct_race_result",
+        goal_id=goal.id,
+        result_id=reported["id"],
+        patch={"activity_id": stored.id, "elapsed_time_s": None, "official_result": None},
+        reason="official time was wrong; activity imported later",
+    )
+
+    assert corrected["id"] == reported["id"]
+    assert corrected["activity_source"] == "intervals"
+    assert corrected["external_activity_id"] == "late-race-import"
+    assert corrected["elapsed_time_s"] is None
+    assert corrected["official_result"] is None
+    assert corrected["notes"] == "entered before sync"
+    assert corrected["correction_reason"] == "official time was wrong; activity imported later"
+    assert corrected["corrected_at"] is not None
+    assert "invalidated_at" in corrected and corrected["invalidated_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_retract_race_result_tool_excludes_benchmark_and_keeps_history(
+    migrated_db: SQLiteRepository,
+) -> None:
+    goal = await migrated_db.save_goal(_running_race_goal(date(2026, 11, 1)))
+    assert goal.id is not None
+    server = _make_server(migrated_db)
+
+    mistaken = await _invoke(
+        server,
+        "link_race_result",
+        goal_id=goal.id,
+        completion_status="finished",
+        elapsed_time_s=2_400,
+        source="manual",
+        is_primary=True,
+    )
+    valid = await _invoke(
+        server,
+        "link_race_result",
+        goal_id=goal.id,
+        completion_status="finished",
+        elapsed_time_s=3_000,
+        source="manual",
+    )
+
+    retracted = await _invoke(
+        server,
+        "retract_race_result",
+        goal_id=goal.id,
+        result_id=mistaken["id"],
+        reason="duplicate entry with the wrong time",
+    )
+    assert retracted["invalidated_at"] is not None
+    assert retracted["invalidation_reason"] == "duplicate entry with the wrong time"
+    assert retracted["is_primary"] is False
+
+    bests = await _invoke(server, "get_personal_bests", start="2026-01-01", end="2026-12-31")
+    assert [entry["elapsed_time_s"] for entry in bests["official_benchmarks"]] == [3_000]
+
+    retrospective = await _invoke(server, "get_race_retrospective", goal_id=goal.id)
+    assert retrospective["selected_result"]["id"] == valid["id"]
+    assert len(retrospective["results"]) == 2
+    invalidated = [row for row in retrospective["results"] if row["invalidated_at"] is not None]
+    assert [row["id"] for row in invalidated] == [mistaken["id"]]
+    assert any("retracted results" in limitation for limitation in retrospective["limitations"])
+
+
+@pytest.mark.asyncio
+async def test_link_race_result_tool_idempotency_key_replays_and_rejects_conflict(
+    migrated_db: SQLiteRepository,
+) -> None:
+    goal = await migrated_db.save_goal(_running_race_goal(date(2026, 11, 1)))
+    assert goal.id is not None
+    server = _make_server(migrated_db)
+    payload = {
+        "goal_id": goal.id,
+        "completion_status": "finished",
+        "elapsed_time_s": 3_000,
+        "idempotency_key": "mcp-reported-retry",
+    }
+
+    first = await _invoke(server, "link_race_result", **payload)
+    second = await _invoke(server, "link_race_result", **payload)
+    assert first["id"] == second["id"]
+    assert len(await migrated_db.list_race_results(goal.id)) == 1
+
+    with pytest.raises(RuntimeError, match="idempotency key"):
+        await _invoke(
+            server,
+            "link_race_result",
+            goal_id=goal.id,
+            completion_status="finished",
+            elapsed_time_s=3_100,
+            idempotency_key="mcp-reported-retry",
+        )
+
+
+@pytest.mark.asyncio
+async def test_correct_race_result_tool_rejects_reserved_identity_keys(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """The MCP boundary must not accept the raw activity identity pair."""
+    goal = await migrated_db.save_goal(_running_race_goal(date(2026, 11, 1)))
+    assert goal.id is not None
+    server = _make_server(migrated_db)
+    reported = await _invoke(
+        server,
+        "link_race_result",
+        goal_id=goal.id,
+        completion_status="finished",
+        elapsed_time_s=3_000,
+    )
+
+    with pytest.raises(RuntimeError, match="reserved"):
+        await _invoke(
+            server,
+            "correct_race_result",
+            goal_id=goal.id,
+            result_id=reported["id"],
+            patch={"activity_source": "intervals", "external_activity_id": "not-imported"},
+        )
+
+    retrospective = await _invoke(server, "get_race_retrospective", goal_id=goal.id)
+    assert retrospective["results"][0]["activity_source"] is None
