@@ -8,7 +8,13 @@ from pathlib import Path
 
 import aiosqlite
 
-from pacebase.domain.errors import SchemaVersionError
+from pacebase.adapters.sqlite import (
+    activity_feedback_schema,
+    plan_revisions_schema,
+    race_results_schema,
+    subjective_feelings_schema,
+)
+from pacebase.domain.errors import SchemaRepairError, SchemaVersionError
 
 
 @asynccontextmanager
@@ -31,9 +37,18 @@ async def open_database(path: Path) -> AsyncIterator[aiosqlite.Connection]:
         await db.close()
 
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
+
+# Migrations that write identity-bearing tables validate them inside the same
+# transaction, before the version bump commits. A recognized safe drift is
+# repaired there too, so the version and shape commit together; ambiguity rolls
+# back the whole step instead of leaving a version that advertises a shape it
+# does not have.
+_POST_MIGRATION_VALIDATORS: dict[int, Migration] = {
+    14: subjective_feelings_schema.ensure_subjective_feelings_shape,
+}
 
 
 async def _read_user_version(db: aiosqlite.Connection) -> int:
@@ -53,6 +68,64 @@ async def _begin_immediate(db: aiosqlite.Connection) -> None:
     """
     try:
         await db.execute("BEGIN IMMEDIATE")
+    except BaseException:
+        await db.rollback()
+        raise
+
+
+async def _ensure_schema_shapes(db: aiosqlite.Connection) -> None:
+    """Validate required current-version shapes and narrowly repair known drift.
+
+    The unlocked validation keeps the normal current-version fast path free of
+    write-lock contention. If it fails, the write lock is taken and both the
+    version and every shape are rechecked, so a concurrent starter that already
+    repaired the database is observed instead of replayed. Safe repairs and
+    validation share one transaction; any failure rolls every DDL statement back.
+    """
+    checks = (
+        (
+            activity_feedback_schema.validate_activity_feedback_shape,
+            activity_feedback_schema.repair_activity_feedback_shape,
+        ),
+        (
+            plan_revisions_schema.validate_plan_revisions_shape,
+            plan_revisions_schema.repair_plan_revisions_shape,
+        ),
+        (
+            race_results_schema.validate_race_results_activity_index,
+            race_results_schema.repair_race_results_activity_index,
+        ),
+        (
+            subjective_feelings_schema.validate_subjective_feelings_shape,
+            subjective_feelings_schema.repair_subjective_feelings_shape,
+        ),
+    )
+    try:
+        for validate, _ in checks:
+            await validate(db)
+        return
+    except SchemaRepairError:
+        pass
+
+    await _begin_immediate(db)
+    try:
+        current = await _read_user_version(db)
+        if current > SCHEMA_VERSION:
+            raise SchemaVersionError(
+                f"database schema version {current} is newer than supported "
+                f"version {SCHEMA_VERSION}; upgrade pacebase before opening it"
+            )
+        if current != SCHEMA_VERSION:
+            raise SchemaRepairError(
+                f"database schema version changed to {current} while validating "
+                f"required shapes at version {SCHEMA_VERSION}"
+            )
+        for validate, repair in checks:
+            try:
+                await validate(db)
+            except SchemaRepairError:
+                await repair(db)
+        await db.commit()
     except BaseException:
         await db.rollback()
         raise
@@ -86,6 +159,7 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
     from pacebase.adapters.sqlite.schema_v11 import apply_v11_schema
     from pacebase.adapters.sqlite.schema_v12 import apply_v12_schema
     from pacebase.adapters.sqlite.schema_v13 import apply_v13_schema
+    from pacebase.adapters.sqlite.schema_v14 import apply_v14_schema
 
     migrations: tuple[tuple[int, Migration], ...] = (
         (1, apply_initial_schema),
@@ -101,6 +175,7 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
         (11, apply_v11_schema),
         (12, apply_v12_schema),
         (13, apply_v13_schema),
+        (14, apply_v14_schema),
     )
     if migrations[-1][0] != SCHEMA_VERSION:
         raise RuntimeError(
@@ -119,6 +194,7 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
             f"version {SCHEMA_VERSION}; upgrade pacebase before opening it"
         )
     if current == SCHEMA_VERSION:
+        await _ensure_schema_shapes(db)
         return
     for version, apply in migrations:
         await _begin_immediate(db)
@@ -131,8 +207,13 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
                 )
             if current < version:
                 await apply(db)
+                validator = _POST_MIGRATION_VALIDATORS.get(version)
+                if validator is not None:
+                    await validator(db)
                 await db.execute(f"PRAGMA user_version = {version}")
             await db.commit()
         except BaseException:
             await db.rollback()
             raise
+
+    await _ensure_schema_shapes(db)
