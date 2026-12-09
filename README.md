@@ -10,12 +10,12 @@ Pacebase pulls training and wellness data from Intervals.icu, persists
 immutable raw payloads with provenance, normalizes them into indexed
 SQLite tables, computes deterministic recovery and volume analytics at
 read time, and serves fitness-domain reads and local state writes over
-FastMCP stdio. The normal CLI runtime registers 78 tools: 15 always-available
+FastMCP stdio. The normal CLI runtime registers 80 tools: 15 always-available
 reads, 43 tools gated by the planning service, 4 activity feedback tools, and
 4 deterministic workout matching and explicit link tools, plus one each for
-adherence, coaching context, and versioned session-load projection, and nine
-Phase 3 performance, race-preparation, result-linkage, retrospective and
-progress-report tools.
+adherence, coaching context, and versioned session-load projection, and eleven
+Phase 3 performance, race-preparation, result-linkage, result-correction and
+retraction, retrospective and progress-report tools.
 
 ## Install
 
@@ -121,17 +121,18 @@ listener is started. The factory accepts optional `planning_service`,
 `plan_adherence_service`, `coaching_context_service`,
 `session_load_service`, and `performance_service` arguments — when omitted the
 server exposes only the fifteen read tools below; the CLI runtime supplies all
-seven, for 78 tools in total. The planning
+seven, for 80 tools in total. The planning
 service gates the planning, typed-goal, athlete-state, partial-feedback,
 lifecycle, and revision tools (forty-three). The activity feedback service adds the
 four local feedback tools described below; the matching service adds
 deterministic match suggestions and explicit activity-link tools.
 The remaining services register one read tool each:
 `get_plan_adherence`, `get_coaching_context`, and `assess_session_load_v2`.
-The performance service adds nine Phase 3 analytics tools:
+The performance service adds eleven Phase 3 analytics and result tools:
 `get_activity_analysis`, `get_intensity_distribution`, `get_fitness_trends`,
 `get_personal_bests`, `get_race_course_analysis`,
 `get_race_preparation_evidence`, `link_race_result`,
+`correct_race_result`, `retract_race_result`,
 `get_race_retrospective`, and `get_progress_report`.
 See the [Phase 2 contracts](docs/coaching-v2-phase-2-contracts.md) for plan
 lifecycle, revisions, matching and feedback, the
@@ -139,8 +140,8 @@ lifecycle, revisions, matching and feedback, the
 adherence and session-load projections, and the
 [Phase 3 contracts](docs/coaching-v2-phase-3-contracts.md) for workout,
 intensity, trend, benchmark, race-course, preparation, result-linkage,
-retrospective and progress-report analytics, including examples and
-limitations.
+result-correction, retraction, retrospective and progress-report analytics,
+including examples and limitations.
 Weekly context includes today's workouts, upcoming key sessions and capped
 weekly targets. Adherence distinguishes observed values from exact weekly
 target actuals when provider coverage or manual completion history is
@@ -407,13 +408,16 @@ code (0 clean, 1 provider failure, 2 partial or invalid range). A new source-onl
 bootstrap cannot reconstruct local goals, GPX, plans, profile or feelings.
 Logical coaching-only export/import is not implemented.
 
-Runtime startup automatically migrates SQLite through schema v11. Schema v11
+Runtime startup automatically migrates SQLite through schema v14. Schema v11
 repairs the dataset attempt failure column: a v10 database that carries
 `dataset_sync_attempts.error_summary` is renamed to `error_reason` with its
 stored values intact, a normal v10 database with `error_reason` is left
 unchanged, and an ambiguous shape (both columns or neither) fails startup
 without changing the schema or version. Column names are compared with
-SQLite's ASCII-only case folding. Take a validated snapshot before
+SQLite's ASCII-only case folding. Later migrations stay additive: v12 adds the
+explicit race-result table, v13 adds separable official goal measurements, and
+v14 adds nullable race-result correction/retraction provenance plus the
+reported-result retry ledger. Take a validated snapshot before
 upgrading; rollback means stopping writers and restoring a verified pre-upgrade
 backup with the previous application version, not running a downgrade
 migration. Changes after the snapshot are not retained.
