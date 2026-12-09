@@ -812,7 +812,8 @@ When the factory receives a ``planning_service`` argument
 goals, plans and feelings below, typed goals, profile, constraints, plan
 lifecycle and revisions. The CLI supplies all optional services: four feedback
 tools, four matching/link tools, one each for adherence, context and
-session load, and nine performance-analytics tools, yielding 78 tools. See the
+session load, and eleven performance-analytics and result tools, yielding 80
+tools. See the
 [Phase 1](coaching-v2-phase-1-contracts.md),
 [Phase 2](coaching-v2-phase-2-contracts.md),
 [Phase 2c](coaching-v2-phase-2c-contracts.md), and
