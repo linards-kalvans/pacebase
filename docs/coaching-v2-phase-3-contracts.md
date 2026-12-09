@@ -6,14 +6,14 @@ race-retrospective and composed progress-report analytics. It is additive to
 [Phase 1 contracts](coaching-v2-phase-1-contracts.md) and [Phase 2
 contracts](coaching-v2-phase-2-contracts.md). The standalone analytics modules
 remain pure; this layer loads persisted evidence, selects effective zones and
-GPX geometry, and exposes versioned MCP reads and one explicit result-link
-write.
+GPX geometry, and exposes versioned MCP reads plus explicit result-link,
+correction and retraction writes.
 
-The nine tools are registered only when `create_server` receives a
+The eleven tools are registered only when `create_server` receives a
 `performance_service`. A server with no optional services still registers the
 same fifteen read tools, and a planning-only server still registers the same
-fifty-eight tools. With every optional service supplied, the total is
-seventy-eight tools.
+fifty-eight tools. With every optional service supplied, the total is eighty
+tools.
 
 ## Composition
 
@@ -46,15 +46,17 @@ get_fitness_trends(start: str, end: str, category: str | None = None, activity_t
 get_personal_bests(start: str, end: str, activity_type: str | None = None)
 get_race_course_analysis(goal_id: int, include_segments: bool = False)
 get_race_preparation_evidence(goal_id: int)
-link_race_result(goal_id: int, result_id: int | None = None, activity_id: int | None = None, completion_status: str | None = None, elapsed_time_s: int | None = None, official_result: str | None = None, notes: str | None = None, source: str | None = None, recorded_at: str | None = None, is_primary: bool | None = None)
+link_race_result(goal_id: int, result_id: int | None = None, activity_id: int | None = None, completion_status: str | None = None, elapsed_time_s: int | None = None, official_result: str | None = None, notes: str | None = None, source: str | None = None, recorded_at: str | None = None, is_primary: bool | None = None, idempotency_key: str | None = None)
+correct_race_result(goal_id: int, result_id: int, patch: dict, reason: str | None = None)
+retract_race_result(goal_id: int, result_id: int, reason: str)
 get_race_retrospective(goal_id: int)
 get_progress_report(start: str, end: str, comparison_start: str | None = None, comparison_end: str | None = None, as_of: str | None = None)
 ```
 
 Dates are ISO `YYYY-MM-DD` athlete-local calendar dates. Ranges are inclusive
 and limited to 3,650 days. `None` means JSON null. The MCP adapter validates
-arguments and translates domain validation and not-found errors into a clear
-tool error without database or traceback details.
+arguments and translates domain validation, not-found and conflict errors into
+a clear tool error without database or traceback details.
 
 ## Workout analysis
 
@@ -135,8 +137,10 @@ persisted HR/pace streams and effective-dated athlete zones. Response schema is
   such as `run` or `trailrun`. Omit it to include all matching activities;
   sports are still never merged into one distribution.
 - `group_by` is `none`, `calendar_day`, `calendar_week` or `calendar_month`.
-  Calendar weeks are Monday–Sunday and may extend beyond the requested range.
-  Only buckets containing at least one considered activity are returned.
+  Calendar weeks are Monday–Sunday. Calendar bucket bounds are clipped to the
+  observed range, including its athlete-local current-day cap; `none` uses the
+  observed range itself. Only buckets containing at least one considered
+  activity are returned.
 - `method` selects a compatible effective zone-method family. When omitted,
   the analytics selector uses the latest compatible effective family on each
   activity's local date.
@@ -168,6 +172,14 @@ persisted HR/pace streams and effective-dated athlete zones. Response schema is
   aggregated distributions.
 - The report adds `athlete_zones_not_configured` when no athlete zones exist
   and `no_matching_activities` when no activity qualifies.
+- Observation is capped at the athlete-local current day. `start` and `end`
+  echo the requested range; `observed_start` and `observed_end` bound the days
+  that actually contribute and are `null` for a wholly future request.
+  Future-dated activities are counted in `future_activity_excluded_count` and
+  never contribute. The response adds `future_dated_evidence_excluded` when
+  future rows were dropped and `requested_range_not_yet_observed` when the
+  requested range has no observed day. A wholly future range is safe: it
+  returns no groups and no fabricated or negative window.
 
 Example:
 
@@ -212,7 +224,19 @@ halves of a range. Response schema is `1.0`, method
   `steady_evidence_budget_skipped_activity_count`,
   `steady_evidence_out_of_scope_activity_count`,
   `steady_evidence_sampling_fraction` and explicit warnings, so a bound never
-  silently drops work.
+  silently drops work. `steady_evidence_sampling_fraction` is the attempted-read
+  count divided by attempted reads plus budget-skipped candidates
+  (`attempted / (attempted + budget_skipped)`); it is a sampling-share metric,
+  not the share of attempted reads that evaluated successfully.
+- Observation is capped at the athlete-local current day. `start` and `end`
+  echo the requested range; `observed_start` and `observed_end` bound the
+  observed interval and are `null` for a wholly future request. The comparison
+  split is the midpoint of the observed interval, never of unobserved future
+  days. Future-dated activities are excluded before stream reads, counted in
+  `future_activity_excluded_count`, and named by
+  `future_dated_evidence_excluded`; a wholly future range adds
+  `requested_range_not_yet_observed`, has no comparison split and reports
+  `no_qualifying_cohorts` without fabricating a window.
 - Selection within each window is evenly spread across its deterministically
   ordered activities, not oldest-first or newest-first. Sampled-out candidates
   remain in the population with unknown steady evidence, so a cohort containing
@@ -220,6 +244,33 @@ halves of a range. Response schema is `1.0`, method
   The response reports `steady_evidence_sampled_subset` and
   `steady_evidence_sampling_fraction`; it never drops activities or cohorts to
   manufacture coverage.
+- Each cohort also exposes an additive `verified_steady_subset` projection with
+  method `explicit_verified_steady_subset_v1`. Membership requires **both**
+  `steady_intensity_verified=true` **and** a known `hr_coverage_ratio` at or
+  above the threshold, plus the minimum number of samples in both halves and
+  comparable median HR. Steady verification alone never admits a session.
+  `population_earlier`/`population_later` preserve the complete cohort counts:
+  `steady_verified_sample_count` (explicitly verified),
+  `steady_verified_eligible_sample_count` (verified and coverage-qualified),
+  `steady_non_verified_sample_count` and `steady_unknown_sample_count`.
+  Verified-but-coverage-ineligible sessions are therefore counted per window
+  and surfaced in `coverage_ineligible_sample_count` with the
+  `verified_steady_coverage_ineligible_excluded` warning. The subset has its
+  own `pace_change_*`, `direction`, `sufficient_evidence`,
+  `insufficient_reasons`, `selection_criteria`, `warnings` and `limitations`.
+  Direction is also suppressed when either population window's known steady
+  evidence share is below 50% (`verified_steady_sampling_incomplete`) or the
+  shares differ by more than 0.34 (`verified_steady_sampling_asymmetric`). Each
+  share is the count of verified plus non-verified sessions divided by the
+  population sample size; unknown evidence remains in the denominator. These
+  sampling checks apply when both shares are available. Pace changes may still
+  be reported when direction is suppressed.
+  It is required to state that it is not representative of the full cohort. It
+  never replaces or relaxes the full-population windows, and its direction is an
+  observational within-subset comparison, not causal fitness improvement.
+  Report-level `sufficient_evidence` remains the full-population verdict; the
+  subset carries its own `sufficient_evidence` and must not be read as making
+  the complete cohort sufficient.
 - A cohort is sufficient only when its samples pass the gate, both window
   coverage medians reach the threshold and median HR remains comparable. Pace
   direction is suppressed when evidence is insufficient.
@@ -244,7 +295,8 @@ confirmed subset adds `official_benchmarks` and
   `provider_reported_activity_total`, `segment_derived` is false and
   `official_result` is null.
 - `official_benchmarks` contains one best entry per nominal band from
-  **explicitly linked race results**. No activity is auto-matched. A result
+  **explicitly linked race results**. Retracted results are excluded, as are
+  results whose race goal is not running. No activity is auto-matched. A result
   qualifies only when its race goal stores category `running` (an unknown
   category is excluded rather than assumed), `completion_status` is `finished`,
   `elapsed_time_s` is positive and the race goal has a positive distance.
@@ -268,6 +320,17 @@ confirmed subset adds `official_benchmarks` and
   `segment_bests_require_activity_streams` and
   `measured_track_distance_not_distinguishable_from_gps_distance` remain
   listed as unsupported. No finish time is predicted or guaranteed.
+- Observation is capped at the athlete-local current day. `start` and `end`
+  echo the requested range; `observed_start` and `observed_end` bound the
+  observed interval and are `null` for a wholly future request. Future-dated
+  activities are counted in `future_activity_excluded_count`.
+  `future_result_excluded_count` counts **non-invalidated result rows**, not
+  distinct goals: it increments once for each result row whose race goal date is
+  after today, so a future goal with two result rows contributes two. Neither
+  future activity nor future result rows can contribute to a benchmark. The
+  response adds `future_dated_evidence_excluded` when any future row was dropped
+  and `requested_range_not_yet_observed` for a wholly future range. This is
+  current knowledge clipped to today, not invented as-of history.
 
 ## Race course analysis
 
@@ -345,15 +408,53 @@ activities in its bounded lookback, then calls the deterministic module. The
 response embeds schema `1.0`, method
 `race_preparation_evidence_v2_individual_dimensions`.
 
+- The evidence is running-specific. Only a goal explicitly categorized as
+  `running` receives preparation labels. A non-running category returns
+  `category_applicability: "not_applicable"`; a legacy `category: null`
+  returns `"unknown"`. Both retain measured values but mark every dimension
+  `not_applicable` and return no `primary_limiter`. An unknown category is
+  never promoted to running. `race_category` echoes the stored token.
 - The assessment date is the athlete-local current day. Per-session evidence
   uses a 90-day lookback, recent volume uses four rolling seven-day buckets,
   and preparation history is bounded to 180 days. These are not calendar
   periods.
 - Dimensions are `distance_exposure`, `elevation_exposure`, `recent_volume`,
   `terrain_specificity` and `preparation_history`. Each is independently
-  nullable with its own coverage. A `supported` terrain claim requires one
-  coherent session meeting every applicable threshold; historical maxima are
-  never combined across sessions.
+  nullable with its own metric `coverage`. A `supported` terrain claim requires
+  one coherent session meeting every applicable threshold; historical maxima
+  are never combined across sessions.
+- Terrain `coverage.qualifying_sessions` counts only sessions whose derived
+  terrain matches the race terrain, so known road sessions are not treated as
+  missing trail metrics. `sessions_with_metric` requires every applicable
+  metric: distance when the race distance is known and, for a trail race with a
+  known positive ascent, ascent as well.
+- `recent_volume` reports both `active_week_count` (buckets containing any run)
+  and `measured_week_count` (buckets containing a usable distance). A
+  sustained-volume `supported` label requires at least three
+  distance-measured weeks, so unknown-distance runs cannot create false support.
+- `source_coverage` reports clean activity-sync interval coverage for the
+  28/90/180-day windows separately from per-dimension metric coverage. Each
+  window carries `covered_days`, `unknown_days`, `total_days` and a
+  `complete`/`partial`/`unknown` status. `source_coverage_basis` and each
+  window's `basis` are `current_reconstruction`: this is the currently recorded
+  clean sync state, not an as-of race-day record, and later imports can change
+  it. Each clean attempt covers requested days only before its athlete-local
+  completion day; its completion day and later days are not fully observed.
+  `activity_sync_coverage_partial` or `activity_sync_coverage_unknown`
+  appears in `missing_data` when any reported window is incomplete. When the
+  caller supplies no intervals, every window is `unknown`; negatives are not
+  emitted. For recent
+  volume, a complete source window with no stored runs is a
+  known rest period reported as zero; for per-session dimensions, no session
+  means no measurement and stays `insufficient_evidence`. A missing metric is
+  never imputed as zero.
+- A `not_supported` or `partial` conclusion is downgraded to
+  `insufficient_evidence` when the dimension's source window is not complete or
+  its metric coverage is incomplete, because an unobserved run or missing value
+  could reverse it. An undated running input is treated as possibly reversing
+  for the same reason. `incomplete_coverage_suppressed_assessment` is reported
+  in `missing_data`. Supported positive evidence is retained. Complete source
+  and metric coverage keeps a genuine negative conclusion and limiter.
 - Race terrain comes from the stored goal only when it is `road` or `trail`.
   Any other stored text is treated as unknown and reported in `missing_data`;
   it is never guessed. Treadmill and other running types provide no
@@ -391,11 +492,34 @@ It extends the existing goal identity and never creates a second goal store.
   fields are preserved and no duplicate row is inserted, so correction cannot
   make retrospective result selection ambiguous. When ``activity_id`` is also
   supplied for an id update it must resolve to the identity already linked to
-  that result.
+  that result; attaching, replacing or unlinking an activity uses
+  ``correct_race_result`` instead.
+- The write merges into the latest committed row in one transaction. The goal is
+  revalidated under the write lock, so a concurrently soft-deleted or retyped
+  goal is rejected instead of receiving an invalid result, and concurrent
+  disjoint corrections keep both updates. Two simultaneous first links to the
+  same activity identity produce one row with the callers' complementary fields.
 - At most one result per goal can be `is_primary`. Marking a new primary clears
   the previous one in the same transaction. Without a primary, the
   retrospective does not choose among multiple recordings.
-- `recorded_at` must be ISO-8601. A supplied value without an explicit UTC
+- ``idempotency_key`` is accepted only for a new reported-only result (no
+  ``result_id`` and no ``activity_id``). The key and a canonical request
+  fingerprint are stored with the created row: an identical retry returns the
+  original row instead of inserting a duplicate, while reusing the key with a
+  different request is a tool error. Omitting ``recorded_at`` keeps the
+  fingerprint stable, so a retry does not become a new request merely because
+  it arrives later. A supplied instant is normalized to UTC before
+  fingerprinting, so the same instant written with a different offset is still
+  the same request. The key is not a general deduplication mechanism for
+  activity-linked results.
+- Replay identifies the row created by the key, not a historical snapshot. If
+  that row has since been corrected, the retry returns the corrected row; if it
+  has been retracted, the retry returns the retracted row. Replay never
+  resurrects a retracted result or inserts a duplicate; a retracted row stays
+  excluded from live consumers.
+- Re-linking an activity or reporting the stored values again is a no-op: it
+  does not rewrite ``updated_at`` and does not create a correction audit entry.
+- ``recorded_at`` must be ISO-8601. A supplied value without an explicit UTC
   offset is interpreted as UTC by the MCP adapter for backward compatibility;
   the application service stores only timezone-aware instants. Omission uses
   the current UTC instant. `source` identifies where the reported outcome came
@@ -403,9 +527,71 @@ It extends the existing goal identity and never creates a second goal store.
   change; it remains a documented compatibility normalization.
 - Linking a result never changes the goal status, distance, ascent or target
   time. Expected and actual values remain separate.
-- Storage is the additive SQLite v12 `race_results` table. Existing goals,
-  plans, revisions and activities are untouched; the migration invents no
-  historical results.
+- Storage is the additive SQLite v12 `race_results` table, extended by v14 with
+  correction/retraction provenance and a retry ledger. v14 also rebuilds the
+  activity-identity uniqueness index as a partial index over non-retracted rows,
+  so retracting a mistaken link frees that identity for a corrected re-link
+  while the tombstone row remains stored. Existing goals, plans, revisions and
+  activities are untouched; the migrations invent no historical results.
+
+### Explicit correction
+
+`correct_race_result` applies one narrow, atomic correction to an existing
+result row. It is the explicit-null and activity-link path, not a general
+full-row replace.
+
+- ``patch`` is a mapping. An omitted key keeps its stored value; a present
+  ``null`` clears ``elapsed_time_s``, ``official_result`` or ``notes``.
+  ``completion_status``, ``source`` and ``recorded_at`` cannot be cleared.
+- Supported caller keys are ``completion_status``, ``elapsed_time_s``,
+  ``official_result``, ``notes``, ``source``, ``recorded_at``, ``is_primary``
+  and ``activity_id``. The lower-level ``activity_source``/
+  ``external_activity_id`` pair is reserved for the application-service merge
+  and is rejected at the public service and MCP boundary, because accepting it
+  would bypass activity existence validation. Any other key is rejected rather
+  than ignored.
+- ``activity_id`` is a positive integer or ``null``. An integer attaches a
+  later-imported activity to a reported-only result or replaces a mistaken
+  link after validating that the activity exists; ``null`` unlinks it. The
+  source activity itself is never modified or deleted. The corrected result
+  must still satisfy every domain invariant, including the requirement for an
+  activity reference or an explicit reported outcome, so an activity-only
+  result cannot be unlinked without also naming an outcome.
+- ``reason`` is optional and must be non-blank when supplied. It is stored as
+  the latest correction reason, and every successful correction records the
+  correction instant. The response exposes ``corrected_at`` and
+  ``correction_reason``; only the latest correction provenance is retained,
+  not a full edit history.
+- The row id and goal id are preserved. The merge re-reads the latest committed
+  row inside one transaction, so concurrent disjoint corrections keep both
+  updates and the result cannot move across goals.
+- A retracted result cannot be corrected; it is reported as not found for the
+  goal. Correction never retracts a row.
+
+### Explicit retraction
+
+`retract_race_result` invalidates a mistaken or duplicate result without
+physical deletion.
+
+- A non-blank ``reason`` is required and stored with the retraction instant.
+  The response exposes ``invalidated_at`` and ``invalidation_reason``.
+- The row and any linked source activity remain stored as historical evidence.
+  The result is cleared of primary status and excluded from retrospective
+  selection, preparation-activity exclusion, feedback collection, personal
+  benchmarks and confirmed-benchmark consumers.
+- Retracting an already retracted result is a no-op that keeps the original
+  reason, instant and ``updated_at``. A missing or cross-goal ``result_id`` is
+  rejected.
+- Retraction does not rewrite the race goal, its expected values, activities or
+  plan history.
+
+```json
+{"name":"correct_race_result","arguments":{"goal_id":1,"result_id":3,"patch":{"activity_id":42,"elapsed_time_s":null},"reason":"official time was entered incorrectly"}}
+```
+
+```json
+{"name":"retract_race_result","arguments":{"goal_id":1,"result_id":7,"reason":"duplicate entry with the wrong time"}}
+```
 
 Example:
 
@@ -420,14 +606,29 @@ explicit actual results, race-date as-of preparation evidence, linked plan
 adherence and local activity feedback. Response schema `1.0`, method
 `race_retrospective_v1`.
 
-- `results` contains every explicit result row. `selected_result` is populated
-  only when exactly one result exists or exactly one is marked primary;
-  otherwise it is null with `selected_result_reason`.
+- `results` contains every explicit result row, including retracted rows, so
+  historical evidence remains visible. Retracted rows carry
+  `invalidated_at` and `invalidation_reason`. `selected_result` is populated
+  only when exactly one non-retracted result exists or exactly one non-retracted
+  result is marked primary; otherwise it is null with `selected_result_reason`.
+  Retracted rows never participate in selection.
 - `preparation_as_of_date` is the last full pre-race day for a past race and
   the current day for a future race. Race-day and explicitly linked race-result
-  activities are excluded, so they cannot inflate preparation evidence. The
-  evidence is recomputed from stored activities as of that date; it is not an
-  archived readiness snapshot.
+  activities are excluded, so they cannot inflate preparation evidence. Only
+  non-retracted results contribute that exclusion. The evidence is recomputed
+  from stored activities as of that date; it is not an archived readiness
+  snapshot.
+- Preparation is running-specific. A non-running or unknown legacy category
+  keeps goal, course and result retrieval intact but reports the preparation
+  section as `not_applicable`/`unknown` without running labels or a limiter.
+  Its measured values and `missing_data` code remain visible.
+- Preparation `source_coverage` is a `current_reconstruction` from the
+  currently recorded clean activity sync intervals, clipped to
+  `preparation_as_of_date`. It is not the synchronization state on race day,
+  and later imports can change both observations and disclosed coverage.
+  Negative or partial conclusions are withheld when a window is incomplete or a
+  relevant metric is missing, so a historically incomplete import cannot become
+  a false training limiter. Supported positive evidence is retained.
 - For a future race, the plan-history revision cutoff is the current instant,
   not midnight at the start of today and never the future race date. Revisions
   created earlier today are therefore included, while a revision created
@@ -449,8 +650,9 @@ adherence and local activity feedback. Response schema `1.0`, method
 - Preparation and adherence both recompute from the current stored activity
   rows. Later imports, edits or deletions can therefore change the historical
   evidence this read reports. This limitation is always disclosed.
-- Feedback is looked up only by the stable identities of explicitly linked
-  activities. Feedback for other activities is not merged in.
+- Feedback is looked up only by the stable identities of explicitly linked,
+  non-retracted result activities. Feedback for other activities is not merged
+  in.
 - Goal metadata is the current stored goal; historical goal edits are not
   retained. This limitation is always disclosed.
 - A single event or small history never calibrates a success probability. No
@@ -550,6 +752,11 @@ returned.
   never merges incompatible sports or zone definitions. When athlete zones or
   eligible streams are absent the payload reports the corresponding missing
   data; no zone time is inferred from average HR or average pace.
+- The composed report and the standalone intensity, fitness-trend and
+  personal-benchmark reads share the same athlete-local current-day observation
+  ceiling. Standalone reads disclose requested versus observed bounds and
+  future exclusions; when the same observed window is requested explicitly, the
+  standalone payload agrees with the report's composed current-window payload.
 - Benchmarks are inferred whole-activity running bests. The payload reports each
   observed window independently: the current window under `current`, and the
   observed comparison window under `comparison` when one was requested. An
@@ -574,13 +781,22 @@ Example:
 - Existing MCP tool names, payloads and schema versions are unchanged. The new
   tools are registered only when a performance service is supplied.
   `get_activity_analysis` gains an optional `decoupling_suitability` argument;
-  omitting it preserves the existing call and response behavior. Course and
-  benchmark responses only add fields.
+  omitting it preserves the existing call and response behavior.
+  `link_race_result` gains an optional `idempotency_key`; omitting it preserves
+  the existing creation behavior. Race result payloads add nullable
+  `invalidated_at`, `invalidation_reason`, `corrected_at` and
+  `correction_reason` fields. Course and benchmark responses only add fields.
 - Existing GPX parsing, goal override semantics and goal reads are unchanged.
 - Existing recovery, training-history, planning, feedback, matching,
   adherence, coaching-context and session-load contracts are untouched.
-- SQLite v12 adds only `race_results`. Upgrading from v11 or earlier preserves
-  every existing row and invents no results.
+- SQLite v12 adds only `race_results`; v13 adds separable official goal
+  measurements; v14 adds nullable race-result correction/retraction provenance
+  and the `race_result_idempotency` ledger. Upgrading from any earlier version
+  preserves every existing row and invents no results, corrections or
+  retractions.
+- Existing race results remain valid and selectable after upgrade; their new
+  provenance columns stay null until an explicit correction or retraction is
+  recorded.
 - No provider call is made by any Phase 3 read. All calculations use persisted
   local evidence.
 - No diagnosis, injury prediction, training prescription, calibrated success
@@ -606,6 +822,11 @@ Example:
   consumes both independently, keeps the legacy effective-value compatibility
   label, and exposes source plus attribution so a retained earlier-GPX value or
   a `legacy_unknown` value is never shown as official.
+- Race-preparation `source_coverage` reconstructs clean sync intervals from the
+  currently recorded activity sync attempts. It cannot prove historical provider
+  completeness, does not know the race-day synchronization state, and changes as
+  later imports are recorded. It gates conclusions; it is not historical
+  observation proof.
 - Workout analysis reports only explicitly linked planned workouts and locally
   recorded feedback for the same stable activity identity. It does not match a
   workout by date or distance, and planned-versus-actual is an objective range
@@ -621,6 +842,13 @@ Example:
   plans come from current goal-plan links rather than a historical link record.
   Plan adherence can be reconstructed only from stored revisions and reports
   missing history rather than inventing it.
+- Correction and retraction are logical, not physical: source activities and
+  result rows remain stored, and retracted results stay visible in the
+  retrospective `results` list while being excluded from selection and
+  consumers. Only the latest correction instant and reason are retained, not a
+  full edit audit trail, and retraction history is limited to the single
+  invalidation reason. Idempotency keys apply only to new reported-only result
+  creation, not to activity-linked links or corrections.
 - The progress report composes intensity for the current window and inferred
   benchmark bests for the current and, when requested, comparison windows; it
   does not compute comparison-period intensity. Its adherence reflects the
