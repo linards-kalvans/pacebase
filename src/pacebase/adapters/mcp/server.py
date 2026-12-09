@@ -9,7 +9,7 @@ legacy tools (5 goals + 5 plans + 5 feelings), 5 versioned typed-goal tools,
 plan-lifecycle tools, 4 auditable-revision tools and 2 completed/archived-plan
 correction tools, for 58 tools. The optional activity-feedback (4),
 workout-matching (4), plan-adherence (1), coaching-context (1), session-load (1)
-and performance-analytics (9) services add 20 more, for 78 tools when every
+and performance-analytics (11) services add 22 more, for 80 tools when every
 service is supplied.
 
 Tool errors translate domain validation and not-found into a clear
@@ -636,6 +636,24 @@ class _PerformanceServiceLike(Protocol):
         source: str | None = None,
         recorded_at: datetime | None = None,
         is_primary: bool | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any: ...
+
+    async def correct_race_result(
+        self,
+        *,
+        goal_id: int,
+        result_id: int,
+        patch: Mapping[str, object],
+        reason: str | None = None,
+    ) -> Any: ...
+
+    async def retract_race_result(
+        self,
+        *,
+        goal_id: int,
+        result_id: int,
+        reason: str,
     ) -> Any: ...
 
     async def race_retrospective(self, *, goal_id: int) -> Any: ...
@@ -695,6 +713,26 @@ def _optional_iso_date_param(value: str | None, field: str) -> date | None:
     if value is None:
         return None
     return _parse_iso_date_param(value, field)
+
+
+def _race_result_patch_param(patch: dict[str, object]) -> dict[str, object]:
+    """Normalize a race-result correction mapping for the application service.
+
+    Only ``recorded_at`` needs adapter-level parsing; explicit ``None`` still
+    means "clear" for nullable fields and must not be coerced to omission.
+    """
+    if not isinstance(patch, dict):
+        raise TypeError(f"patch must be an object, got {patch!r}")
+    normalized = dict(patch)
+    if "recorded_at" in normalized:
+        raw = normalized["recorded_at"]
+        if raw is None:
+            normalized["recorded_at"] = None
+        elif isinstance(raw, str):
+            normalized["recorded_at"] = _optional_iso_datetime_param(raw, "recorded_at")
+        elif not isinstance(raw, datetime):
+            raise TypeError("patch.recorded_at must be an ISO-8601 string or null")
+    return normalized
 
 
 def _validate_pagination(limit: int, offset: int) -> None:
@@ -3603,6 +3641,9 @@ def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceS
         explicit. ``method`` selects a compatible zone-method family. Stream
         reads are bounded; budget-unread runs are marked distinctly and any
         affected distribution suppresses coverage, with per-bucket counts.
+        Observation stops at the athlete-local current day: requested and
+        observed bounds are both returned, future-dated activities are counted
+        and excluded, and a wholly future range safely returns no groups.
         """
         start_date = _parse_iso_date_param(start, "start")
         end_date = _parse_iso_date_param(end, "end")
@@ -3639,7 +3680,13 @@ def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceS
         insufficient with explicit counts and a `steady_evidence_sampled_subset`
         warning. Non-finite metrics are rejected before any read. Results
         label insufficient evidence and unavailable adjustments. The comparison
-        remains observational and uncontrolled.
+        remains observational and uncontrolled. Observation stops at the
+        athlete-local current day: requested and observed bounds are returned,
+        future activities never consume stream reads, and the split is the
+        midpoint of the observed interval. Each cohort also carries a separate
+        explicitly qualified `verified_steady_subset` with eligible, non-steady,
+        unknown and coverage-ineligible counts per window; it never relaxes the
+        full-population gates or claims to represent the complete cohort.
         """
         start_date = _parse_iso_date_param(start, "start")
         end_date = _parse_iso_date_param(end, "end")
@@ -3670,7 +3717,10 @@ def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceS
         distance; effective GPX or legacy-unknown distances are labelled as
         such. Nothing is auto-matched, no segment best is derived and no finish
         time is predicted. Under-distance efforts are excluded rather than
-        relabelled.
+        relabelled. Observation stops at the athlete-local current day:
+        requested and observed bounds are returned, and future-dated activities
+        or race results are counted and excluded without inventing an as-of
+        history.
         """
         start_date = _parse_iso_date_param(start, "start")
         end_date = _parse_iso_date_param(end, "end")
@@ -3715,10 +3765,17 @@ def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceS
     async def get_race_preparation_evidence(goal_id: int) -> dict[str, object]:
         """Return individual race-preparation evidence dimensions for a goal.
 
-        Builds on stored activities and the goal's stored race facts. Trail and
-        road goals do not share terrain evidence. Dimensions are independently
-        nullable, and a far-future race keeps measured context while every
-        assessment is marked not assessed. No combined score or finish
+        Builds on stored activities and the goal's stored race facts. The
+        analytics are running-specific: only a goal explicitly categorized as
+        ``running`` receives preparation labels. A non-running category is
+        reported as ``not_applicable`` and an unknown legacy category as
+        ``unknown``; both retain measured values but emit no running label or
+        limiter. Trail and road goals do not share terrain evidence. Dimensions
+        are independently nullable, and a far-future race keeps measured
+        context while every assessment is marked not assessed. Clean source
+        interval coverage for 28/90/180-day windows is reported separately from
+        metric coverage; negative or partial conclusions are withheld when
+        missing days or metrics could reverse them. No combined score or finish
         probability is returned.
         """
         try:
@@ -3739,6 +3796,7 @@ def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceS
         source: str | None = None,
         recorded_at: str | None = None,
         is_primary: bool | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, object]:
         """Link or correct an explicit actual result for an existing race goal.
 
@@ -3749,12 +3807,21 @@ def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceS
         ``is_primary=False`` to clear primary status. A reported-only result
         (no activity) is corrected by passing its ``result_id``; the id must
         belong to ``goal_id`` and unspecified fields are preserved, so no
-        duplicate row is inserted. ``recorded_at`` is ISO-8601; a value without
-        an explicit offset is interpreted as UTC for backward compatibility,
-        while the application service stores only timezone-aware instants.
-        Omission preserves an existing value or uses the current UTC instant
-        for a new result. ``is_primary`` marks the single result used for
-        retrospective aggregation.
+        duplicate row is inserted. The write merges into the latest row in one
+        transaction, so concurrent disjoint corrections are kept and a
+        concurrently deleted goal is rejected. ``recorded_at`` is ISO-8601; a
+        value without an explicit offset is interpreted as UTC for backward
+        compatibility, while the application service stores only timezone-aware
+        instants. Omission preserves an existing value or uses the current UTC
+        instant for a new result. ``is_primary`` marks the single result used
+        for retrospective aggregation. ``idempotency_key`` is accepted only for
+        a new reported-only result: an identical retry returns that row in its
+        current state, including later corrections or a retraction, instead of
+        inserting a duplicate. Replay never resurrects a retracted result; the
+        retracted row stays retracted. Reusing the key for a different request
+        is rejected. Use ``correct_race_result`` for explicit null clears or
+        activity attach/replace/unlink, and ``retract_race_result`` to
+        invalidate a mistake.
         """
         parsed_recorded_at = _optional_iso_datetime_param(recorded_at, "recorded_at")
         try:
@@ -3769,8 +3836,71 @@ def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceS
                 source=source,
                 recorded_at=parsed_recorded_at,
                 is_primary=is_primary,
+                idempotency_key=idempotency_key,
             )
-        except (NotFoundError, ValueError, TypeError) as exc:
+        except (NotFoundError, ValueError, TypeError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def correct_race_result(
+        goal_id: int,
+        result_id: int,
+        patch: dict[str, object],
+        reason: str | None = None,
+    ) -> dict[str, object]:
+        """Apply one narrow, atomic correction to an existing race result.
+
+        ``patch`` is an explicit mapping: an omitted key keeps its stored value
+        and a present ``null`` clears ``elapsed_time_s``, ``official_result`` or
+        ``notes``. Supported keys are ``completion_status``, ``elapsed_time_s``,
+        ``official_result``, ``notes``, ``source``, ``recorded_at``,
+        ``is_primary`` and ``activity_id``. The raw
+        ``activity_source``/``external_activity_id`` pair is rejected here and in
+        the service, because it would bypass activity existence validation.
+        ``activity_id`` attaches a later-imported activity to a reported-only
+        result, replaces a mistaken link after validating that the activity
+        exists, or unlinks it when ``null``; the result must still carry an
+        activity reference or a reported outcome. ``recorded_at`` accepts ISO-8601, with the same
+        backward-compatible UTC normalization as ``link_race_result``. A
+        supplied ``reason`` is stored as the latest correction reason with the
+        correction instant. A retracted result cannot be corrected. No source
+        activity is deleted.
+        """
+        normalized_patch = _race_result_patch_param(patch)
+        try:
+            result = await performance_service.correct_race_result(
+                goal_id=goal_id,
+                result_id=result_id,
+                patch=normalized_patch,
+                reason=reason,
+            )
+        except (NotFoundError, ValueError, TypeError, ConflictError) as exc:
+            raise _server_error(str(exc)) from exc
+        return cast(dict[str, object], _jsonable_analytics(result))
+
+    @mcp.tool
+    async def retract_race_result(
+        goal_id: int,
+        result_id: int,
+        reason: str,
+    ) -> dict[str, object]:
+        """Retract a mistaken or duplicate race result without deleting data.
+
+        A non-blank ``reason`` is required and stored with the retraction
+        instant. The result row and any linked source activity remain stored,
+        but the result is cleared of primary status and excluded from
+        retrospective selection, preparation-activity exclusion and benchmark
+        consumers. Retracting an already retracted result keeps its original
+        reason. Correction history and the retraction are returned.
+        """
+        try:
+            result = await performance_service.retract_race_result(
+                goal_id=goal_id,
+                result_id=result_id,
+                reason=reason,
+            )
+        except (NotFoundError, ValueError, TypeError, ConflictError) as exc:
             raise _server_error(str(exc)) from exc
         return cast(dict[str, object], _jsonable_analytics(result))
 
@@ -3782,7 +3912,13 @@ def _register_performance_tools(mcp: FastMCP, performance_service: _PerformanceS
         returned as-is; none is selected unless exactly one exists or one is
         marked primary. Preparation evidence is recomputed as of the race date
         from stored activities, and linked plan adherence uses stored revisions
-        on or before that date when available. Preparation and adherence read
+        on or before that date when available. Preparation is running-specific:
+        a non-running goal retains goal, course and result retrieval while its
+        preparation is reported not applicable, and an unknown legacy category
+        yields unknown applicability without running labels. Clean source
+        interval coverage is a current reconstruction and is disclosed as such;
+        negative conclusions are withheld when missing observations could
+        reverse them. Preparation and adherence read
         current activity rows, so later imports, edits or deletions can change
         the reported history, and linked plans come from current goal-plan links
         rather than a historical link record. Missing historical state is
@@ -3927,12 +4063,13 @@ def create_server(
     ``session_load_service`` is provided, registers the additive versioned
     ``assess_session_load_v2`` projection tool without changing the legacy
     ``assess_session_load`` read. When ``performance_service`` is provided,
-    registers nine Phase 3 analytics reads for workout detail, time in zones,
-    fitness trends, inferred benchmarks, race-course geometry, race-preparation
-    evidence, explicit result linkage, retrospective evidence and the composed
-    progress report. Each tool validates inputs and delegates once to its
-    service. Tool errors translate domain validation/not-found into clear
-    messages without database or traceback details.
+    registers eleven Phase 3 analytics and result tools for workout detail, time
+    in zones, fitness trends, inferred benchmarks, race-course geometry,
+    race-preparation evidence, explicit result linkage, explicit correction and
+    retraction, retrospective evidence and the composed progress report. Each
+    tool validates inputs and delegates once to its service. Tool errors
+    translate domain validation/not-found/conflict into clear messages without
+    database or traceback details.
     """
     mcp = FastMCP("pacebase")
     _register_query_tools(mcp, query_service)
