@@ -135,7 +135,7 @@ async def test_v12_upgrade_preserves_effective_values_and_marks_legacy_unknown(
         rows = await _goal_rows(db)
         links = await (await db.execute("SELECT plan_id, goal_id FROM plan_goal_links")).fetchall()
 
-    assert version is not None and int(version[0]) == 13
+    assert version is not None and int(version[0]) == 14
     assert {
         "official_distance_m",
         "official_ascent_m",
@@ -216,5 +216,5 @@ async def test_migration_is_idempotent_after_upgrade(db_path: Path) -> None:
         version = await (await db.execute("PRAGMA user_version")).fetchone()
         rows = await _goal_rows(db)
 
-    assert version is not None and int(version[0]) == 13
+    assert version is not None and int(version[0]) == 14
     assert len(rows) == 3

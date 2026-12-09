@@ -115,7 +115,7 @@ async def test_v9_adds_feedback_tables_without_inventing_rows(db_path) -> None:
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 13
+        assert version_row[0] == 14
         assert await _existing_snapshot(db) == before
 
         tables = {
@@ -150,7 +150,7 @@ async def test_v9_migration_is_idempotent(db_path) -> None:
         await run_migrations(db)
         await run_migrations(db)
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 13
+        assert version_row[0] == 14
 
 
 @pytest.mark.asyncio

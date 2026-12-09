@@ -96,7 +96,7 @@ async def test_v8_adds_audit_columns_without_inventing_revisions(db_path) -> Non
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 13
+        assert version_row[0] == 14
         assert await _legacy_snapshot(db) == before
 
         plan = (await _rows(db, "SELECT * FROM plans WHERE id = 21"))[0]
@@ -145,7 +145,7 @@ async def test_v8_migration_is_idempotent(db_path) -> None:
         await run_migrations(db)
         await run_migrations(db)
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 13
+        assert version_row[0] == 14
 
 
 @pytest.mark.asyncio

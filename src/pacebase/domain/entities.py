@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
 from pacebase.domain.activity_categories import (
@@ -524,6 +525,10 @@ class RaceResult:
     source: str = "manual"
     recorded_at: datetime | None = None
     is_primary: bool = False
+    invalidated_at: datetime | None = None
+    invalidation_reason: str | None = None
+    corrected_at: datetime | None = None
+    correction_reason: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -561,8 +566,20 @@ class RaceResult:
             value = getattr(self, name)
             if value is not None and value.tzinfo is None:
                 raise ValueError(f"race result {name} must be timezone-aware")
+        for name in ("invalidated_at", "corrected_at"):
+            value = getattr(self, name)
+            if value is not None and value.tzinfo is None:
+                raise ValueError(f"race result {name} must be timezone-aware")
+        _require_optional_text(self.invalidation_reason, "race result invalidation_reason")
+        _require_optional_text(self.correction_reason, "race result correction_reason")
+        if (self.invalidated_at is None) != (self.invalidation_reason is None):
+            raise ValueError(
+                "race result invalidated_at and invalidation_reason must be set together"
+            )
         if not isinstance(self.is_primary, bool):
             raise TypeError("race result is_primary must be a boolean")
+        if self.invalidated_at is not None and self.is_primary:
+            raise ValueError("an invalidated race result cannot be primary")
         has_evidence = (
             has_source
             or self.completion_status != "unknown"
@@ -581,6 +598,101 @@ class RaceResult:
         if self.activity_source is not None and self.external_activity_id is not None:
             return "recorded_activity"
         return "reported_result"
+
+
+_RACE_RESULT_PATCH_KEYS = frozenset(
+    {
+        "activity_source",
+        "external_activity_id",
+        "completion_status",
+        "elapsed_time_s",
+        "official_result",
+        "notes",
+        "source",
+        "recorded_at",
+        "is_primary",
+    }
+)
+_RACE_RESULT_IDENTITY_KEYS = frozenset({"activity_source", "external_activity_id"})
+
+
+def apply_race_result_patch(
+    result: RaceResult,
+    patch: Mapping[str, object],
+) -> RaceResult:
+    """Return a corrected result; omitted keys keep their stored value.
+
+    A present ``None`` explicitly clears ``elapsed_time_s``, ``official_result``
+    or ``notes``. ``completion_status``, ``source`` and ``recorded_at`` cannot be
+    cleared. The activity identity is patched as a pair: both keys must be
+    supplied together, either as two strings to attach/replace the linked
+    activity or as two ``None`` values to unlink it. ``is_primary`` is mutable.
+    Invalidation is not a generic patch field; it is owned by the narrow
+    retraction use case. The resulting record must still satisfy every domain
+    invariant, including the "an activity reference or reported outcome is
+    required" rule.
+    """
+    if not isinstance(patch, Mapping):
+        raise TypeError(f"patch must be a mapping, got {patch!r}")
+    unknown = set(patch) - _RACE_RESULT_PATCH_KEYS
+    if unknown:
+        raise ValueError(f"unsupported race result fields: {sorted(unknown)}")
+    provided_identity = _RACE_RESULT_IDENTITY_KEYS & set(patch)
+    if provided_identity and provided_identity != _RACE_RESULT_IDENTITY_KEYS:
+        raise ValueError("activity_source and external_activity_id must be patched together")
+
+    activity_source = result.activity_source
+    external_activity_id = result.external_activity_id
+    completion_status = result.completion_status
+    elapsed_time_s = result.elapsed_time_s
+    official_result = result.official_result
+    notes = result.notes
+    source = result.source
+    recorded_at = result.recorded_at
+    is_primary = result.is_primary
+
+    for key, value in patch.items():
+        if key == "activity_source":
+            activity_source = _require_optional_text(value, "race result activity_source")
+        elif key == "external_activity_id":
+            external_activity_id = _require_optional_text(value, "race result external_activity_id")
+        elif key == "completion_status":
+            completion_status = (
+                _require_text(value, "race result completion_status").strip().lower()
+            )
+        elif key == "elapsed_time_s":
+            elapsed_time_s = (
+                None
+                if value is None
+                else _require_positive_duration(value, "race result elapsed_time_s")
+            )
+        elif key == "official_result":
+            official_result = _require_optional_text(value, "race result official_result")
+        elif key == "notes":
+            notes = _require_optional_text(value, "race result notes")
+        elif key == "source":
+            source = _require_text(value, "race result source")
+        elif key == "recorded_at":
+            if not isinstance(value, datetime) or value.tzinfo is None:
+                raise ValueError("race result recorded_at must be a timezone-aware datetime")
+            recorded_at = value
+        else:
+            if not isinstance(value, bool):
+                raise TypeError("race result is_primary must be a boolean")
+            is_primary = value
+
+    return replace(
+        result,
+        activity_source=activity_source,
+        external_activity_id=external_activity_id,
+        completion_status=completion_status,
+        elapsed_time_s=elapsed_time_s,
+        official_result=official_result,
+        notes=notes,
+        source=source,
+        recorded_at=recorded_at,
+        is_primary=is_primary,
+    )
 
 
 @dataclass(frozen=True, kw_only=True)

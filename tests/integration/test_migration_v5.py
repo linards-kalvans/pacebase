@@ -126,7 +126,7 @@ async def test_v5_upgrades_populated_v2_preserving_legacy_goals(db_path) -> None
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 13
+        assert version_row[0] == 14
         assert await _snapshot(db) == before
         assert await _rows(db, "PRAGMA foreign_key_check") == []
 
@@ -203,7 +203,7 @@ async def test_v5_upgrades_populated_v4_preserving_profile_and_constraints(db_pa
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 13
+        assert version_row[0] == 14
         assert await _snapshot(db) == before
         assert await _rows(db, "SELECT * FROM athlete_profile") == before_profile
         assert await _rows(db, "SELECT * FROM training_constraints") == before_constraints

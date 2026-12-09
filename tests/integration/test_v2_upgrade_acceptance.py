@@ -139,6 +139,7 @@ _LATER_TABLES = {
     "activity_feedback",
     "activity_feedback_idempotency",
     "race_results",
+    "race_result_idempotency",
 }
 
 

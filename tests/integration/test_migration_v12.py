@@ -122,7 +122,7 @@ async def test_v11_upgrade_preserves_rows_and_adds_empty_race_results(db_path: P
         foreign_keys = await (await db.execute("PRAGMA foreign_key_check")).fetchall()
         integrity = await (await db.execute("PRAGMA integrity_check")).fetchone()
 
-    assert version is not None and int(version[0]) == 13
+    assert version is not None and int(version[0]) == 14
     assert foreign_keys == []
     assert integrity is not None and integrity[0] == "ok"
     assert await _counts(db_path) == (1, 1, 0)
