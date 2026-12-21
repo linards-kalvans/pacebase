@@ -12,7 +12,7 @@ prediction, or a training prescription.
 ISO local dates and the scopes `daily`, `weekly`, `season`, and `race`.
 `target_date` defaults to the athlete's current local date; `goal_id`, when
 provided, must be a positive integer and identify an existing goal. The
-response has `schema_version: "1.0"`, `scope`, `as_of`, `timezone`, `units`,
+response has `schema_version: "3.0"`, `scope`, `as_of`, `timezone`, `units`,
 `athlete`, `recovery`, `subjective_feedback`, `training`, `goals`, `plan`,
 `recovery_quality`, `data_quality`, `activity_feedback`, `warnings`,
 `limitations`, and `missing`. Distances and ascent are in metres,
@@ -36,7 +36,7 @@ date only when it is in the recent activity window; otherwise it is explicitly
 marked missing or outside that window. Untracked feedback uses the scheduled
 date of its linked workout, including a historical plan workout when available;
 flexible undated and missing workouts are labeled rather than assigned a date.
-Local RPE and provider perceived effort remain separate. Records created after the athlete-local
+Feedback includes local `session_rpe`. Records created after the athlete-local
 end of `as_of` are excluded; at most 200 newest records are scanned, with
 `activity_feedback_scan_truncated` if the scan cannot establish completeness.
 Values and links are current stored values, not versions reconstructed as of
@@ -161,7 +161,7 @@ For an MCP integrator, the following is a request and a representative
 
 ```json
 {
-  "schema_version": "1.0",
+  "schema_version": "3.0",
   "scope": "daily",
   "activity_feedback": {"recent": [], "recent_truncated": false},
   "goals": {
@@ -184,7 +184,7 @@ records; they do not prove provider coverage.
 `assess_session_load_v2(activity_type=None, distance_m=None, duration_s=None,
 elevation_gain_m=None, scenario_date=None, planned_workout_id=None,
 intensity=None, purpose=None, include_remaining_planned=True)` is registered
-when the session-load service is supplied. It is additive; the original
+when the session-load service is supplied. Schema 3.0 reports observed `garmin_training_load` and sample counts. The original
 `assess_session_load` remains available. At least `activity_type` or
 `planned_workout_id` is required. The scenario date defaults to athlete-local
 today. Explicit metrics override planned workout targets; otherwise a target

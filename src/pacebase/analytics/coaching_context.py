@@ -30,8 +30,9 @@ from pacebase.domain.entities import (
     TrainingConstraint,
     TrainingPlan,
 )
+from pacebase.domain.measurements import ACTIVITY_METRICS
 
-COACHING_CONTEXT_SCHEMA_VERSION = "1.0"
+COACHING_CONTEXT_SCHEMA_VERSION = "3.0"
 SCOPE_DAILY = "daily"
 SCOPE_WEEKLY = "weekly"
 SCOPE_SEASON = "season"
@@ -158,6 +159,7 @@ def serialize_recovery(recovery: Any) -> dict[str, Any]:
         "sleep_baseline_mean": recovery.sleep_baseline_mean,
         "sleep_deviation": recovery.sleep_deviation,
         "sleep_sample_count": recovery.sleep_sample_count,
+        "garmin_metrics": recovery.garmin_metrics,
     }
 
 
@@ -306,8 +308,6 @@ def _feedback_sort_key(entry: ActivityFeedbackContextEntry) -> tuple[bool, int, 
 def serialize_activity_feedback(entry: ActivityFeedbackContextEntry) -> dict[str, Any]:
     """Serialize one activity-linked feedback record without raw streams.
 
-    ``provider_perceived_effort`` is the stored provider value, reported
-    separately from the locally authored ``session_rpe``; nothing is invented.
     ``occurrence_date``/``occurrence_basis`` describe the day the feedback is
     about, not the day it was entered; ``created_at`` stays separate.
     """
@@ -330,7 +330,6 @@ def serialize_activity_feedback(entry: ActivityFeedbackContextEntry) -> dict[str
         "occurrence_basis": entry.occurrence_basis,
         "recorded_activity_found": view.recorded_activity_found,
         "planned_workout_found": view.planned_workout_found,
-        "provider_perceived_effort": view.provider_perceived_effort,
     }
 
 
@@ -534,8 +533,8 @@ def _serialize_category_summary(summary: Any) -> dict[str, Any]:
         "distance_m": summary.distance_m,
         "duration_s": summary.duration_s,
         "elevation_gain_m": summary.elevation_gain_m,
-        "training_load": summary.training_load,
-        "training_load_sample_count": summary.training_load_sample_count,
+        "garmin_training_load": summary.garmin_training_load,
+        "garmin_training_load_sample_count": summary.garmin_training_load_sample_count,
         "max_session_distance_m": summary.max_session_distance_m,
         "max_session_duration_s": summary.max_session_duration_s,
         "max_session_elevation_gain_m": summary.max_session_elevation_gain_m,
@@ -570,7 +569,7 @@ def serialize_session(activity: Activity, *, tz: tzinfo) -> dict[str, Any]:
         "duration_s": activity.duration,
         "distance_m": activity.distance,
         "elevation_gain_m": activity.elevation_gain,
-        "training_load": activity.training_load,
+        "garmin_metrics": {key: activity.metrics.get(key) for key in ACTIVITY_METRICS},
     }
 
 

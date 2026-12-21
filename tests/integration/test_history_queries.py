@@ -104,7 +104,7 @@ async def test_period_training_summary_uses_exact_sqlite_range(
 
     result = await service.period_training_summary(start=start, end=end)
 
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "3.0"
     assert result.summary is not None
     period = result.summary
     assert period.start_date == start
@@ -279,7 +279,7 @@ async def test_athlete_summary_reuses_recovery_and_reports_sustained_weeks(
 
     summary = await service.athlete_summary(as_of=as_of, lookback_days=42)
 
-    assert summary.schema_version == "1.0"
+    assert summary.schema_version == "3.0"
     assert summary.as_of == as_of
     assert summary.requested_start == start
     assert summary.complete_week_count == 6

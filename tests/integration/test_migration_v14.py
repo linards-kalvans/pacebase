@@ -14,7 +14,10 @@ from pathlib import Path
 import aiosqlite
 import pytest
 
-from pacebase.adapters.sqlite.database import run_migrations  # type: ignore[import-untyped]
+from pacebase.adapters.sqlite.database import (
+    SCHEMA_VERSION,
+    run_migrations,  # type: ignore[import-untyped]
+)
 from pacebase.adapters.sqlite.repositories import SQLiteRepository  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.schema import apply_initial_schema  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.schema_v2 import apply_v2_schema  # type: ignore[import-untyped]
@@ -129,7 +132,7 @@ async def test_v13_upgrade_adds_provenance_columns_and_preserves_results(
         results = [tuple(row) for row in await cursor.fetchall()]
         ledger = await (await db.execute("SELECT COUNT(*) FROM race_result_idempotency")).fetchone()
 
-    assert version is not None and int(version[0]) == 14
+    assert version is not None and int(version[0]) == SCHEMA_VERSION
     assert _RESULT_COLUMNS <= columns
     assert foreign_keys == []
     assert integrity is not None and integrity[0] == "ok"
@@ -255,5 +258,5 @@ async def test_v14_migration_is_idempotent_and_ledger_enforces_result_link(
         await db.rollback()
         rows = await (await db.execute("SELECT COUNT(*) FROM race_result_idempotency")).fetchone()
 
-    assert version is not None and int(version[0]) == 14
+    assert version is not None and int(version[0]) == SCHEMA_VERSION
     assert rows is not None and int(rows[0]) == 0

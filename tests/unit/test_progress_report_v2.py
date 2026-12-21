@@ -136,7 +136,7 @@ def test_reports_category_specific_distance_without_mixed_sport_total() -> None:
 
     report = _report(activities)
 
-    assert report.schema_version == SCHEMA_VERSION == "1.0"
+    assert report.schema_version == SCHEMA_VERSION == "3.0"
     assert report.method == METHOD
     assert report.requested_start == WEEK_START
     assert report.requested_end == WEEK_END

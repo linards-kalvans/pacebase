@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import TypeVar
+
+from pacebase.domain.entities import RawPayload
+
+type MetricValues = Mapping[str, int | float | str | None]
 
 T = TypeVar("T")
 
@@ -20,6 +24,11 @@ class Page[T]:
 
     items: Sequence[T]
     next_cursor: str | None = None
+    request_path: str | None = None
+    # Optional normalized measurements keyed by the item identity.
+    metrics: Mapping[str, MetricValues] = field(default_factory=dict, repr=False)
+    # When projections join multiple endpoints, preserve the original responses.
+    raw_payloads: Sequence[RawPayload] | None = None
 
 
 # Dataset labels used by cursors and sync orchestration.

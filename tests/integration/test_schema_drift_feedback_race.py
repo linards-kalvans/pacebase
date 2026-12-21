@@ -257,7 +257,7 @@ async def test_known_legacy_feedback_table_is_rebuilt_to_canonical(db_path: Path
         await run_migrations(db)
         await run_migrations(db)
 
-    assert _version(db_path) == SCHEMA_VERSION == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert {
         "perceived_difficulty",
         "enjoyment",
@@ -368,7 +368,7 @@ async def test_unknown_feedback_constraint_fails_closed_without_changes(
         with pytest.raises(SchemaRepairError, match="unrecognized constraint shape"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _columns(db_path, "activity_feedback") == before_columns
     assert (
         _rows(
@@ -393,7 +393,7 @@ async def test_legacy_race_activity_index_is_replaced_with_live_row_partial_inde
         await run_migrations(db)
         await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     repaired_sql = _index_sql(db_path, "idx_race_results_activity")
     assert "invalidated_at IS NULL" in repaired_sql
     _assert_integrity(db_path)
@@ -432,7 +432,7 @@ async def test_unknown_race_index_fails_closed_without_changes(db_path: Path) ->
         with pytest.raises(SchemaRepairError, match="unrecognized definition"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _index_sql(db_path, "idx_race_results_activity") == before_sql
     assert _rows(db_path, "SELECT * FROM race_results ORDER BY id") == before_rows
 
@@ -454,7 +454,7 @@ async def test_legacy_feedback_with_extra_check_is_not_rebuilt(db_path: Path) ->
         with pytest.raises(SchemaRepairError, match="unrecognized constraint shape"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _columns(db_path, "activity_feedback") == before_columns
     assert (
         _rows(
@@ -492,7 +492,7 @@ async def test_inbound_foreign_key_prevents_feedback_rebuild_without_child_loss(
         with pytest.raises(SchemaRepairError, match="references activity_feedback"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _columns(db_path, "activity_feedback") == before_columns
     assert (
         _rows(
@@ -535,7 +535,7 @@ async def test_triggers_referencing_feedback_prevent_rebuild(db_path: Path) -> N
         with pytest.raises(SchemaRepairError, match="trigger"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _columns(db_path, "activity_feedback") == before_columns
     assert (
         _rows(
@@ -578,7 +578,7 @@ async def test_invalid_feedback_content_fails_closed_before_rebuild(db_path: Pat
         with pytest.raises(SchemaRepairError, match="would violate"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _columns(db_path, "activity_feedback") == before_columns
     assert (
         _rows(
@@ -614,7 +614,7 @@ async def test_feedback_rebuild_rolls_back_on_mid_rebuild_failure(
         with pytest.raises(RuntimeError, match="simulated feedback rebuild failure"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _columns(db_path, "activity_feedback") == before_columns
     assert (
         _rows(
@@ -673,7 +673,7 @@ async def test_concurrent_starters_rebuild_feedback_once(
         await asyncio.wait_for(asyncio.gather(first, second), timeout=10.0)
 
     assert repair_calls == 1
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert {"perceived_difficulty", "enjoyment", "discomfort_notes"} <= _columns(
         db_path, "activity_feedback"
     )
@@ -709,7 +709,7 @@ async def test_malformed_invalidated_column_blocks_race_index_accept_and_repair(
         with pytest.raises(SchemaRepairError, match="invalidated_at"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _table_sql(db_path, "race_results") == before_table_sql
     assert _index_sql(db_path, "idx_race_results_activity") == before_index_sql
     assert _rows(db_path, "SELECT * FROM race_results ORDER BY id") == before_rows
@@ -740,6 +740,6 @@ async def test_race_index_repair_rolls_back_on_integrity_failure(
         with pytest.raises(SchemaRepairError, match="duplicate live activity identities"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _index_sql(db_path, "idx_race_results_activity") == before_sql
     assert _rows(db_path, "SELECT * FROM race_results ORDER BY id") == before_rows

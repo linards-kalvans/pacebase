@@ -46,6 +46,9 @@ class Activity:
     average_speed: float | None = None  # m/s
     training_load: float | None = None
     perceived_effort: int | None = None
+    metrics: Mapping[str, float | int | str | None] = field(
+        default_factory=dict, repr=False, hash=False
+    )
 
     @property
     def identity(self) -> tuple[str, str]:
@@ -76,6 +79,11 @@ class ActivityStream:
     value: float = 0.0
 
 
+# Known HRV measurement types. Operator configuration may label a generic
+# provider ``hrv`` value with one of these; anything else is invalid.
+HRV_MEASUREMENT_TYPES: frozenset[str] = frozenset({"rmssd", "sdnn"})
+
+
 @dataclass(frozen=True, kw_only=True)
 class DailyWellness:
     """A daily wellness record.
@@ -97,6 +105,9 @@ class DailyWellness:
     readiness: float | None = None
     weight: float | None = None  # kg
     vo2max: float | None = None
+    metrics: Mapping[str, float | int | str | None] = field(
+        default_factory=dict, repr=False, hash=False
+    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -222,6 +233,9 @@ class RunStreams:
     seconds per kilometre; ``hr`` is beats per minute.
     """
 
+    dynamics: Mapping[str, float] = field(default_factory=dict)
+    decode_failed: bool = False
+    raw_payload: RawPayload | None = field(default=None, repr=False)
     hr: list[tuple[datetime, float]] = field(default_factory=list)
     pace: list[tuple[datetime, float]] = field(default_factory=list)
 

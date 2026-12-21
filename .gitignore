@@ -100,5 +100,10 @@ logs/
 
 # SQLite sidecars (suffixes not covered above)
 *.db-shm
-*.db.bak
+*.db.bak*
+*.db.*.bak
 pacebase.db.before-*
+
+# Private SQLite snapshots and migration evidence
+/.pacebase-backups/
+/docs/garmin-migration-plan.md

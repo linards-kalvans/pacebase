@@ -243,7 +243,7 @@ async def test_empty_drifted_table_is_repaired_and_sequence_is_safe(db_path: Pat
         await run_migrations(db)
         await run_migrations(db)
 
-    assert _version(db_path) == SCHEMA_VERSION == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert "AUTOINCREMENT" in _ddl(db_path)
     assert _feelings(db_path) == []
     assert _ledger(db_path) == []
@@ -274,7 +274,7 @@ async def test_populated_drifted_table_is_repaired_and_replay_stays_conflicting(
     async with open_database(db_path) as db:
         await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert "AUTOINCREMENT" in _ddl(db_path)
     assert _feelings(db_path) == before_feelings
     assert _ledger(db_path) == before_ledger
@@ -318,7 +318,7 @@ async def test_deleted_ledger_id_is_seeded_past_without_inventing_history(
     assert _feelings(db_path) == []
     assert len(_ledger(db_path)) == 1
     assert _sequence(db_path) == 3
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     _assert_integrity(db_path)
 
     async with open_database(db_path) as db:
@@ -370,7 +370,7 @@ async def test_retained_ledger_binding_to_existing_row_fails_closed(
         with pytest.raises(SchemaRepairError, match=message):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _ddl(db_path) == before_ddl
     assert _feelings(db_path) == before_feelings
     assert _ledger(db_path) == before_ledger
@@ -468,7 +468,7 @@ async def test_unrecognized_table_definition_fails_closed(
         with pytest.raises(SchemaRepairError, match=message):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _ddl(db_path) == before_ddl
     assert len(_feelings(db_path)) == 1
 
@@ -516,7 +516,7 @@ async def test_trigger_referencing_feelings_fails_closed(db_path: Path) -> None:
             await run_migrations(db)
 
     assert _ddl(db_path) == before_ddl
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
 
 
 @pytest.mark.asyncio
@@ -536,7 +536,7 @@ async def test_inbound_foreign_key_fails_closed(db_path: Path) -> None:
             await run_migrations(db)
 
     assert _ddl(db_path) == before_ddl
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
 
 
 @pytest.mark.asyncio
@@ -552,7 +552,7 @@ async def test_missing_ledger_index_fails_closed(db_path: Path) -> None:
             await run_migrations(db)
 
     assert "AUTOINCREMENT" not in _ddl(db_path)
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
 
 
 @pytest.mark.parametrize(
@@ -594,7 +594,7 @@ async def test_related_view_fails_closed_before_rebuild(
         with pytest.raises(SchemaRepairError, match="view"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _ddl(db_path) == before_ddl
     assert (
         _rows(
@@ -639,7 +639,7 @@ async def test_failed_repair_rolls_back_every_change(
         with pytest.raises(SchemaRepairError, match="forced post-rebuild failure"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _ddl(db_path) == before_ddl
     assert _feelings(db_path) == before_feelings
     assert _ledger(db_path) == before_ledger
@@ -691,7 +691,7 @@ async def test_concurrent_starters_repair_once_and_both_validate(
         await asyncio.wait_for(asyncio.gather(first, second), timeout=10.0)
 
     assert repair_calls == 1
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert "AUTOINCREMENT" in _ddl(db_path)
     assert _sequence(db_path) == 2
     _assert_integrity(db_path)
@@ -713,7 +713,7 @@ async def test_canonical_sequence_deficit_with_existing_binding_fails_closed(
         with pytest.raises(SchemaRepairError, match="no immutable evidence"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _ddl(db_path) == before_ddl
     assert _feelings(db_path) == before_feelings
     assert _ledger(db_path) == before_ledger
@@ -735,7 +735,7 @@ async def test_canonical_sequence_deficit_with_only_deleted_ledger_is_reseeded(
     async with open_database(db_path) as db:
         await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _ddl(db_path) == before_ddl
     assert "AUTOINCREMENT" in _ddl(db_path)
     assert _feelings(db_path) == []
@@ -766,7 +766,7 @@ async def test_v13_canonical_feelings_upgrade_preserves_rows(db_path: Path) -> N
     async with open_database(db_path) as db:
         await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _feelings(db_path) == before_feelings
     assert _ledger(db_path) == before_ledger
     race_columns = {str(row["name"]) for row in _rows(db_path, "PRAGMA table_info(race_results)")}
@@ -789,7 +789,7 @@ async def test_v13_safe_drift_is_repaired_inside_v14_transaction(db_path: Path) 
     async with open_database(db_path) as db:
         await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert "AUTOINCREMENT" in _ddl(db_path)
     assert _feelings(db_path) == before_feelings
     assert _ledger(db_path) == []

@@ -12,7 +12,10 @@ from typing import Any
 import aiosqlite
 import pytest
 
-from pacebase.adapters.sqlite.database import run_migrations  # type: ignore[import-untyped]
+from pacebase.adapters.sqlite.database import (
+    SCHEMA_VERSION,
+    run_migrations,  # type: ignore[import-untyped]
+)
 from pacebase.adapters.sqlite.schema import apply_initial_schema  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.schema_v2 import apply_v2_schema  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.schema_v3 import apply_v3_schema  # type: ignore[import-untyped]
@@ -156,7 +159,7 @@ async def test_v7_upgrades_populated_database_without_inventing_plan_state(
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 14
+        assert version_row[0] == SCHEMA_VERSION
         assert await _legacy_snapshot(db) == before
         await _assert_v7_legacy_plan_untouched(db)
 

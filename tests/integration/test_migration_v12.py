@@ -14,7 +14,10 @@ from pathlib import Path
 import aiosqlite
 import pytest
 
-from pacebase.adapters.sqlite.database import run_migrations  # type: ignore[import-untyped]
+from pacebase.adapters.sqlite.database import (
+    SCHEMA_VERSION,
+    run_migrations,  # type: ignore[import-untyped]
+)
 from pacebase.adapters.sqlite.repositories import SQLiteRepository  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.schema import apply_initial_schema  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.schema_v2 import apply_v2_schema  # type: ignore[import-untyped]
@@ -122,7 +125,7 @@ async def test_v11_upgrade_preserves_rows_and_adds_empty_race_results(db_path: P
         foreign_keys = await (await db.execute("PRAGMA foreign_key_check")).fetchall()
         integrity = await (await db.execute("PRAGMA integrity_check")).fetchone()
 
-    assert version is not None and int(version[0]) == 14
+    assert version is not None and int(version[0]) == SCHEMA_VERSION
     assert foreign_keys == []
     assert integrity is not None and integrity[0] == "ok"
     assert await _counts(db_path) == (1, 1, 0)

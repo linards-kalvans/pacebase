@@ -1,8 +1,4 @@
-"""Explicit FastMCP contracts for additive quality and history tools.
-
-The original read responses are unchanged; the added tools are additive
-and are exercised through the real FastMCP tool runner against SQLite.
-"""
+"""Exercise the Garmin quality contracts through FastMCP and SQLite."""
 
 from __future__ import annotations
 
@@ -36,7 +32,8 @@ EXPECTED_TOOLS = {
     "assess_session_load",
 }
 
-OLD_RECOVERY_KEYS = {
+RECOVERY_KEYS = {
+    "garmin_metrics",
     "schema_version",
     "method",
     "insufficient_data",
@@ -122,7 +119,7 @@ async def test_additive_tools_are_registered_without_replacing_old_ones(
 
 
 @pytest.mark.asyncio
-async def test_old_recovery_contract_is_unchanged(
+async def test_recovery_contract_includes_garmin_metrics(
     migrated_db: SQLiteRepository,
 ) -> None:
     await _seed_wellness(migrated_db)
@@ -130,8 +127,8 @@ async def test_old_recovery_contract_is_unchanged(
 
     result = await _invoke(server, "get_recovery_status", target_date=AS_OF.isoformat())
 
-    assert result["schema_version"] == "1.0"
-    assert set(result) == OLD_RECOVERY_KEYS
+    assert result["schema_version"] == "3.0"
+    assert set(result) == RECOVERY_KEYS
 
 
 @pytest.mark.asyncio
@@ -187,7 +184,7 @@ async def test_data_quality_tool_separates_as_of_observations_from_current_metad
 
     result = await _invoke(server, "get_data_quality", as_of=AS_OF.isoformat())
 
-    assert result["schema_version"] == "1.0"
+    assert result["schema_version"] == "3.0"
     assert result["as_of"] == AS_OF.isoformat()
     assert result["operational_metadata_is_current"] is True
     assert set(result["observations"]) == {"wellness", "activities"}
@@ -277,7 +274,7 @@ async def test_trail_race_evidence_is_old_contract_without_probability_fields(
         elevation_gain_m=1600.0,
     )
 
-    assert evidence["schema_version"] == "1.0"
+    assert evidence["schema_version"] == "3.0"
     assert "probability_lower_percent" not in evidence
     assert "probability_upper_percent" not in evidence
     expected = {
@@ -285,7 +282,7 @@ async def test_trail_race_evidence_is_old_contract_without_probability_fields(
         for key, value in legacy.items()
         if key not in {"probability_lower_percent", "probability_upper_percent"}
     }
-    expected["schema_version"] = "1.0"
+    expected["schema_version"] = "3.0"
     assert evidence == expected
 
     tools = await server.list_tools()

@@ -567,6 +567,13 @@ def _snapshot(path: Path) -> dict[str, Any]:
     snapshot: dict[str, Any] = {
         table: _rows(path, f"SELECT * FROM {table} ORDER BY rowid") for table in _V11_FULL_TABLES
     }
+    from pacebase.adapters.sqlite.schema_v15 import ACTIVITY_COLUMNS, WELLNESS_COLUMNS
+
+    for table, columns in (("activities", ACTIVITY_COLUMNS), ("daily_wellness", WELLNESS_COLUMNS)):
+        for row in snapshot[table]:
+            for name in columns:
+                if name in row:
+                    assert row.pop(name) is None
     snapshot["goals"] = _goal_rows(path, _GOAL_V11_COLUMNS)
     return snapshot
 
@@ -642,7 +649,7 @@ async def test_populated_v11_upgrades_to_v14_preserving_every_authored_row(
 
     await _upgrade(db_path)
 
-    assert _user_version(db_path) == SCHEMA_VERSION == 14
+    assert _user_version(db_path) == SCHEMA_VERSION
     _assert_integrity(db_path)
     _assert_race_result_foreign_keys(db_path)
     # Exact row-level preservation: goals keep their legacy/effective columns and
@@ -802,7 +809,7 @@ async def test_populated_v2_goals_gain_conservative_provenance_without_rewrites(
 
     await _upgrade(db_path)
 
-    assert _user_version(db_path) == SCHEMA_VERSION == 14
+    assert _user_version(db_path) == SCHEMA_VERSION
     _assert_integrity(db_path)
     assert _goal_rows(db_path, _GOAL_V2_COLUMNS) == goals_before
     assert (

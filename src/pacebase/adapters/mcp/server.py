@@ -74,6 +74,7 @@ from pacebase.domain.errors import (
     NotFoundError,
     SourcePayloadError,
 )
+from pacebase.domain.measurements import ACTIVITY_METRICS, WELLNESS_METRICS
 
 EXPECTED_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -148,7 +149,7 @@ COACHING_CONFIG_SCHEMA_VERSION = "1.0"
 SUBJECTIVE_FEEDBACK_V2_SCHEMA_VERSION = "2.0"
 PLAN_V2_SCHEMA_VERSION = "2.0"
 PLAN_REVISION_SCHEMA_VERSION = "1.0"
-ACTIVITY_FEEDBACK_SCHEMA_VERSION = "1.0"
+ACTIVITY_FEEDBACK_SCHEMA_VERSION = "3.0"
 WORKOUT_MATCH_SCHEMA_VERSION = "1.0"
 PLAN_ADHERENCE_SCHEMA_VERSION = "1.0"
 COACHING_CONTEXT_SCHEMA_VERSION = "1.0"
@@ -779,8 +780,8 @@ def _serialize_training_context(ctx: TrainingContext) -> dict[str, object]:
         "method": ctx.method,
         "days_7": _serialize_load_window(ctx.days_7),
         "days_28": _serialize_load_window(ctx.days_28),
-        "non_run_training_load_28d": ctx.non_run_training_load_28d,
-        "non_run_training_load_sample_count": ctx.non_run_training_load_sample_count,
+        "non_run_garmin_training_load_28d": ctx.non_run_training_load_28d,
+        "non_run_garmin_training_load_sample_count": ctx.non_run_training_load_sample_count,
         "latest_activity_date": ctx.latest_activity_date.isoformat()
         if ctx.latest_activity_date
         else None,
@@ -824,6 +825,7 @@ def _serialize_recovery(rec: RecoveryResult) -> dict[str, object]:
     return {
         "schema_version": rec.schema_version,
         "method": rec.method,
+        "garmin_metrics": rec.garmin_metrics,
         "insufficient_data": rec.insufficient_data,
         "sample_count": rec.sample_count,
         "hrv_latest": rec.hrv_latest,
@@ -985,8 +987,8 @@ def _serialize_category_summary(summary: CategorySummary) -> dict[str, object]:
         "distance_m": summary.distance_m,
         "duration_s": summary.duration_s,
         "elevation_gain_m": summary.elevation_gain_m,
-        "training_load": summary.training_load,
-        "training_load_sample_count": summary.training_load_sample_count,
+        "garmin_training_load": summary.garmin_training_load,
+        "garmin_training_load_sample_count": summary.garmin_training_load_sample_count,
         "max_session_distance_m": summary.max_session_distance_m,
         "max_session_duration_s": summary.max_session_duration_s,
         "max_session_elevation_gain_m": summary.max_session_elevation_gain_m,
@@ -1582,7 +1584,6 @@ def _serialize_activity_feedback(result: Any) -> dict[str, object]:
         "perceived_difficulty": feedback.perceived_difficulty,
         "enjoyment": feedback.enjoyment,
         "discomfort_notes": feedback.discomfort_notes,
-        "provider_perceived_effort": result.provider_perceived_effort,
         "notes": feedback.notes,
         "created_at": _iso_datetime(feedback.created_at),
         "updated_at": _iso_datetime(feedback.updated_at),
@@ -1755,7 +1756,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
         sport: str | None = None,
         category: str | None = None,
     ) -> dict[str, object]:
-        """Return recent activities within the last ``days`` days.
+        """Return recent activities with Garmin load, effects, power, cadence and running dynamics.
 
         ``days`` must be between 1 and 3650. ``sport`` filters by
         exact raw activity type (e.g. ``"run"``). ``category`` filters
@@ -1795,8 +1796,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
                     "max_hr": a.max_hr,
                     "average_pace": a.average_pace,
                     "average_speed": a.average_speed,
-                    "training_load": a.training_load,
-                    "perceived_effort": a.perceived_effort,
+                    **{key: a.metrics.get(key) for key in ACTIVITY_METRICS},
                 }
                 for a in result.activities
             ],
@@ -1804,7 +1804,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
 
     @mcp.tool
     async def get_activity(activity_id: int, include_streams: bool = False) -> dict[str, object]:
-        """Return a single activity by internal id.
+        """Return one activity by internal id with Garmin measurements and optional streams.
 
         The activity payload carries both the raw ``activity_type``
         and the derived ``category``. Set ``include_streams=True`` to
@@ -1839,8 +1839,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
                 "max_hr": activity.max_hr,
                 "average_pace": activity.average_pace,
                 "average_speed": activity.average_speed,
-                "training_load": activity.training_load,
-                "perceived_effort": activity.perceived_effort,
+                **{key: activity.metrics.get(key) for key in ACTIVITY_METRICS},
             },
             "streams": [
                 {
@@ -1854,7 +1853,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
 
     @mcp.tool
     async def get_daily_wellness(start: str, end: str) -> dict[str, object]:
-        """Return daily wellness records within ``[start, end]`` inclusive."""
+        """Return daily wellness including Body Battery, steps, sleep stages (seconds), HRV, respiration and SpO2 for the inclusive date range. Missing measurements are null."""
         start_date = _parse_iso_date_param(start, "start")
         end_date = _parse_iso_date_param(end, "end")
         try:
@@ -1876,7 +1875,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
                     "sleep_duration": w.sleep_duration,
                     "sleep_score": w.sleep_score,
                     "stress": w.stress,
-                    "readiness": w.readiness,
+                    **{key: w.metrics.get(key) for key in WELLNESS_METRICS},
                     "weight": w.weight,
                     "vo2max": w.vo2max,
                 }
@@ -1886,14 +1885,11 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
 
     @mcp.tool
     async def get_training_summary(start: str, end: str) -> dict[str, object]:
-        """Return legacy 7-day and 28-day category-aggregate volume.
+        """Return Garmin load by category, mean training effects and daily intensity totals.
 
-        Legacy behavior is unchanged: both windows are clipped to the
-        requested ``[start, end]`` range before calculation, so a short
-        request yields truncated rolling totals. The response fields are
-        unchanged. Use ``get_rolling_training_summary`` for full trailing
-        windows. ``activity_type`` is the raw provider value; ``category``
-        is the derived sport category. Each window exposes a category
+        Both 7-day and 28-day windows are clipped to the requested range.
+        Use ``get_rolling_training_summary`` for full trailing load windows.
+        Each window exposes a category
         breakdown with per-category counts and metric aggregates. Numeric
         metrics sum only reported values; aggregates without any
         contributing sample report ``null`` (never ``0``).
@@ -1913,9 +1909,10 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
             "volume": {
                 "method": volume.method,
                 "days_7": {
+                    **result.garmin["days_7"],
                     "all_activity_count": volume.days_7.all_activity_count,
-                    "all_training_load": volume.days_7.all_training_load,
-                    "all_training_load_sample_count": (
+                    "all_garmin_training_load": volume.days_7.all_training_load,
+                    "all_garmin_training_load_sample_count": (
                         volume.days_7.all_training_load_sample_count
                     ),
                     "by_category": {
@@ -1924,16 +1921,17 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
                             "distance_m": entry.distance_m,
                             "duration_s": entry.duration_s,
                             "elevation_gain_m": entry.elevation_gain_m,
-                            "training_load": entry.training_load,
-                            "training_load_sample_count": entry.training_load_sample_count,
+                            "garmin_training_load": entry.training_load,
+                            "garmin_training_load_sample_count": entry.training_load_sample_count,
                         }
                         for cat, entry in volume.days_7.by_category.items()
                     },
                 },
                 "days_28": {
+                    **result.garmin["days_28"],
                     "all_activity_count": volume.days_28.all_activity_count,
-                    "all_training_load": volume.days_28.all_training_load,
-                    "all_training_load_sample_count": (
+                    "all_garmin_training_load": volume.days_28.all_training_load,
+                    "all_garmin_training_load_sample_count": (
                         volume.days_28.all_training_load_sample_count
                     ),
                     "by_category": {
@@ -1942,8 +1940,8 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
                             "distance_m": entry.distance_m,
                             "duration_s": entry.duration_s,
                             "elevation_gain_m": entry.elevation_gain_m,
-                            "training_load": entry.training_load,
-                            "training_load_sample_count": entry.training_load_sample_count,
+                            "garmin_training_load": entry.training_load,
+                            "garmin_training_load_sample_count": entry.training_load_sample_count,
                         }
                         for cat, entry in volume.days_28.by_category.items()
                     },
@@ -2049,7 +2047,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
 
     @mcp.tool
     async def get_recovery_status(target_date: str | None = None) -> dict[str, object]:
-        """Return recovery measurements, baselines, deviations, method."""
+        """Return recovery measurements and Garmin metrics with 28-day sample counts, earlier-day baselines and latest deviations."""
         if target_date is None:
             day: date | None = None
         else:
@@ -2058,24 +2056,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
             result = await query_service.recovery_status(day=day)
         except (ConfigurationError, NotFoundError, SourcePayloadError) as exc:
             raise _server_error(str(exc)) from exc
-        return {
-            "schema_version": result.schema_version,
-            "method": result.method,
-            "insufficient_data": result.insufficient_data,
-            "sample_count": result.sample_count,
-            "hrv_latest": result.hrv_latest,
-            "hrv_baseline_mean": result.hrv_baseline_mean,
-            "hrv_deviation": result.hrv_deviation,
-            "hrv_sample_count": result.hrv_sample_count,
-            "resting_hr_latest": result.resting_hr_latest,
-            "resting_hr_baseline_mean": result.resting_hr_baseline_mean,
-            "resting_hr_deviation": result.resting_hr_deviation,
-            "resting_hr_sample_count": result.resting_hr_sample_count,
-            "sleep_latest": result.sleep_latest,
-            "sleep_baseline_mean": result.sleep_baseline_mean,
-            "sleep_deviation": result.sleep_deviation,
-            "sleep_sample_count": result.sleep_sample_count,
-        }
+        return _serialize_recovery(result)
 
     @mcp.tool
     async def get_recovery_quality(target_date: str | None = None) -> dict[str, object]:
@@ -2163,7 +2144,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
             raise _server_error(str(exc)) from exc
         return _serialize_trail_readiness(
             result,
-            schema_version="1.0",
+            schema_version="3.0",
             include_probability=False,
         )
 

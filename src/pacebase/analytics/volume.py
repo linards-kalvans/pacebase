@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, tzinfo
 from typing import Any
@@ -11,6 +13,7 @@ from pacebase.domain.activity_categories import (
     ActivityCategory,
     category_for_activity_type,
 )
+from pacebase.domain.entities import Activity, DailyWellness
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -213,3 +216,54 @@ def calculate_volume(
     days_7 = _aggregate(activities, end_day, tz, 7)
     days_28 = _aggregate(activities, end_day, tz, 28)
     return VolumeResult(days_7=days_7, days_28=days_28)
+
+
+def calculate_garmin_summary(
+    activities: Sequence[Activity],
+    wellness: Sequence[DailyWellness],
+    *,
+    end_day: date,
+    tz: tzinfo | None = None,
+) -> dict[str, dict[str, dict[str, float | int | None]]]:
+    """Summarize reported activity effects and daily minutes with coverage."""
+
+    def finite(value: Any) -> float | None:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    result = {}
+    for days in (7, 28):
+        window: dict[str, dict[str, float | int | None]] = {}
+        for key in ("aerobic_training_effect", "anaerobic_training_effect"):
+            values = []
+            for activity in activities:
+                start = activity.start_time
+                if start is None or not _within_window(
+                    _to_athlete_local(_require_aware(start), tz), end_day, days
+                ):
+                    continue
+                value = finite(activity.metrics.get(key))
+                if value is not None:
+                    values.append(value)
+            window[key] = {
+                "mean": sum(values) / len(values) if values else None,
+                "sample_count": len(values),
+            }
+        for key in ("daily_moderate_intensity_minutes", "daily_vigorous_intensity_minutes"):
+            values = []
+            for day in wellness:
+                observed = day.date
+                if observed is None or not _within_window(observed, end_day, days):
+                    continue
+                value = finite(day.metrics.get(key))
+                if value is not None:
+                    values.append(value)
+            window[key] = {
+                "total": sum(values) if values else None,
+                "observed_days": len(values),
+                "daily_average": sum(values) / len(values) if values else None,
+            }
+        result[f"days_{days}"] = window
+    return result

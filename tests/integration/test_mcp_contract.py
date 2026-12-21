@@ -7,10 +7,10 @@ Covers:
 - No raw SQL, HTTP transport, agent-specific, or coaching/medical tools
 - Each tool delegates to QueryService
 - Typed inputs and response dataclasses
-- Schema 1.2 for trail/training readiness tools
+- Schema 3.0 for trail/training readiness tools
 - Invalid ISO dates become MCP RuntimeError
 - ValueError from service becomes RuntimeError
-- Successful returned dictionaries have schema_version "1.2", method metadata,
+- Successful returned dictionaries have schema_version "3.0", method metadata,
   explicit null values preserved, expected nested mappings, no forbidden advice fields
 - Tool descriptions state deterministic evidence/context, non-calibrated heuristic,
   no medical/training prescription
@@ -248,7 +248,7 @@ async def test_get_recovery_status_tool_exists() -> None:
 
 @pytest.mark.asyncio
 async def test_recovery_tool_returns_structured_schema_versioned_data() -> None:
-    """get_recovery_status output must have schema_version='1.0' and be structured."""
+    """get_recovery_status output must have schema_version='3.0' and be structured."""
     server = _make_server()
     tool = await _get_tool_by_name(server, "get_recovery_status")
     assert tool is not None, "Tool 'get_recovery_status' not registered"
@@ -311,8 +311,8 @@ async def test_assess_session_load_tool_exists_and_accepts_params() -> None:
 
 
 @pytest.mark.asyncio
-async def test_trail_race_readiness_tool_returns_structured_schema_1_1() -> None:
-    """get_trail_race_readiness output schema is structured (schema_version 1.1)."""
+async def test_trail_race_readiness_tool_returns_structured_schema_3_0() -> None:
+    """get_trail_race_readiness output schema is structured (schema_version 3.0)."""
     server = _make_server()
     tool = await _get_tool_by_name(server, "get_trail_race_readiness")
     assert tool is not None, "Tool 'get_trail_race_readiness' not registered"
@@ -320,8 +320,8 @@ async def test_trail_race_readiness_tool_returns_structured_schema_1_1() -> None
 
 
 @pytest.mark.asyncio
-async def test_training_readiness_tool_returns_structured_schema_1_1() -> None:
-    """get_training_readiness output schema is structured (schema_version 1.1)."""
+async def test_training_readiness_tool_returns_structured_schema_3_0() -> None:
+    """get_training_readiness output schema is structured (schema_version 3.0)."""
     server = _make_server()
     tool = await _get_tool_by_name(server, "get_training_readiness")
     assert tool is not None, "Tool 'get_training_readiness' not registered"
@@ -329,8 +329,8 @@ async def test_training_readiness_tool_returns_structured_schema_1_1() -> None:
 
 
 @pytest.mark.asyncio
-async def test_assess_session_load_tool_returns_structured_schema_1_1() -> None:
-    """assess_session_load output schema is structured (schema_version 1.1)."""
+async def test_assess_session_load_tool_returns_structured_schema_3_0() -> None:
+    """assess_session_load output schema is structured (schema_version 3.0)."""
     server = _make_server()
     tool = await _get_tool_by_name(server, "assess_session_load")
     assert tool is not None, "Tool 'assess_session_load' not registered"
@@ -398,7 +398,7 @@ async def test_get_trail_race_readiness_value_error_becomes_runtime_error() -> N
 
 @pytest.mark.asyncio
 async def test_get_trail_race_readiness_success_structure() -> None:
-    """get_trail_race_readiness returns dict with schema_version 1.2, method, nested mappings."""
+    """get_trail_race_readiness returns dict with schema_version 3.0, method, nested mappings."""
     server = _make_server()
     # Race date 30 days from now
     race_date = (datetime.now(tz=UTC).date() + timedelta(days=30)).isoformat()
@@ -409,7 +409,7 @@ async def test_get_trail_race_readiness_success_structure() -> None:
         distance_m=35000.0,
         elevation_gain_m=1600.0,
     )
-    assert result["schema_version"] == "1.2"
+    assert result["schema_version"] == "3.0"
     assert "method" in result
     assert "training_context" in result
     assert isinstance(result["training_context"], dict)
@@ -420,14 +420,14 @@ async def test_get_trail_race_readiness_success_structure() -> None:
 
 @pytest.mark.asyncio
 async def test_get_training_readiness_success_structure() -> None:
-    """get_training_readiness returns dict with schema_version 1.2, recovery, training_context.
+    """get_training_readiness returns dict with schema_version 3.0, recovery, training_context.
 
     Top-level has schema_version, recovery, training_context, insufficient_data.
     Method metadata lives in nested recovery and training_context.
     """
     server = _make_server()
     result = await _invoke_tool(server, "get_training_readiness")
-    assert result["schema_version"] == "1.2"
+    assert result["schema_version"] == "3.0"
     assert "recovery" in result
     assert isinstance(result["recovery"], dict)
     assert "method" in result["recovery"], "Nested recovery must have method metadata"
@@ -442,7 +442,7 @@ async def test_get_training_readiness_success_structure() -> None:
 
 @pytest.mark.asyncio
 async def test_assess_session_load_success_structure() -> None:
-    """assess_session_load returns dict with schema_version 1.2, training_context, comparables."""
+    """assess_session_load returns dict with schema_version 3.0, training_context, comparables."""
     server = _make_server()
     result = await _invoke_tool(
         server,
@@ -453,7 +453,7 @@ async def test_assess_session_load_success_structure() -> None:
         elevation_gain_m=100.0,
         planned_week_run_distance_m=30000.0,
     )
-    assert result["schema_version"] == "1.2"
+    assert result["schema_version"] == "3.0"
     assert "method" in result
     assert "training_context" in result
     assert isinstance(result["training_context"], dict)
@@ -658,8 +658,8 @@ async def test_get_recent_activities_invalid_category_becomes_runtime_error() ->
 
 
 @pytest.mark.asyncio
-async def test_get_activity_returns_schema_1_1_and_category() -> None:
-    """get_activity uses schema 1.1 and the activity payload includes its category."""
+async def test_get_activity_returns_schema_3_0_and_category() -> None:
+    """get_activity uses schema 3.0 and the activity payload includes its category."""
     activity = Activity(
         source="intervals",
         external_id="run-1",
@@ -671,37 +671,41 @@ async def test_get_activity_returns_schema_1_1_and_category() -> None:
     )
     server = _make_seeded_server(activity)
     result = await _invoke_tool(server, "get_activity", activity_id=1, include_streams=False)
-    assert result["schema_version"] == "1.1"
+    assert result["schema_version"] == "3.0"
     assert result["activity"]["category"] == "running"
 
 
 @pytest.mark.asyncio
-async def test_get_training_summary_uses_schema_2_0_category_summary() -> None:
-    """get_training_summary uses schema 2.0 with per-category summary, no legacy fields."""
+async def test_get_training_summary_uses_schema_3_0_category_summary() -> None:
+    """get_training_summary uses schema 3.0 with per-category summary, no legacy fields."""
     server = _make_server()
     result = await _invoke_tool(
         server, "get_training_summary", start="2026-08-01", end="2026-08-11"
     )
-    assert result["schema_version"] == "2.0"
+    assert result["schema_version"] == "3.0"
     days_7 = result["volume"]["days_7"]
     assert set(days_7["by_category"].keys()) == CATEGORIES
-    for field in ("all_activity_count", "all_training_load", "all_training_load_sample_count"):
+    for field in (
+        "all_activity_count",
+        "all_garmin_training_load",
+        "all_garmin_training_load_sample_count",
+    ):
         assert field in days_7, f"missing {field}"
     for legacy in ("count", "distance_m", "duration_s"):
         assert legacy not in days_7, f"legacy field {legacy} must not exist at window root"
 
 
 @pytest.mark.asyncio
-async def test_get_training_readiness_uses_schema_1_2() -> None:
-    """get_training_readiness response uses schema 1.2."""
+async def test_get_training_readiness_uses_schema_3_0() -> None:
+    """get_training_readiness response uses schema 3.0."""
     server = _make_server()
     result = await _invoke_tool(server, "get_training_readiness")
-    assert result["schema_version"] == "1.2"
+    assert result["schema_version"] == "3.0"
 
 
 @pytest.mark.asyncio
-async def test_get_trail_race_readiness_uses_schema_1_2() -> None:
-    """get_trail_race_readiness response uses schema 1.2."""
+async def test_get_trail_race_readiness_uses_schema_3_0() -> None:
+    """get_trail_race_readiness response uses schema 3.0."""
     server = _make_server()
     race_date = (datetime.now(tz=UTC).date() + timedelta(days=30)).isoformat()
     result = await _invoke_tool(
@@ -711,12 +715,12 @@ async def test_get_trail_race_readiness_uses_schema_1_2() -> None:
         distance_m=35000.0,
         elevation_gain_m=1600.0,
     )
-    assert result["schema_version"] == "1.2"
+    assert result["schema_version"] == "3.0"
 
 
 @pytest.mark.asyncio
-async def test_assess_session_load_uses_schema_1_2() -> None:
-    """assess_session_load response uses schema 1.2."""
+async def test_assess_session_load_uses_schema_3_0() -> None:
+    """assess_session_load response uses schema 3.0."""
     server = _make_server()
     result = await _invoke_tool(
         server,
@@ -727,7 +731,7 @@ async def test_assess_session_load_uses_schema_1_2() -> None:
         elevation_gain_m=100.0,
         planned_week_run_distance_m=30000.0,
     )
-    assert result["schema_version"] == "1.2"
+    assert result["schema_version"] == "3.0"
 
 
 class _CategoryListReader(FakeReader):
@@ -741,7 +745,7 @@ class _CategoryListReader(FakeReader):
 @pytest.mark.asyncio
 async def test_get_recent_activities_category_forwards_and_serializes() -> None:
     """Direct get_recent_activities(category='running') forwards the argument,
-    derives the category, and serializes schema 1.1 with per-activity category."""
+    derives the category, and serializes schema 3.0 with per-activity category."""
     activities = [
         Activity(
             source="intervals",
@@ -774,7 +778,7 @@ async def test_get_recent_activities_category_forwards_and_serializes() -> None:
     reader = _CategoryListReader(activities)
     server = create_server(QueryService(repository=reader, tz=UTC))
     result = await _invoke_tool(server, "get_recent_activities", days=7, category="running")
-    assert result["schema_version"] == "1.1"
+    assert result["schema_version"] == "3.0"
     assert result["category"] == "running"
     ids = {a["external_id"] for a in result["activities"]}
     assert ids == {"run-1", "trail-1"}

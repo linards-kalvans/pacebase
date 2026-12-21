@@ -6,7 +6,7 @@ Covers:
 - daily_wellness(start, end) with date range validation
 - training_summary(start, end) with date range validation
 - recovery_status(day) with measurements, baselines, deviations, method
-- schema_version="1.0" on all responses
+- schema_version="3.0" on all responses
 - Query/period metadata and source timestamps
 - Explicit nulls, never defaulted zeros
 - Recovery response: facts only, no recommendations
@@ -178,11 +178,11 @@ async def test_recent_activities_validates_days_range(migrated_db) -> None:
 
 @pytest.mark.asyncio
 async def test_recent_activities_returns_schema_version(migrated_db) -> None:
-    """Result must contain schema_version='1.1'."""
+    """Result must contain schema_version='3.0'."""
     await _seed_base_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
     result = await service.recent_activities(days=7)
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "3.0"
 
 
 # ---------------------------------------------------------------------------
@@ -224,11 +224,11 @@ async def test_get_activity_unknown_raises_not_found(migrated_db) -> None:
 
 @pytest.mark.asyncio
 async def test_get_activity_returns_schema_version(migrated_db) -> None:
-    """Response includes schema_version='1.1'."""
+    """Response includes schema_version='3.0'."""
     await _seed_base_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
     result = await service.activity(activity_id=1, include_streams=False)
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "3.0"
 
 
 # ---------------------------------------------------------------------------
@@ -256,11 +256,11 @@ async def test_daily_wellness_validates_date_range(migrated_db) -> None:
 
 @pytest.mark.asyncio
 async def test_daily_wellness_returns_schema_version(migrated_db) -> None:
-    """Response includes schema_version='1.0'."""
+    """Response includes schema_version='3.0'."""
     await _seed_base_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
     result = await service.daily_wellness(start=date(2026, 8, 10), end=date(2026, 8, 11))
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "3.0"
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +275,7 @@ async def test_training_summary_includes_volume_data(migrated_db) -> None:
     service = QueryService(repository=migrated_db, tz=UTC)
 
     result = await service.training_summary(start=date(2026, 7, 15), end=date(2026, 8, 11))
-    assert result.schema_version == "2.0"
+    assert result.schema_version == "3.0"
     actual = set(result.__dataclass_fields__.keys())
     assert "volume" in actual
 
@@ -300,7 +300,7 @@ async def test_recovery_status_returns_measurements_baselines_method(migrated_db
     service = QueryService(repository=migrated_db, tz=UTC)
 
     result = await service.recovery_status(day=date(2026, 8, 11))
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "3.0"
     assert result.method == "mean_non_null_28d"
     assert result.hrv_latest is not None
     assert result.sample_count is not None
@@ -323,6 +323,7 @@ async def test_historical_recovery_paths_use_only_wellness_through_assessment_da
 
 
 QUERY_RECOVERY_APPROVED_KEYS = {
+    "garmin_metrics",
     "schema_version",
     "method",
     "insufficient_data",
@@ -383,7 +384,7 @@ async def test_recovery_status_default_day_is_today_in_configured_tz(
     service = QueryService(repository=migrated_db, tz=UTC)
     service._now = lambda: datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
     result = await service.recovery_status(day=None)  # Should not raise
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "3.0"
 
 
 # ---------------------------------------------------------------------------
@@ -528,8 +529,16 @@ async def _seed_trail_readiness_data(repo) -> None:
     await repo.persist_page(
         raw_payloads=raw_payloads,
         activities=activities,
-        wellness=wellness,
+        wellness=[],
         streams={},
+        metrics={a.external_id: {"garmin_training_load": a.training_load} for a in activities},
+        cursor=None,
+    )
+    await repo.persist_page(
+        raw_payloads=[],
+        activities=[],
+        streams={},
+        wellness=wellness,
         cursor=None,
     )
 
@@ -543,7 +552,7 @@ async def _seed_trail_readiness_data(repo) -> None:
 async def test_trail_race_readiness_returns_analytics_result_unchanged(
     migrated_db,
 ) -> None:
-    """trail_race_readiness returns TrailRaceReadinessResult with schema_version='1.2'."""
+    """trail_race_readiness returns TrailRaceReadinessResult with schema_version='3.0'."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
     service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
@@ -554,7 +563,7 @@ async def test_trail_race_readiness_returns_analytics_result_unchanged(
         elevation_gain_m=1_600,
     )
     assert isinstance(result, TrailRaceReadinessResult)
-    assert result.schema_version == "1.2"
+    assert result.schema_version == "3.0"
     assert result.method == "trail_readiness_v1_90d_non_calibrated"
 
 
@@ -754,7 +763,7 @@ async def test_trail_race_readiness_europe_riga_midnight_in_90d_window(
 
 
 @pytest.mark.asyncio
-async def test_training_readiness_returns_frozen_wrapper_with_schema_1_1(
+async def test_training_readiness_returns_frozen_wrapper_with_schema_3_0(
     migrated_db,
 ) -> None:
     """TrainingReadinessResult is a frozen dataclass with exact contract fields."""
@@ -773,7 +782,7 @@ async def test_training_readiness_returns_frozen_wrapper_with_schema_1_1(
     service = QueryService(repository=migrated_db, tz=UTC)
 
     result = await service.training_readiness(day=date(2026, 8, 14))
-    assert result.schema_version == "1.2"
+    assert result.schema_version == "3.0"
 
     # Verify frozen: assignment must raise FrozenInstanceError
     with pytest.raises(FrozenInstanceError):
@@ -904,7 +913,7 @@ async def test_training_readiness_default_day_is_today(migrated_db) -> None:
     service._now = lambda: datetime(2026, 8, 14, 12, 0, 0, tzinfo=riga)  # type: ignore[method-assign]
 
     result = await service.training_readiness(day=None)
-    assert result.schema_version == "1.2"
+    assert result.schema_version == "3.0"
 
 
 @pytest.mark.asyncio
@@ -957,7 +966,7 @@ async def test_training_readiness_insufficient_data_when_wellness_missing(
 async def test_assess_session_load_returns_session_load_context_result(
     migrated_db,
 ) -> None:
-    """assess_session_load returns SessionLoadContextResult with schema_version='1.1'."""
+    """assess_session_load returns SessionLoadContextResult with schema_version='3.0'."""
     await _seed_trail_readiness_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
 
@@ -970,7 +979,7 @@ async def test_assess_session_load_returns_session_load_context_result(
         day=date(2026, 8, 14),
     )
     assert isinstance(result, SessionLoadContextResult)
-    assert result.schema_version == "1.2"
+    assert result.schema_version == "3.0"
 
 
 @pytest.mark.asyncio
@@ -1486,24 +1495,24 @@ async def test_recent_activities_invalid_category_raises(migrated_db) -> None:
 
 
 @pytest.mark.asyncio
-async def test_recent_activities_schema_1_1_and_category_exposed(migrated_db) -> None:
-    """RecentActivitiesResult uses schema 1.1 and echoes the requested category."""
+async def test_recent_activities_schema_3_0_and_category_exposed(migrated_db) -> None:
+    """RecentActivitiesResult uses schema 3.0 and echoes the requested category."""
     await _seed_category_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
     service._now = lambda: datetime(2026, 8, 11, 12, 0, 0, tzinfo=UTC)  # type: ignore[method-assign]
 
     result = await service.recent_activities(days=7, category="running")
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "3.0"
     assert result.category == "running"
 
 
 @pytest.mark.asyncio
-async def test_get_activity_uses_schema_1_1_and_exposes_category(migrated_db) -> None:
-    """get_activity result uses schema 1.1 and the activity exposes its category."""
+async def test_get_activity_uses_schema_3_0_and_exposes_category(migrated_db) -> None:
+    """get_activity result uses schema 3.0 and the activity exposes its category."""
     await _seed_category_data(migrated_db)
     service = QueryService(repository=migrated_db, tz=UTC)
 
     result = await service.activity(activity_id=1, include_streams=False)
-    assert result.schema_version == "1.1"
+    assert result.schema_version == "3.0"
     assert result.activity.external_id == "run-a"
     assert result.activity.category == "running"  # type: ignore[attr-defined]

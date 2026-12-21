@@ -238,6 +238,64 @@ async def test_wellness_preserves_null_measurements(migrated_db: SQLiteRepositor
     assert stored.resting_hr is None
 
 
+@pytest.mark.asyncio
+async def test_wellness_upsert_preserves_existing_hrv_type_on_null(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """Incoming NULL provenance must not erase a stored HRV measurement type."""
+    original = DailyWellness(
+        date=date(2026, 8, 11),
+        source_updated_at=None,
+        hrv=60,
+        hrv_type="sdnn",
+    )
+    incoming = DailyWellness(
+        date=date(2026, 8, 11),
+        source_updated_at=None,
+        hrv=70,
+        hrv_type=None,
+    )
+    await migrated_db.persist_page(
+        raw_payloads=[], activities=[], wellness=[original], streams={}, cursor=None
+    )
+    await migrated_db.persist_page(
+        raw_payloads=[], activities=[], wellness=[incoming], streams={}, cursor=None
+    )
+
+    stored = await migrated_db.get_wellness(date(2026, 8, 11))  # type: ignore[attr-defined]
+    assert stored.hrv == 70
+    assert stored.hrv_type == "sdnn"
+
+
+@pytest.mark.asyncio
+async def test_wellness_upsert_incoming_hrv_type_wins(
+    migrated_db: SQLiteRepository,
+) -> None:
+    """Incoming non-NULL provenance replaces the stored measurement type."""
+    original = DailyWellness(
+        date=date(2026, 8, 11),
+        source_updated_at=None,
+        hrv=70,
+        hrv_type=None,
+    )
+    incoming = DailyWellness(
+        date=date(2026, 8, 11),
+        source_updated_at=None,
+        hrv=72,
+        hrv_type="rmssd",
+    )
+    await migrated_db.persist_page(
+        raw_payloads=[], activities=[], wellness=[original], streams={}, cursor=None
+    )
+    await migrated_db.persist_page(
+        raw_payloads=[], activities=[], wellness=[incoming], streams={}, cursor=None
+    )
+
+    stored = await migrated_db.get_wellness(date(2026, 8, 11))  # type: ignore[attr-defined]
+    assert stored.hrv == 72
+    assert stored.hrv_type == "rmssd"
+
+
 # ---------------------------------------------------------------------------
 # Transaction rollback — genuine FK failure via streams to absent activity
 # ---------------------------------------------------------------------------

@@ -88,7 +88,7 @@ from pacebase.analytics.intensity_distribution_v2 import (
 from pacebase.domain.activity_categories import is_running_activity_type
 from pacebase.domain.entities import Activity, ActivityStream, PlannedWorkout, TrainingZone
 
-SCHEMA_VERSION: Final = "1.0"
+SCHEMA_VERSION: Final = "3.0"
 METHOD: Final = "workout_analysis_v1"
 DECOUPLING_METHOD: Final = "speed_hr_efficiency_halves_v1"
 DECOUPLING_SIGN_CONVENTION: Final = "positive_means_second_half_lower_efficiency"
@@ -306,8 +306,7 @@ class WorkoutSummary:
     average_speed_mps: float | None = None
     average_hr_bpm: int | None = None
     max_hr_bpm: int | None = None
-    training_load: float | None = None
-    perceived_effort: int | None = None
+    garmin_training_load: float | None = None
     pace_source: str | None = None
     speed_source: str | None = None
     missing_fields: tuple[str, ...] = ()
@@ -690,8 +689,7 @@ def summarize_activity(
     speed = _positive(activity.average_speed)
     average_hr = _positive_int(activity.average_hr)
     max_hr = _positive_int(activity.max_hr)
-    training_load = _non_negative(activity.training_load)
-    perceived_effort = _positive_int(activity.perceived_effort)
+    training_load = _non_negative(activity.metrics.get("garmin_training_load"))
 
     pace_source = "provider" if pace is not None else None
     speed_source = "provider" if speed is not None else None
@@ -718,8 +716,7 @@ def summarize_activity(
         "average_speed_mps": speed,
         "average_hr_bpm": average_hr,
         "max_hr_bpm": max_hr,
-        "training_load": training_load,
-        "perceived_effort": perceived_effort,
+        "garmin_training_load": training_load,
     }
     missing = tuple(name for name, value in fields.items() if value is None)
 
@@ -737,8 +734,7 @@ def summarize_activity(
         average_speed_mps=speed,
         average_hr_bpm=average_hr,
         max_hr_bpm=max_hr,
-        training_load=training_load,
-        perceived_effort=perceived_effort,
+        garmin_training_load=training_load,
         pace_source=pace_source,
         speed_source=speed_source,
         missing_fields=missing,

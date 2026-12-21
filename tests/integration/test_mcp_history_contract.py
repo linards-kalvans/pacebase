@@ -1,9 +1,4 @@
-"""FastMCP contracts for additive calendar-history tools.
-
-Exercises the real FastMCP tool runner against SQLite. The legacy
-``get_training_summary`` response is untouched; these four tools are
-additive reads with explicit period, coverage, partial and null semantics.
-"""
+"""Exercise the Garmin history contracts through FastMCP and SQLite."""
 
 from __future__ import annotations
 
@@ -141,7 +136,7 @@ async def test_period_tool_returns_exact_hand_calculated_totals(
         end=end.isoformat(),
     )
 
-    assert result["schema_version"] == "1.0"
+    assert result["schema_version"] == "3.0"
     assert result["start_date"] == start.isoformat()
     assert result["end_date"] == end.isoformat()
     assert result["is_partial"] is False
@@ -236,7 +231,7 @@ async def test_athlete_summary_tool_is_compact_and_reuses_recovery(
         lookback_days=42,
     )
 
-    assert result["schema_version"] == "1.0"
+    assert result["schema_version"] == "3.0"
     assert result["as_of"] == as_of.isoformat()
     assert result["requested_start"] == start.isoformat()
     assert result["complete_week_count"] == 6
@@ -290,7 +285,7 @@ async def test_history_tool_validation_becomes_runtime_error(
 
 
 @pytest.mark.asyncio
-async def test_legacy_training_summary_short_range_stays_clipped_and_unchanged(
+async def test_training_summary_short_range_stays_clipped(
     migrated_db: SQLiteRepository,
 ) -> None:
     # A two-day request excludes the older activity from the repository
@@ -313,7 +308,7 @@ async def test_legacy_training_summary_short_range_stays_clipped_and_unchanged(
         end=end.isoformat(),
     )
 
-    assert result["schema_version"] == "2.0"
+    assert result["schema_version"] == "3.0"
     assert set(result) == {"schema_version", "start", "end", "volume"}
     assert set(result["volume"]) == {"method", "days_7", "days_28"}
     assert result["volume"]["days_7"]["by_category"]["running"]["distance_m"] == 5000.0

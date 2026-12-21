@@ -26,6 +26,8 @@ from tests.isolation_guard import (
 
 # Tests must never read a developer's real .env or real credentials.
 os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+os.environ["PACEBASE_SOURCE"] = "intervals"
+os.environ.pop("GARMIN_PERSONAL_API_KEY", None)
 os.environ["INTERVALS_API_KEY"] = "test-dummy-key"
 os.environ.setdefault("PACEBASE_TIMEZONE", "UTC")
 

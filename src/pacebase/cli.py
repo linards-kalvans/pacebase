@@ -20,7 +20,8 @@ from typing import Any, cast
 from pacebase.adapters.gpx.parser import SafeGpxParser
 from pacebase.adapters.intervals.client import IntervalsClient
 from pacebase.adapters.intervals.source import IntervalsAdapter
-from pacebase.adapters.sqlite.database import open_database, run_migrations
+from pacebase.adapters.sqlite.activity_aliases import load_activity_aliases
+from pacebase.adapters.sqlite.database import open_database, run_migrations, verify_database_source
 from pacebase.adapters.sqlite.repositories import SQLiteRepository
 from pacebase.application.activity_feedback_service import ActivityFeedbackService
 from pacebase.application.coaching_context_service import CoachingContextService
@@ -32,7 +33,8 @@ from pacebase.application.session_load_service import SessionLoadService
 from pacebase.application.sync_service import SyncService
 from pacebase.application.workout_matching_service import WorkoutMatchingService
 from pacebase.config import Settings, load_settings
-from pacebase.domain.errors import ConfigurationError
+from pacebase.domain.errors import ConfigurationError, SourceAuthenticationError
+from pacebase.ports.source import SourceAdapter
 
 
 @dataclass
@@ -61,26 +63,45 @@ class Runtime:
 async def build_runtime(settings: Settings | None = None) -> Runtime:
     """Build a fully-wired runtime asynchronously."""
     cfg = settings or load_settings()
+    source: SourceAdapter
+    if cfg.source == "garmin":
+        from pacebase.adapters.garmin.client import GarminClient
+        from pacebase.adapters.garmin.source import GarminAdapter
+
+        source = GarminAdapter(
+            client=GarminClient(api_key=cfg.garmin_api_key), timezone=cfg.timezone
+        )
+    else:
+        client = IntervalsClient(api_key=cfg.intervals_api_key, base_url=cfg.intervals_api_base_url)
+        source = IntervalsAdapter(client=client)
     db_path: Path = cfg.database_path
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
+    if cfg.source == "garmin":
+        # Original activity files can include precise location history.
+        try:
+            db_path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
     db_cm = open_database(db_path)
     db = await db_cm.__aenter__()
     try:
+        await verify_database_source(db, cfg.source)
         await run_migrations(db)
+        aliases = await load_activity_aliases(db)
     except Exception:
         await db_cm.__aexit__(None, None, None)
         raise
 
     repository = SQLiteRepository(db)
-    client = IntervalsClient(api_key=cfg.intervals_api_key, base_url=cfg.intervals_api_base_url)
-    source = IntervalsAdapter(client=client)
     sync_service = SyncService(
         source=source,
         repository=repository,
         timezone=cfg.timezone,
+        generic_hrv_type=cfg.generic_hrv_type,
+        bootstrap_oldest=cfg.bootstrap_oldest,
     )
-    query_service = QueryService(repository=repository, tz=cfg.timezone)
+    query_service = QueryService(repository=repository, tz=cfg.timezone, source=cfg.source)
     planning_service = PlanningService(
         repository=repository,
         gpx_parser=SafeGpxParser(),
@@ -91,6 +112,7 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
         planning_service=planning_service,
         query_service=query_service,
         tz=cfg.timezone,
+        activity_aliases=aliases,
     )
 
     activity_feedback_service = ActivityFeedbackService(repository=repository)
@@ -185,7 +207,7 @@ def main(
     parser = argparse.ArgumentParser(prog="pacebase")
     sub = parser.add_subparsers(dest="command", required=False)
 
-    sub.add_parser("sync", help="Run a single sync against Intervals.icu")
+    sub.add_parser("sync", help="Run a single sync against the selected provider")
     reimport_parser = sub.add_parser(
         "reimport",
         help="Refresh an inclusive athlete-local date range without changing scheduled sync state",
@@ -207,12 +229,19 @@ def main(
         parser.print_help(sys.stderr)
         return 2
 
-    if args.command == "sync":
-        return _run_sync(runtime_factory)
-    if args.command == "reimport":
-        return _run_reimport(runtime_factory, args.start, args.end)
-    if args.command == "serve":
-        return _run_serve(runtime_factory)
+    try:
+        if args.command == "sync":
+            return _run_sync(runtime_factory)
+        if args.command == "reimport":
+            return _run_reimport(runtime_factory, args.start, args.end)
+        if args.command == "serve":
+            return _run_serve(runtime_factory)
+    except ConfigurationError as exc:
+        sys.stderr.write(f"pacebase {args.command}: {exc}\n")
+        return 1
+    except SourceAuthenticationError:
+        sys.stderr.write(f"pacebase {args.command}: invalid provider credentials\n")
+        return 1
     if args.command == "install-systemd":
         result = _run_install_systemd(installer=installer)
         # Tests may inject a fake that returns ``InstallResult`` directly;
@@ -238,7 +267,11 @@ def _run_sync(runtime_factory: RuntimeFactory | None) -> int:
         else:
             repo, sync_service, _query = await _resolve_async(runtime_factory)
         _ = repo
-        outcome = await sync_service.sync()
+        try:
+            outcome = await sync_service.sync()
+        finally:
+            if runtime_factory is None:
+                await runtime.aclose()
         sys.stdout.write(json.dumps(_serialise_outcome(outcome)) + "\n")
         sys.stdout.flush()
         return outcome.exit_code
@@ -273,6 +306,9 @@ def _run_reimport(
             sys.stderr.write(f"pacebase reimport: {exc}\n")
             sys.stderr.flush()
             return 2
+        finally:
+            if runtime_factory is None:
+                await runtime.aclose()
         sys.stdout.write(json.dumps(_serialise_outcome(outcome)) + "\n")
         sys.stdout.flush()
         return outcome.exit_code

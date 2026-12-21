@@ -121,7 +121,7 @@ from pacebase.analytics.plan_adherence import (
 from pacebase.domain.activity_categories import ActivityCategory
 from pacebase.domain.entities import Activity, DatasetCoverage, Goal, TrainingPlan
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "3.0"
 METHOD = "progress_report_composition_v1"
 
 RELATION_EQUAL_LENGTH = "equal_length"
@@ -501,7 +501,7 @@ def _history_row(activity: Activity) -> dict[str, Any]:
         "distance": activity.distance,
         "duration": activity.duration,
         "elevation_gain": activity.elevation_gain,
-        "training_load": activity.training_load,
+        "training_load": activity.metrics.get("garmin_training_load"),
     }
 
 

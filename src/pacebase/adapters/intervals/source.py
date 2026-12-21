@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlencode
 
-from pacebase.adapters.intervals.mapper import map_run_streams
+from pacebase.adapters.intervals.mapper import map_activity, map_run_streams, map_wellness
 from pacebase.application.sync_window import SyncDateWindow
 from pacebase.domain.entities import RunStreams
 from pacebase.domain.errors import (
@@ -42,6 +42,13 @@ class IntervalsAdapter:
     required by the activity and wellness list endpoints. Mapping to
     domain entities happens in the sync service.
     """
+
+    name = "intervals"
+    map_activity = staticmethod(map_activity)
+    map_wellness = staticmethod(map_wellness)
+
+    def external_id(self, item: Mapping[str, Any]) -> str:
+        return str(item.get("id", ""))
 
     def __init__(
         self,

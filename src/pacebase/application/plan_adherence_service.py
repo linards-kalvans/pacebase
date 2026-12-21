@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from typing import Any, Protocol
 
@@ -86,7 +86,9 @@ class PlanAdherenceService:
         planning_service: _AdherencePlanner,
         query_service: _AdherenceActivitySource,
         tz: tzinfo | None = None,
+        activity_aliases: dict[tuple[str, str], tuple[str, str]] | None = None,
     ) -> None:
+        self._activity_aliases = dict(activity_aliases or {})
         self._planning_service = planning_service
         self._query_service = query_service
         self._tz = tz or UTC
@@ -94,6 +96,28 @@ class PlanAdherenceService:
         # fallback must not silently override a query reader that has its own
         # configured timezone.
         self._tz_explicit = tz is not None
+
+    def _translate_plan(self, plan: TrainingPlan) -> TrainingPlan:
+        """Resolve legacy activity identities only in this analysis copy."""
+        if not self._activity_aliases:
+            return plan
+        weeks = []
+        for week in plan.weeks:
+            workouts = []
+            for workout in week.workouts:
+                if workout.activity_source is None or workout.external_activity_id is None:
+                    workouts.append(workout)
+                    continue
+                mapped = self._activity_aliases.get(
+                    (workout.activity_source, workout.external_activity_id)
+                )
+                workouts.append(
+                    replace(workout, activity_source=mapped[0], external_activity_id=mapped[1])
+                    if mapped
+                    else workout
+                )
+            weeks.append(replace(week, workouts=workouts))
+        return replace(plan, weeks=weeks)
 
     async def get_plan_adherence(
         self,
@@ -170,7 +194,7 @@ class PlanAdherenceService:
                     if snapshot is None:
                         warnings.append("current_revision_snapshot_unavailable")
                     else:
-                        current_plan = plan_from_snapshot(snapshot)
+                        current_plan = self._translate_plan(plan_from_snapshot(snapshot))
                         current_snapshot_available = True
             else:
                 # Legacy, unaudited plans have no immutable revision snapshot.
@@ -183,7 +207,7 @@ class PlanAdherenceService:
             snapshot = current_revision_record.snapshot
             if snapshot is None:
                 raise ValueError(f"plan id={plan_id} revision {revision} has no snapshot")
-            current_plan = plan_from_snapshot(snapshot)
+            current_plan = self._translate_plan(plan_from_snapshot(snapshot))
             current_basis = "revision"
             current_revision = revision
 
@@ -198,7 +222,7 @@ class PlanAdherenceService:
             except NotFoundError:
                 original_record = None
             if original_record is not None and original_record.snapshot is not None:
-                original_plan = plan_from_snapshot(original_record.snapshot)
+                original_plan = self._translate_plan(plan_from_snapshot(original_record.snapshot))
                 original_revision = 1
             else:
                 warnings.append("original_plan_revision_unavailable")
@@ -323,7 +347,7 @@ class PlanAdherenceService:
         snapshot = record.snapshot
         if snapshot is None:
             return set(), bool(current_manual_ids), False, set(current_by_week)
-        plan_as_of = plan_from_snapshot(snapshot)
+        plan_as_of = self._translate_plan(plan_from_snapshot(snapshot))
         as_of_by_week = _manual_untracked_by_week(plan_as_of)
         as_of_manual_ids = {workout_id for ids in as_of_by_week.values() for workout_id in ids}
         proven = current_manual_ids & as_of_manual_ids

@@ -14,7 +14,7 @@ from pacebase.adapters.sqlite import (
     race_results_schema,
     subjective_feelings_schema,
 )
-from pacebase.domain.errors import SchemaRepairError, SchemaVersionError
+from pacebase.domain.errors import ConfigurationError, SchemaRepairError, SchemaVersionError
 
 
 @asynccontextmanager
@@ -37,7 +37,7 @@ async def open_database(path: Path) -> AsyncIterator[aiosqlite.Connection]:
         await db.close()
 
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
 
@@ -160,6 +160,7 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
     from pacebase.adapters.sqlite.schema_v12 import apply_v12_schema
     from pacebase.adapters.sqlite.schema_v13 import apply_v13_schema
     from pacebase.adapters.sqlite.schema_v14 import apply_v14_schema
+    from pacebase.adapters.sqlite.schema_v15 import apply_v15_schema
 
     migrations: tuple[tuple[int, Migration], ...] = (
         (1, apply_initial_schema),
@@ -176,6 +177,7 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
         (12, apply_v12_schema),
         (13, apply_v13_schema),
         (14, apply_v14_schema),
+        (15, apply_v15_schema),
     )
     if migrations[-1][0] != SCHEMA_VERSION:
         raise RuntimeError(
@@ -217,3 +219,29 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
             raise
 
     await _ensure_schema_shapes(db)
+
+
+# Legacy Intervals databases have SQLite's default application ID (0).
+_APPLICATION_IDS = {"garmin": 0x50424741, "intervals": 0x50424943}
+
+
+async def verify_database_source(db: aiosqlite.Connection, source: str) -> None:
+    """Claim empty databases atomically. Never retag existing provider data."""
+    expected = _APPLICATION_IDS[source]
+    cursor = await db.execute("SELECT 1 FROM sqlite_schema LIMIT 1")
+    empty = await cursor.fetchone() is None
+    if empty:
+        await _begin_immediate(db)
+    try:
+        row = await (await db.execute("PRAGMA application_id")).fetchone()
+        current = row[0] if row else None
+        if current == 0 and empty:
+            await db.execute(f"PRAGMA application_id = {expected}")
+        elif current != expected and not (source == "intervals" and current == 0):
+            raise ConfigurationError("Selected provider does not match the database")
+        if empty:
+            await db.commit()
+    except BaseException:
+        if empty:
+            await db.rollback()
+        raise

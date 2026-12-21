@@ -795,9 +795,9 @@ SQLite store:
 | ``get_data_quality(as_of?)`` | As-of observations and current operational sync metadata |
 | ``get_trail_race_evidence(race_date, distance_m, elevation_gain_m)`` | Evidence without deprecated probability fields |
 
-Every response includes ``schema_version`` (``"1.0"`` or ``"1.1"``
-depending on the tool, ``"1.2"`` for readiness and session-load tools,
-and ``"2.0"`` for the training summary). Recovery uses the same bounded
+Responses carry a tool-specific ``schema_version``. Reads that expose
+[Garmin measurements](../README.md#garmin-measurements) use schema 3.0.
+Recovery uses the same bounded
 repository read in both recovery tools. It calculates each non-null
 baseline from observations strictly earlier than that metric's latest
 observation, inside the 28 calendar days ending at the assessment date.

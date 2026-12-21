@@ -608,6 +608,15 @@ async def test_clipped_midweek_request_keeps_weekly_target_actual_unknown(
     assert end_clipped_weekly["targets"][0]["remaining_value"] is None
 
 
+async def _date_fixture_revisions(repository: SQLiteRepository, plan_id: int) -> None:
+    """Place fixture revisions on the assessment day regardless of the test clock."""
+    await repository._db.execute(
+        "UPDATE plan_revisions SET created_at = ? WHERE plan_id = ?",
+        (datetime(2026, 12, 10, 12, tzinfo=UTC).isoformat(), plan_id),
+    )
+    await repository._db.commit()
+
+
 @pytest.mark.asyncio
 async def test_proven_manual_completions_keep_exact_weekly_actual(
     migrated_db: SQLiteRepository,
@@ -645,6 +654,7 @@ async def test_proven_manual_completions_keep_exact_weekly_actual(
             untracked=True,
             reason="manual completion before as_of",
         )
+    await _date_fixture_revisions(migrated_db, plan.id)
     coverage = await migrated_db.start_dataset_attempt(
         dataset="activities",
         request_kind="scheduled",
@@ -761,6 +771,7 @@ async def test_weekly_strength_frequency_filters_manual_untracked_completions(
             untracked=True,
             reason="manual completion",
         )
+    await _date_fixture_revisions(migrated_db, plan.id)
     latest = await planning.get_training_plan_v2(plan.id)
     await migrated_db._db.execute(
         "UPDATE plan_revisions SET created_at = ? WHERE plan_id = ? AND revision = ?",
@@ -1302,6 +1313,7 @@ async def test_manual_completion_present_as_of_then_corrected_later_warns(
         expected_version=version,
         reason="correction after as_of",
     )
+    await _date_fixture_revisions(migrated_db, plan.id)
     corrected = await planning.get_training_plan_v2(plan.id)
     await migrated_db._db.execute(
         "UPDATE plan_revisions SET created_at = ? WHERE plan_id = ? AND revision = ?",

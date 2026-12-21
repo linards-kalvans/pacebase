@@ -176,7 +176,7 @@ revision history with `list_plan_revisions` or `get_plan_revision`.
 
 Activity feedback is local athlete/client-authored state, stored separately from
 imported activities, provider exertion, and subjective-feeling records. It uses
-`schema_version: "1.0"`. These tools are registered only when the server is
+`schema_version: "3.0"`. These tools are registered only when the server is
 constructed with an activity feedback service; the CLI runtime supplies one.
 
 | Tool | Implemented behavior |
@@ -194,9 +194,8 @@ pleasant. `discomfort_notes` and `notes` are free text and are never converted
 into invented scores. Any single observation or non-blank note is sufficient;
 notes-only records are valid.
 
-Each response includes `recorded_activity_found`, `planned_workout_found`, and
-`provider_perceived_effort`. Provider exertion (`activities.perceived_effort`)
-is never read into or overwritten by the local record. Feedback is keyed by
+Schema `3.0` includes `recorded_activity_found` and `planned_workout_found`.
+Exertion comes from the locally recorded `session_rpe`. Feedback is keyed by
 provider identity, not an internal activity row, so reimports preserve it;
 feedback may also refer to an activity that has not been imported yet, and both
 link flags make missing references explicit rather than deleting the record.

@@ -156,7 +156,7 @@ async def test_empty_revision_table_missing_warnings_json_is_repaired_idempotent
         await run_migrations(db)
         await run_migrations(db)
 
-    assert _version(db_path) == SCHEMA_VERSION == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert "warnings_json" in _columns(db_path, "plan_revisions")
     assert _full_revisions(db_path) == []
     _assert_integrity(db_path)
@@ -179,7 +179,7 @@ async def test_populated_revision_table_missing_warnings_json_fails_closed(
         with pytest.raises(SchemaRepairError, match="historical warnings"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert "warnings_json" not in _columns(db_path, "plan_revisions")
     assert (
         _rows(
@@ -209,7 +209,7 @@ async def test_other_missing_nullable_columns_are_added_without_invented_values(
         await run_migrations(db)
 
     after = _full_revisions(db_path)
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert {"actor", "source", "request_fingerprint"} <= _columns(db_path, "plan_revisions")
     assert after == [
         {
@@ -240,7 +240,7 @@ async def test_missing_fingerprint_with_keyed_revision_fails_and_changes_nothing
         with pytest.raises(SchemaRepairError, match="missing request_fingerprint"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _columns(db_path, "plan_revisions") == before_columns
     assert (
         _rows(
@@ -267,7 +267,7 @@ async def test_existing_null_fingerprint_for_keyed_revision_fails_closed(
         with pytest.raises(SchemaRepairError, match="without request fingerprints"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _full_revisions(db_path) == before
 
 
@@ -306,7 +306,7 @@ async def test_malformed_constraints_fail_loudly(
         with pytest.raises(SchemaRepairError, match=message):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _full_revisions(db_path) == before
 
 
@@ -327,7 +327,7 @@ async def test_failed_repair_rolls_back_every_added_column(db_path: Path) -> Non
         with pytest.raises(SchemaRepairError, match="idx_plan_revisions_created"):
             await run_migrations(db)
 
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _columns(db_path, "plan_revisions") == before_columns
     assert "warnings_json" not in before_columns
     index_rows = _rows(
@@ -383,7 +383,7 @@ async def test_concurrent_starters_repair_once_and_both_validate(
         await asyncio.wait_for(asyncio.gather(first, second), timeout=10.0)
 
     assert repair_calls == 1
-    assert _version(db_path) == 14
+    assert _version(db_path) == SCHEMA_VERSION
     assert _full_revisions(db_path) == [{**before[0], "actor": None}]
     _assert_integrity(db_path)
 

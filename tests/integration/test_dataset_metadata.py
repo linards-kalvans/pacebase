@@ -108,6 +108,25 @@ async def test_build_runtime_honors_configured_bootstrap_oldest(
 
 
 @pytest.mark.asyncio
+async def test_build_runtime_wires_configured_generic_hrv_type(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    """Real runtime wiring must flow PACEBASE_GENERIC_HRV_TYPE into sync."""
+    monkeypatch.setenv("INTERVALS_API_KEY", "test-key")
+    monkeypatch.setenv("PACEBASE_DATABASE_PATH", str(tmp_path / "runtime.db"))
+    monkeypatch.setenv("PACEBASE_TIMEZONE", "UTC")
+    monkeypatch.setenv("PACEBASE_GENERIC_HRV_TYPE", "rmssd")
+
+    runtime = await build_runtime()
+    try:
+        assert runtime.settings.generic_hrv_type == "rmssd"
+        assert runtime.sync_service._generic_hrv_type == "rmssd"
+    finally:
+        await runtime.aclose()
+
+
+@pytest.mark.asyncio
 async def test_clean_sync_records_bounds_and_derives_coverage(
     migrated_db: SQLiteRepository,
     fake_source: FakeSourceAdapter,

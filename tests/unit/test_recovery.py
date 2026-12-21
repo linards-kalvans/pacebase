@@ -195,6 +195,7 @@ def test_recovery_empty_wellness_is_insufficient() -> None:
 
 
 RECOVERY_APPROVED_KEYS = {
+    "garmin_metrics",
     "schema_version",
     "method",
     "insufficient_data",
@@ -235,7 +236,7 @@ def test_recovery_result_fields_equal_approved_public_keys() -> None:
 def test_recovery_result_contains_schema_version() -> None:
     """RecoveryResult must include schema_version."""
     result = calculate_recovery([], today=date(2026, 8, 11), tz=UTC)
-    assert result.schema_version == "1.0"
+    assert result.schema_version == "3.0"
 
 
 # ---------------------------------------------------------------------------

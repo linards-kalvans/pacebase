@@ -38,7 +38,7 @@ from pacebase.domain.activity_categories import CATEGORY_ORDER
 from pacebase.domain.entities import Activity, PlannedWorkout
 
 SESSION_LOAD_V2_METHOD = "session_load_v2_week_projection"
-SESSION_LOAD_V2_SCHEMA_VERSION = "1.0"
+SESSION_LOAD_V2_SCHEMA_VERSION = "3.0"
 PLANNED_TARGET_METHOD = "min_max_midpoint"
 
 _REMAINING_REST_TYPE = "rest"
@@ -94,6 +94,13 @@ def _sum_metric(
     return sum(known), missing
 
 
+def _garmin_load(activity: Activity) -> float | None:
+    value = activity.metrics.get("garmin_training_load")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
+
+
 def _training_load(
     values: Sequence[float | None],
     *,
@@ -103,10 +110,10 @@ def _training_load(
 ) -> dict[str, Any]:
     known = [value for value in values if value is not None]
     return {
-        "training_load": float(sum(known)) if known else None,
-        "training_load_sample_count": len(known),
-        "training_load_status": status if known else "unknown",
-        "training_load_reason": None if known else reason,
+        "garmin_training_load": float(sum(known)) if known else None,
+        "garmin_training_load_sample_count": len(known),
+        "garmin_training_load_status": status if known else "unknown",
+        "garmin_training_load_reason": None if known else reason,
         "session_count": session_count,
     }
 
@@ -184,18 +191,18 @@ def _combine_metrics(
         },
     }
 
-    left_load = left.get("training_load")
-    right_load = right.get("training_load")
+    left_load = left.get("garmin_training_load")
+    right_load = right.get("garmin_training_load")
     if left_load is None or right_load is None:
         known_load = None
     else:
         known_load = float(left_load) + float(right_load)
-    metrics["training_load"] = known_load
-    metrics["training_load_sample_count"] = int(left.get("training_load_sample_count", 0)) + int(
-        right.get("training_load_sample_count", 0)
-    )
-    metrics["training_load_status"] = training_load_status if known_load is None else "known"
-    metrics["training_load_reason"] = training_load_reason if known_load is None else None
+    metrics["garmin_training_load"] = known_load
+    metrics["garmin_training_load_sample_count"] = int(
+        left.get("garmin_training_load_sample_count", 0)
+    ) + int(right.get("garmin_training_load_sample_count", 0))
+    metrics["garmin_training_load_status"] = training_load_status if known_load is None else "known"
+    metrics["garmin_training_load_reason"] = training_load_reason if known_load is None else None
     return metrics
 
 
@@ -209,7 +216,7 @@ def _category_metrics(activities: Sequence[Activity]) -> dict[str, dict[str, Any
             distances=[activity.distance for activity in category_activities],
             durations=[activity.duration for activity in category_activities],
             elevations=[activity.elevation_gain for activity in category_activities],
-            training_loads=[activity.training_load for activity in category_activities],
+            training_loads=[_garmin_load(activity) for activity in category_activities],
             training_load_reason=(
                 "no_activities_in_window"
                 if not category_activities
@@ -250,7 +257,7 @@ def _apply_coverage(
         return metrics
     metrics["coverage"] = dict(coverage)
     if coverage.get("status") != "complete" and int(metrics["session_count"]) == 0:
-        for metric in ("distance_m", "duration_s", "elevation_gain_m", "training_load"):
+        for metric in ("distance_m", "duration_s", "elevation_gain_m", "garmin_training_load"):
             metrics[metric] = None
         metrics["values_unknown_due_to_coverage"] = True
     return metrics
@@ -570,7 +577,7 @@ def build_session_load_projection(
         distances=[activity.distance for activity in actual_activities],
         durations=[activity.duration for activity in actual_activities],
         elevations=[activity.elevation_gain for activity in actual_activities],
-        training_loads=[activity.training_load for activity in actual_activities],
+        training_loads=[_garmin_load(activity) for activity in actual_activities],
         training_load_reason=(
             "no_activities_in_window" if not actual_activities else "no_recorded_training_load"
         ),
@@ -693,10 +700,10 @@ def build_session_load_projection(
             "distance_m": None,
             "duration_s": None,
             "elevation_gain_m": None,
-            "training_load": None,
-            "training_load_sample_count": 0,
-            "training_load_status": "not_applicable",
-            "training_load_reason": "not_requested",
+            "garmin_training_load": None,
+            "garmin_training_load_sample_count": 0,
+            "garmin_training_load_status": "not_applicable",
+            "garmin_training_load_reason": "not_requested",
             "missing": {
                 "distance_m": 0,
                 "duration_s": 0,
@@ -715,10 +722,10 @@ def build_session_load_projection(
             "distance_m": None,
             "duration_s": None,
             "elevation_gain_m": None,
-            "training_load": None,
-            "training_load_sample_count": 0,
-            "training_load_status": "unknown",
-            "training_load_reason": reason,
+            "garmin_training_load": None,
+            "garmin_training_load_sample_count": 0,
+            "garmin_training_load_status": "unknown",
+            "garmin_training_load_reason": reason,
             "missing": {
                 "distance_m": 0,
                 "duration_s": 0,

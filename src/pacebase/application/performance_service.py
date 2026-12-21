@@ -666,7 +666,7 @@ class PerformanceService:
             "average_hr": activity.average_hr,
             "average_pace": activity.average_pace,
             "average_speed": activity.average_speed,
-            "training_load": activity.training_load,
+            "training_load": activity.metrics.get("garmin_training_load"),
         }
 
     @staticmethod

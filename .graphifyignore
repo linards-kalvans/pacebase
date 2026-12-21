@@ -38,6 +38,11 @@ dist-frontend/
 *.db
 *.db-journal
 *.db-wal
+*.db-shm
+*.db.bak*
+*.db.*.bak
+pacebase.db.before-*
+docs/garmin-migration-plan.md
 
 # Environment & secrets
 .env
@@ -72,3 +77,5 @@ coverage.xml
 # OS files
 .DS_Store
 Thumbs.db
+
+.pacebase-backups/

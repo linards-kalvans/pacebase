@@ -304,7 +304,7 @@ async def test_activity_analysis_uses_persisted_streams_without_steady_claim(
         activity_id=stored.id,
     )
 
-    assert payload["schema_version"] == "1.0"
+    assert payload["schema_version"] == "3.0"
     assert payload["summary"]["activity_id"] == stored.id
     assert payload["summary"]["distance_m"] == 4000.0
     assert payload["eligibility"]["hr"] is True
@@ -2162,13 +2162,16 @@ async def test_progress_report_composes_category_metrics_and_goals(
         as_of=CURRENT_END.isoformat(),
     )
 
-    assert payload["schema_version"] == "1.0"
+    assert payload["schema_version"] == "3.0"
     assert payload["method"] == "progress_report_composition_v1"
     assert payload["requested_start"] == CURRENT_START.isoformat()
     assert payload["requested_end"] == CURRENT_END.isoformat()
     assert payload["timezone"] == "UTC"
 
     current = payload["current"]["summary"]["by_category"]
+    assert (
+        "garmin_training_load" in current["running"] and "training_load" not in current["running"]
+    )
     assert current["running"]["distance_m"] == 10_000.0
     assert current["cycling"]["distance_m"] == 20_000.0
     assert current["strength"]["activity_count"] == 1

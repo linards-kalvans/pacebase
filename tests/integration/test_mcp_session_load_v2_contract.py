@@ -76,7 +76,7 @@ async def _insert_activities(repository: SQLiteRepository, rows: Sequence[tuple[
     for row in rows:
         await repository._db.execute(
             "INSERT INTO activities (id, source, external_id, type, start_time, "
-            "duration, distance, elevation_gain, training_load) "
+            "duration, distance, elevation_gain, garmin_training_load) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             row,
         )
@@ -202,7 +202,7 @@ async def test_completed_linked_workout_is_not_counted_twice(
         planned_workout_id=workout_id,
     )
 
-    assert payload["schema_version"] == "1.0"
+    assert payload["schema_version"] == "3.0"
     assert payload["method"] == "session_load_v2_week_projection"
     assert payload["scenario_date"] == SCENARIO.isoformat()
     assert payload["week"] == {
@@ -227,28 +227,28 @@ async def test_completed_linked_workout_is_not_counted_twice(
     assert actual["distance_m"] == 13000.0
     assert actual["duration_s"] == 4200
     assert actual["elevation_gain_m"] == 130.0
-    assert actual["training_load"] == 100.0
-    assert actual["training_load_sample_count"] == 2
+    assert actual["garmin_training_load"] == 100.0
+    assert actual["garmin_training_load_sample_count"] == 2
 
     proposed = payload["proposed_session"]
     assert proposed["counted"] is False
     assert proposed["exclusion_reason"] == "completed_linked_workout_already_in_actual_week"
     assert proposed["distance_m"] == 8000.0
-    assert proposed["training_load"] is None
+    assert proposed["garmin_training_load"] is None
     assert "completed_linked_workout_excluded" in payload["evidence"]
 
     combined = payload["actual_plus_proposed"]
     assert combined["session_count"] == 2
     assert combined["distance_m"] == 13000.0
-    assert combined["training_load"] == 100.0
+    assert combined["garmin_training_load"] == 100.0
 
     remaining = payload["remaining_planned"]
     assert remaining["available"] is True
     assert remaining["session_count"] == 1
     assert remaining["distance_m"] == 6000.0
     assert remaining["missing"]["distance_m"] == 0
-    assert remaining["training_load"] is None
-    assert remaining["training_load_reason"] == "no_training_load_model_for_planned_sessions"
+    assert remaining["garmin_training_load"] is None
+    assert remaining["garmin_training_load_reason"] == "no_training_load_model_for_planned_sessions"
     assert remaining["planned_target_method"] == "min_max_midpoint"
     assert payload["ambiguities"] == [
         {
@@ -265,8 +265,8 @@ async def test_completed_linked_workout_is_not_counted_twice(
     assert projected["includes_remaining_planned"] is True
     assert projected["session_count"] == 3
     assert projected["distance_m"] == 19000.0
-    assert projected["training_load"] is None
-    assert projected["training_load_reason"] == "no_training_load_model_for_projected_total"
+    assert projected["garmin_training_load"] is None
+    assert projected["garmin_training_load_reason"] == "no_training_load_model_for_projected_total"
 
 
 @pytest.mark.asyncio
@@ -318,14 +318,14 @@ async def test_explicit_proposed_session_reports_unknown_load_and_missing_plan(
         "duration_s": "explicit",
         "elevation_gain_m": "explicit",
     }
-    assert proposed["training_load"] is None
-    assert proposed["training_load_reason"] == "no_training_load_model_for_proposed_session"
+    assert proposed["garmin_training_load"] is None
+    assert proposed["garmin_training_load_reason"] == "no_training_load_model_for_proposed_session"
 
     combined = payload["actual_plus_proposed"]
     assert combined["session_count"] == 2
     assert combined["distance_m"] == 14000.0
-    assert combined["training_load"] is None
-    assert combined["training_load_reason"] == "no_training_load_model_for_proposed_session"
+    assert combined["garmin_training_load"] is None
+    assert combined["garmin_training_load_reason"] == "no_training_load_model_for_proposed_session"
 
     remaining = payload["remaining_planned"]
     assert remaining["included"] is True

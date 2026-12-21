@@ -12,6 +12,7 @@ import pytest
 import pytest_asyncio
 
 from pacebase import cli
+from pacebase.adapters.intervals import mapper
 from pacebase.adapters.sqlite.database import (  # type: ignore[import-untyped]
     open_database,
     run_migrations,
@@ -114,6 +115,13 @@ class FakeSourceAdapter:
     Configurable per-test via `activities_pages`, `wellness_pages`,
     `streams_map`, and `failure_mode`.
     """
+
+    name = "intervals"
+    map_activity = staticmethod(mapper.map_activity)
+    map_wellness = staticmethod(mapper.map_wellness)
+
+    def external_id(self, item):
+        return str(item.get("id", ""))
 
     def __init__(self) -> None:
         # Use the callable wrapper so tests can assign a plain list and

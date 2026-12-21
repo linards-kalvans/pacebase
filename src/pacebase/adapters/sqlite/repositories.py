@@ -14,6 +14,7 @@ from typing import Any, cast
 
 import aiosqlite
 
+from pacebase.adapters.sqlite.metrics import write_metrics
 from pacebase.domain.activity_categories import is_running_activity_type
 from pacebase.domain.activity_feedback import ActivityFeedback, ActivityFeedbackView
 from pacebase.domain.entities import (
@@ -44,11 +45,13 @@ from pacebase.domain.entities import (
     TrainingZone,
 )
 from pacebase.domain.errors import ConflictError, NotFoundError
+from pacebase.domain.measurements import ACTIVITY_METRICS, WELLNESS_METRICS
 from pacebase.domain.plan_revisions import (
     plan_creation_diff,
     plan_diff,
     plan_snapshot,
 )
+from pacebase.domain.types import MetricValues
 
 
 def _iso(value: datetime | date | None) -> str | None:
@@ -125,6 +128,7 @@ def _row_to_activity(row: aiosqlite.Row) -> Activity:
         average_speed=row["average_speed"],
         training_load=row["training_load"],
         perceived_effort=row["perceived_effort"],
+        metrics={name: row[name] for name in ACTIVITY_METRICS},
     )
 
 
@@ -142,6 +146,7 @@ def _row_to_wellness(row: aiosqlite.Row) -> DailyWellness:
         readiness=row["readiness"],
         weight=row["weight"],
         vo2max=row["vo2max"],
+        metrics={name: row[name] for name in WELLNESS_METRICS},
     )
 
 
@@ -1034,6 +1039,7 @@ class SQLiteRepository:
         wellness: Sequence[DailyWellness],
         streams: Mapping[str, Sequence[Mapping[str, object]]] | Mapping[str, RunStreams] | None,
         cursor: SyncCursor | None,
+        metrics: Mapping[str, MetricValues] | None = None,
     ) -> None:
         """Atomically persist a page: raw, projections, streams, cursor."""
         await self._begin_write()
@@ -1060,6 +1066,16 @@ class SQLiteRepository:
 
             for w in wellness:
                 await self._upsert_wellness(w)
+
+            if metrics:
+                # A malformed item may have raw data but no valid normalized row.
+                await write_metrics(
+                    self._db,
+                    activities={a.identity: metrics[a.external_id] for a in activities},
+                    wellness={
+                        w.date.isoformat(): metrics[w.date.isoformat()] for w in wellness if w.date
+                    },
+                )
 
             if streams:
                 for external_id, samples in streams.items():
@@ -1156,7 +1172,7 @@ class SQLiteRepository:
             "source_updated_at = excluded.source_updated_at, "
             "resting_hr = excluded.resting_hr, "
             "hrv = excluded.hrv, "
-            "hrv_type = excluded.hrv_type, "
+            "hrv_type = COALESCE(excluded.hrv_type, daily_wellness.hrv_type), "
             "sleep_duration = excluded.sleep_duration, "
             "sleep_score = excluded.sleep_score, "
             "stress = excluded.stress, "

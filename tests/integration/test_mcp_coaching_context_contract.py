@@ -279,7 +279,7 @@ async def test_coaching_context_registered_and_no_plan_daily(
 
     payload = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
 
-    assert payload["schema_version"] == "1.0"
+    assert payload["schema_version"] == "3.0"
     assert payload["scope"] == "daily"
     assert payload["as_of"] == AS_OF.isoformat()
     assert payload["timezone"] == "UTC"
@@ -907,7 +907,7 @@ async def test_context_composes_compact_recovery_quality_and_data_quality(
     payload = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
 
     # Legacy recovery stays present and unchanged in shape.
-    assert payload["recovery"]["schema_version"] == "1.0"
+    assert payload["recovery"]["schema_version"] == "3.0"
     assert "insufficient_data" in payload["recovery"]
 
     recovery_quality = payload["recovery_quality"]
@@ -927,7 +927,7 @@ async def test_context_composes_compact_recovery_quality_and_data_quality(
     assert "metric_type" not in recovery_quality["resting_hr"]
 
     data_quality = payload["data_quality"]
-    assert data_quality["schema_version"] == "1.0"
+    assert data_quality["schema_version"] == "3.0"
     assert data_quality["as_of"] == AS_OF.isoformat()
     assert data_quality["operational_metadata_is_current"] is True
     wellness_quality = data_quality["observations"]["wellness"]
@@ -1339,7 +1339,7 @@ async def test_context_quality_sections_degrade_to_null_on_data_errors(
     assert "recovery_quality_unavailable" in payload["warnings"]
     assert "data_quality_unavailable" in payload["warnings"]
     # Legacy recovery remains available rather than failing the whole call.
-    assert payload["recovery"]["schema_version"] == "1.0"
+    assert payload["recovery"]["schema_version"] == "3.0"
 
 
 @pytest.mark.asyncio
@@ -1549,7 +1549,7 @@ async def test_activity_feedback_is_bounded_and_serialized_without_raw_streams(
         tuple(
             (
                 index,
-                "intervals",
+                "garmin",
                 f"feedback-{index}",
                 "Run",
                 f"2026-12-{index:02d}T06:00:00+00:00",
@@ -1560,16 +1560,20 @@ async def test_activity_feedback_is_bounded_and_serialized_without_raw_streams(
             for index in range(1, 7)
         ),
     )
-    feedback_service = ActivityFeedbackService(repository=migrated_db)
     for index in range(1, 7):
-        await feedback_service.record_activity_feedback(
-            activity_source="intervals",
-            external_activity_id=f"feedback-{index}",
-            session_rpe=index,
-            perceived_difficulty=3,
-            enjoyment=4,
-            discomfort_notes=f"discomfort-{index}",
-            notes=f"note-{index}",
+        created = datetime(2026, 12, index, 7, tzinfo=UTC)
+        await migrated_db.save_activity_feedback(
+            ActivityFeedback(
+                activity_source="garmin",
+                external_activity_id=f"feedback-{index}",
+                session_rpe=index,
+                perceived_difficulty=3,
+                enjoyment=4,
+                discomfort_notes=f"discomfort-{index}",
+                notes=f"note-{index}",
+                created_at=created,
+                updated_at=created,
+            )
         )
 
     daily = await _invoke(server, scope="daily", target_date=AS_OF.isoformat())
@@ -1581,7 +1585,7 @@ async def test_activity_feedback_is_bounded_and_serialized_without_raw_streams(
     for entry in recent:
         assert entry["recorded_activity_found"] is True
         assert entry["is_untracked"] is False
-        assert entry["provider_perceived_effort"] is None
+        assert "provider_perceived_effort" not in entry
         assert entry["discomfort_notes"].startswith("discomfort-")
         assert entry["notes"].startswith("note-")
     serialized = repr(daily["activity_feedback"])

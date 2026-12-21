@@ -95,6 +95,72 @@ async def test_fixture_bootstrap_stores_all_raw_and_normalized_data(
         assert w.hrv == 78
 
 
+@pytest.mark.asyncio
+async def test_sync_labels_generic_wellness_hrv_from_configuration(
+    tmp_path: Path,
+) -> None:
+    """Configured generic HRV type flows through sync into stored wellness."""
+    db_path = tmp_path / "test.db"
+    async with open_database(db_path) as db:
+        await run_migrations(db)
+        repo = SQLiteRepository(db)
+        source = FakeSourceAdapter()
+        source.wellness_pages = [
+            Page(
+                items=[
+                    {
+                        "id": "2026-08-11",
+                        "calendar_date": "2026-08-11",
+                        "hrv": 78,
+                    }
+                ],
+                next_cursor=None,
+            )
+        ]
+
+        service = SyncService(source=source, repository=repo, generic_hrv_type="rmssd")
+        outcome = await service.sync()
+
+        assert outcome.exit_code == 0
+        stored = await repo.get_wellness(date(2026, 8, 11))
+        assert stored is not None
+        assert stored.hrv == 78
+        assert stored.hrv_type == "rmssd"
+
+
+@pytest.mark.asyncio
+async def test_sync_without_generic_hrv_type_keeps_generic_hrv_untyped(
+    tmp_path: Path,
+) -> None:
+    """Unset generic HRV type keeps provider HRV provenance strict."""
+    db_path = tmp_path / "test.db"
+    async with open_database(db_path) as db:
+        await run_migrations(db)
+        repo = SQLiteRepository(db)
+        source = FakeSourceAdapter()
+        source.wellness_pages = [
+            Page(
+                items=[
+                    {
+                        "id": "2026-08-11",
+                        "calendar_date": "2026-08-11",
+                        "hrv": 78,
+                    }
+                ],
+                next_cursor=None,
+            )
+        ]
+
+        service = SyncService(source=source, repository=repo)
+        outcome = await service.sync()
+
+        assert outcome.exit_code == 0
+        stored = await repo.get_wellness(date(2026, 8, 11))
+        assert stored is not None
+        assert stored.hrv == 78
+        assert stored.hrv_type is None
+
+
 # ---------------------------------------------------------------------------
 # Revision: revised activity updated, no duplicate
 # ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ from pacebase.domain.entities import (
     SyncCursor,
     SyncRun,
 )
+from pacebase.domain.types import MetricValues
 
 
 @runtime_checkable
@@ -191,6 +192,7 @@ class SyncStateWriter(Protocol):
         wellness: Sequence[DailyWellness],
         streams: Mapping[str, Sequence[Mapping[str, object]]] | Mapping[str, RunStreams] | None,
         cursor: SyncCursor | None,
+        metrics: Mapping[str, MetricValues] | None = None,
     ) -> None:
         """Atomically persist one page and advance the cursor."""
         ...

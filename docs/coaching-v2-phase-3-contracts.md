@@ -63,7 +63,7 @@ a clear tool error without database or traceback details.
 `get_activity_analysis` loads one stored activity, its persisted HR/pace
 streams, the athlete's effective-dated zones, a bounded historical candidate
 window and any explicitly linked planned workout, then calls the deterministic
-workout module. The response is schema `1.0`, method `workout_analysis_v1`. It
+workout module. The response is schema `3.0`, method `workout_analysis_v1`. It
 always contains a provider-faithful summary; HR, pace, segments, intensity,
 comparables, linked workout, decoupling and feedback status are independently
 nullable with stable reason codes.
@@ -670,7 +670,7 @@ Example:
 `get_progress_report` composes one deterministic monthly or seasonal report
 from the existing Phase 1 history, Phase 2 plan-adherence and goal-progress
 contracts, plus the time-weighted intensity and inferred-benchmark analytics.
-Response schema is `1.0`, method `progress_report_composition_v1`. It loads
+Response schema is `3.0`, method `progress_report_composition_v1`. It loads
 report and goal-window activities and clean coverage for the composition,
 resolves active goals once, and delegates every calculation to the pure
 analytics modules. Intensity and benchmark evidence reuse the existing

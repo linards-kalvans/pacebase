@@ -3,10 +3,10 @@
 Vendor-neutral personal fitness ingestion and data-serving platform.
 
 ```text
-Intervals.icu → raw payloads + normalized SQLite → deterministic analytics → MCP stdio
+Intervals.icu or Garmin Connect → raw payloads + normalized SQLite → deterministic analytics → MCP stdio
 ```
 
-Pacebase pulls training and wellness data from Intervals.icu, persists
+Pacebase pulls training and wellness data from Intervals.icu or Garmin Connect, persists
 immutable raw payloads with provenance, normalizes them into indexed
 SQLite tables, computes deterministic recovery and volume analytics at
 read time, and serves fitness-domain reads and local state writes over
@@ -27,7 +27,7 @@ uv sync
 ```
 
 This installs runtime dependencies (`aiosqlite`, `defusedxml`,
-`fastmcp`, `gpxpy`, `httpx`, `pydantic`, `python-dotenv`) and
+`fastmcp`, `garmin-fit-sdk`, `gpxpy`, `httpx`, `pydantic`, `python-dotenv`) and
 development tools (`pytest`, `pytest-asyncio`, `respx`, `ruff`, `mypy`).
 
 `defusedxml` and `gpxpy` are required for safe GPX parsing when
@@ -42,24 +42,138 @@ control.
 
 | Variable | Required | Purpose | Default |
 |----------|----------|---------|---------|
-| `INTERVALS_API_KEY` | yes | Personal API key for Intervals.icu | — |
+| `PACEBASE_SOURCE` | no | Active provider for sync, reimport and serve | `intervals` |
+| `GARMIN_PERSONAL_API_KEY` | Garmin only | Garmin Connect Personal API key | — |
+| `INTERVALS_API_KEY` | Intervals only | Personal API key for Intervals.icu | — |
 | `INTERVALS_API_BASE_URL` | no | API base URL | `https://intervals.icu/api/v1` |
 | `PACEBASE_TIMEZONE` | no | Athlete IANA timezone for daily wellness and date-window math | `UTC` |
-| `PACEBASE_DATABASE_PATH` | no | SQLite database file path | `./pacebase.db` |
+| `PACEBASE_DATABASE_PATH` | no | Base SQLite path. Garmin adds `.garmin` before the extension | `./pacebase.db` |
 | `PACEBASE_LOG_LEVEL` | no | Operational log level | `INFO` |
-| `PACEBASE_BOOTSTRAP_OLDEST` | no | Optional earliest calendar date (`YYYY-MM-DD`) for the first sync. Must be today or earlier | athlete-local today minus 10 calendar years |
+| `PACEBASE_BOOTSTRAP_OLDEST` | no | Optional earliest calendar date (`YYYY-MM-DD`) for the first sync. Must be today or earlier | 10 years for Intervals, 30 days for Garmin |
+| `PACEBASE_GENERIC_HRV_TYPE` | no | Measurement type (`sdnn` or `rmssd`) to label the provider's untyped `hrv` value when no explicit SDNN field is present. Unset keeps it untyped | — |
 
-Copy `.env.example` to `.env` and set `INTERVALS_API_KEY`. Secrets are
+Copy `.env.example` to `.env` and set the selected provider key. Secrets are
 never logged, printed, or written to stdout. The `Settings.__repr__`
 redacts the API key.
 
 `PACEBASE_BOOTSTRAP_OLDEST` controls the earliest date fetched on the
 first sync. When unset, the planner uses the athlete-local today
-minus 10 calendar years as the bootstrap window. A future date raises
+minus 10 calendar years for Intervals or minus 29 days for Garmin. A future date raises
 `ConfigurationError` before any HTTP call; an unparseable value raises
 the same error. The setting only affects the first run; subsequent
 runs use a 7-day incremental overlap based on the most recent
 terminal-completed sync run.
+
+`PACEBASE_GENERIC_HRV_TYPE` labels Intervals.icu's untyped `hrv` field
+as a known HRV measurement type, so recovery baselines compare like with
+like. Accepted values are `sdnn` and `rmssd` (case-insensitive). When
+unset, generic `hrv` values stay untyped and are never mixed with typed
+baselines. An explicit `hrvSDNN`/`hrv_sdnn` field always takes
+precedence, including a reported zero; malformed values still fail as
+before. On an upsert, an incoming NULL `hrv_type` preserves the stored
+type, while an incoming non-NULL type replaces it. That preservation is
+unconditional: a later untyped measurement that changes the stored `hrv`
+value inherits the previous type, so it can be mislabeled if the provider
+changed measurement provenance. Correct affected rows outside a sync if
+that risk is unacceptable.
+
+## Try Garmin Connect
+
+Generate a [Personal API key](https://developer.garmin.com/gc-developer-program/personal/personal-api/)
+for your own non-commercial use. Store it as `GARMIN_PERSONAL_API_KEY` in the
+environment or a private `.env` file. Pacebase exchanges it for an in-memory
+bearer token. Replace the key before it expires. See the [Garmin FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq).
+
+To test the last 30 athlete-local dates without changing the existing timer,
+run these commands from the same directory as your usual sync. The blank
+bootstrap setting overrides any older start date in `.env`.
+
+```bash
+uv sync --locked
+PACEBASE_SOURCE=garmin PACEBASE_BOOTSTRAP_OLDEST= uv run pacebase sync
+PACEBASE_SOURCE=garmin uv run pacebase serve
+```
+
+With the default configuration, Garmin uses `pacebase.garmin.db` beside
+`pacebase.db`. All state, including local plans and feedback, stays in
+its original file. Each process reads one database. Compare the same dates
+in both databases before changing the scheduled provider. Check activity
+counts, duration, distance, stream coverage, missing wellness dates and HRV.
+Use `PACEBASE_SOURCE=garmin uv run pacebase reimport --start YYYY-MM-DD --end YYYY-MM-DD`
+for older dates. To switch permanently, set `PACEBASE_SOURCE=garmin` in
+the environment for both sync and serve and restart the MCP process.
+Set it back to `intervals` to return to the existing Intervals data.
+
+Garmin sync uses [Personal API](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/)
+activity search and up to 30 days per wellness batch. It joins daily summaries,
+sleep, overnight HRV, weight and running VO₂ max by calendar date. Garmin's
+`restingValue` may fall back to the absolute minimum HR. Overnight HRV
+stays untyped. Garmin training load is stored separately from Intervals load.
+Readiness and perceived effort stay missing.
+Run pace is seconds per kilometre derived from recorded speed. Unsupported
+or corrupt activity files produce a partial result and preserve prior samples.
+
+Keep the database and backups private. Each sync appends original responses,
+including downloaded run files that may contain GPS tracks. Repeated overlap
+downloads can increase disk usage. Monitor it before enabling frequent syncs.
+
+## Garmin measurements
+
+MCP schema `3.0` exposes the 48 measurements stored in SQLite schema v15.
+Restart the stdio process to pick up the new response fields. The same
+contract applies to every source. Missing measurements return `null` and
+reported zeroes are preserved.
+
+- `get_recent_activities` and `get_activity` include all 15 activity fields
+  directly on each activity. `get_daily_wellness` includes all 33 daily fields.
+  Sleep stages use seconds and total sleep duration uses hours.
+- Training history, summaries, readiness, session load and reports use
+  `garmin_training_load` and its sample counts. The old `training_load`
+  column is never used as a fallback. Window totals use
+  `all_garmin_training_load` and training context uses `non_run_garmin_training_load_28d`.
+- `get_training_summary` includes mean aerobic and anaerobic training effects
+  with sample counts under `volume.days_7` and `volume.days_28`. Moderate
+  and vigorous minutes include totals, observed days and averages per observed day.
+- `get_recovery_status` and the recovery section of `get_training_readiness`
+  expose `garmin_metrics` for all 32 numeric daily fields. Each entry gives the
+  latest observation, mean of earlier observations in the 28-day window,
+  deviation, sample count and missing days. The sleep quality label remains
+  available on daily records. `get_data_quality` counts missing fields by dataset.
+- Activity `perceived_effort`, feedback `provider_perceived_effort` and daily
+  `readiness` have been removed. Local `session_rpe` and calculated readiness
+  remain available.
+
+| Table | Measurements |
+| --- | --- |
+| `activities` | `garmin_training_load`, aerobic and anaerobic training effect, training effect label, Body Battery change |
+| `activities` | Average and maximum running cadence (steps/min), average, maximum and normalized power (watts), average ground contact time (ms) and vertical oscillation (mm) |
+| `activities` | Average, minimum and maximum respiration (breaths/min) |
+| `daily_wellness` | Steps, moderate and vigorous minutes separately, Body Battery minimum, maximum, charged, drained and latest values |
+| `daily_wellness` | Deep, light, REM, awake and unmeasurable sleep (seconds), awake count, average sleep stress and overall quality qualifier |
+| `daily_wellness` | Overnight five-minute HRV high, weekly mean and three baseline bounds alongside the existing overnight average |
+| `daily_wellness` | Daily and sleep respiration (breaths/min), daily average, minimum and latest SpO₂, and sleep average, minimum and maximum SpO₂ (percent) |
+
+Garmin activity summaries take precedence. Vertical oscillation is converted
+from centimetres to millimetres. When a running summary lacks contact time or
+oscillation, Pacebase uses the FIT session average, then the arithmetic mean
+of available positive record samples from a single session. It does not
+estimate these values from cadence or speed. The provider-specific load stays
+in `garmin_training_load` so it cannot change the Intervals `training_load` series.
+
+Sync and reimport populate the new columns automatically. To populate older
+dates on an existing Garmin installation, first back up the database, then
+run the following offline command between syncs using the actual Garmin path.
+
+```bash
+uv run python -m pacebase.backfill pacebase.garmin.db
+```
+
+This replays stored responses in reverse insertion order, taking the newest
+valid summary per activity or day and the newest decodable run file per
+activity. It applies pending schema migrations and updates the measurement
+columns in a single data transaction. It leaves raw history, local plans,
+stream samples and sync watermarks intact. If a sync appends raw records
+during processing, the update stops and can be retried.
 
 ## Sync
 
@@ -74,13 +188,10 @@ This command:
 1. Opens the SQLite database and applies pending migrations.
 2. Computes one shared athlete-local date window via
    `DateWindowPlanner`. The window combines the configured
-   `PACEBASE_BOOTSTRAP_OLDEST` (or a 10-year fallback) for the first
+   `PACEBASE_BOOTSTRAP_OLDEST` (or the provider default) for the first
    run with a 7-day overlap from the most recent terminal completion
    for subsequent runs.
-3. Sends `?oldest=YYYY-MM-DD&newest=YYYY-MM-DD` to the Intervals
-   activity and wellness list endpoints using that window. The query
-   strings include the dates in fixed order and use the athlete's
-   configured timezone.
+3. Requests activity and wellness pages from the selected provider for that window.
 4. Persists each response atomically: raw payload (immutable),
    normalized projection, and cursor advance happen in one
    transaction. The cursor advances only when the provider returns a
@@ -157,7 +268,7 @@ Historical requests do not reconstruct prior edits to local state.
 | `get_recent_activities(days, sport?, category?)` | List of recent activities within an athlete-local window; `sport` filters by exact raw type, `category` by derived sport category (`running`, `cycling`, `swimming`, `strength`, `walking_hiking`, `other`) |
 | `get_activity(activity_id, include_streams?)` | Single activity detail with raw `activity_type` and derived `category`; optionally with retained HR/pace streams (running-category activities, road and trail runs) |
 | `get_daily_wellness(start, end)` | Daily wellness records in a date range |
-| `get_training_summary(start, end)` | Schema 2.0: 7-day and 28-day per-category metrics ending at `end`, both clipped to the inclusive `start`/`end` query range. Neither is a full rolling window if `start` falls inside it. |
+| `get_training_summary(start, end)` | Schema 3.0 with 7-day and 28-day per-category metrics ending at `end`, both clipped to the inclusive `start`/`end` query range. Neither is a full rolling window if `start` falls inside it. |
 | `get_recovery_status(target_date?)` | Latest measurements, 28-day baselines, deviations, calculation method, legacy insufficient-data flag |
 | `get_trail_race_readiness(race_date, distance_m, elevation_gain_m)` | Evidence score, confidence, limiting factors and training context for a race 1–62 local days ahead (90-day non-calibrated heuristic) |
 | `get_training_readiness(target_date?)` | Same recovery calculation plus training context for a target date |
@@ -234,16 +345,14 @@ arguments and examples in the [contract reference](docs/coaching-v2-phase-1-cont
 
 | Tool | Signature | Returns |
 |------|-----------|---------|
-| `record_activity_feedback` | `activity_source?, external_activity_id?, planned_workout_id?, untracked?, session_rpe?, perceived_difficulty?, enjoyment?, discomfort_notes?, notes?, idempotency_key?` | Local feedback with `schema_version: "1.0"`; requires a stable activity identity or `untracked=True` plus a planned workout; at least one observation is required |
+| `record_activity_feedback` | `activity_source?, external_activity_id?, planned_workout_id?, untracked?, session_rpe?, perceived_difficulty?, enjoyment?, discomfort_notes?, notes?, idempotency_key?` | Local feedback with `schema_version: "3.0"`; requires a stable activity identity or `untracked=True` plus a planned workout; at least one observation is required |
 | `update_activity_feedback` | `feedback_id, patch` | Explicit-null clear patch; omitted keys keep their value; identity and untracked mode are immutable |
-| `get_activity_feedback` | `feedback_id` | One record plus `recorded_activity_found`, `planned_workout_found` and `provider_perceived_effort` |
-| `list_activity_feedback` | `activity_source?, external_activity_id?, planned_workout_id?, limit?, offset?` | `{"schema_version": "1.0", "feedback": [...]}` newest first; limit 1–100 |
+| `get_activity_feedback` | `feedback_id` | One record plus `recorded_activity_found` and `planned_workout_found` |
+| `list_activity_feedback` | `activity_source?, external_activity_id?, planned_workout_id?, limit?, offset?` | `{"schema_version": "3.0", "feedback": [...]}` newest first; limit 1–100 |
 
 Feedback is local and independent of provider data. `session_rpe` is a
 0–10 integer, `perceived_difficulty` and `enjoyment` are 1–5 integers,
-and `discomfort_notes`/`notes` are free text. The imported activity's
-`perceived_effort` is reported separately as `provider_perceived_effort`
-and is never overwritten by a local RPE. Feedback is keyed by
+and `discomfort_notes`/`notes` are free text. Feedback is keyed by
 `(activity_source, external_activity_id)`, so reimports do not detach it,
 and a record whose activity or planned workout is missing is still
 readable with the matching `*_found` flag set to `false`. At most one
@@ -257,10 +366,9 @@ tool; clear fields with `update_activity_feedback`.
 
 ### Response format
 
-Versioned read and state responses include `schema_version: "1.0"` (basic tools),
-`"1.1"` (activity reads), `"1.2"` (trail readiness, training readiness,
-and session-load tools), or `"2.0"` (training summary with category
-breakdown and versioned partial feedback). Legacy planning tools use
+[Garmin measurement reads](#garmin-measurements), activity feedback,
+coaching context, activity analysis and progress reports use schema `3.0`.
+Other tools retain their own versions. Legacy planning tools use
 `schema_version: "1.0"`; deletion acknowledgements contain only `id` and
 `deleted`. List responses wrap as
 `{"schema_version": "<tool-specific>", "<kind>": [...]}`.
@@ -408,7 +516,7 @@ code (0 clean, 1 provider failure, 2 partial or invalid range). A new source-onl
 bootstrap cannot reconstruct local goals, GPX, plans, profile or feelings.
 Logical coaching-only export/import is not implemented.
 
-Runtime startup automatically migrates SQLite through schema v14. Schema v11
+Runtime startup automatically migrates SQLite through schema v15. Schema v11
 repairs the dataset attempt failure column: a v10 database that carries
 `dataset_sync_attempts.error_summary` is renamed to `error_reason` with its
 stored values intact, a normal v10 database with `error_reason` is left
@@ -417,7 +525,9 @@ without changing the schema or version. Column names are compared with
 SQLite's ASCII-only case folding. Later migrations stay additive: v12 adds the
 explicit race-result table, v13 adds separable official goal measurements, and
 v14 adds nullable race-result correction/retraction provenance plus the
-reported-result retry ledger. Take a validated snapshot before
+reported-result retry ledger. Schema v15 adds 15 nullable activity columns and
+33 nullable daily wellness columns for [Garmin measurements](#garmin-measurements).
+Take a validated snapshot before
 upgrading; rollback means stopping writers and restoring a verified pre-upgrade
 backup with the previous application version, not running a downgrade
 migration. Changes after the snapshot are not retained.
@@ -437,7 +547,7 @@ uv run mypy src
 Performance tests seed 10,000 deterministic activities and exercise selected
 query-service reads, including full-range history and athlete summary, against
 a one-second threshold. They do not benchmark every MCP tool or goal progress.
-No live Intervals requests are made — tests use fixtures or fake sources.
+No live provider requests are made — tests use fixtures or fake sources.
 
 ## Repository layout
 
@@ -448,6 +558,7 @@ src/pacebase/
 ├── analytics/     # Pure deterministic calculations
 ├── application/   # SyncService and QueryService
 ├── adapters/
+│   ├── garmin/    # Personal API, FIT decoding and mapping
 │   ├── intervals/ # Authenticated HTTP + provider mapping
 │   ├── sqlite/    # Schema, repositories, migrations
 │   └── mcp/       # FastMCP stdio tool registrations

@@ -122,3 +122,46 @@ def test_settings_is_frozen_dataclass() -> None:
     settings = load_settings(env={"INTERVALS_API_KEY": "key-1"})
     with pytest.raises(dataclasses.FrozenInstanceError):
         settings.log_level = "changed"  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# Generic HRV type configuration
+# ---------------------------------------------------------------------------
+
+
+def test_generic_hrv_type_defaults_to_none() -> None:
+    """Unset PACEBASE_GENERIC_HRV_TYPE keeps generic HRV values untyped."""
+    settings = load_settings(env={"INTERVALS_API_KEY": "key-1"})
+    assert settings.generic_hrv_type is None
+
+
+def test_generic_hrv_type_blank_is_none() -> None:
+    """A blank PACEBASE_GENERIC_HRV_TYPE behaves like unset."""
+    settings = load_settings(env={"INTERVALS_API_KEY": "key-1", "PACEBASE_GENERIC_HRV_TYPE": "   "})
+    assert settings.generic_hrv_type is None
+
+
+@pytest.mark.parametrize("raw", ["sdnn", "rmssd", "SDNN", "  Rmssd  "])
+def test_generic_hrv_type_accepts_known_types(raw: str) -> None:
+    """Known HRV types are accepted and normalised to lowercase."""
+    settings = load_settings(env={"INTERVALS_API_KEY": "key-1", "PACEBASE_GENERIC_HRV_TYPE": raw})
+    assert settings.generic_hrv_type == raw.strip().lower()
+
+
+def test_generic_hrv_type_rejects_unknown_value() -> None:
+    """Unknown HRV types fail configuration rather than mislabeling data."""
+    with pytest.raises(ConfigurationError, match="PACEBASE_GENERIC_HRV_TYPE"):
+        load_settings(env={"INTERVALS_API_KEY": "key-1", "PACEBASE_GENERIC_HRV_TYPE": "pnn50"})
+
+
+def test_generic_hrv_type_error_never_includes_secret() -> None:
+    """Invalid HRV type errors must not leak the API key."""
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_settings(
+            env={
+                "INTERVALS_API_KEY": "s3cr3t-hrv!",
+                "PACEBASE_GENERIC_HRV_TYPE": "not-a-type",
+            }
+        )
+    assert "s3cr3t-hrv!" not in str(exc_info.value)
+    assert "s3cr3t-hrv!" not in repr(exc_info.value)

@@ -465,7 +465,7 @@ class SessionLoadService:
             "distance": activity.distance,
             "duration": activity.duration,
             "elevation_gain": activity.elevation_gain,
-            "training_load": activity.training_load,
+            "training_load": activity.metrics.get("garmin_training_load"),
         }
 
     @staticmethod
@@ -501,8 +501,8 @@ def _serialize_training_context(context: Any) -> dict[str, object]:
         "method": context.method,
         "days_7": window(context.days_7),
         "days_28": window(context.days_28),
-        "non_run_training_load_28d": context.non_run_training_load_28d,
-        "non_run_training_load_sample_count": context.non_run_training_load_sample_count,
+        "non_run_garmin_training_load_28d": context.non_run_training_load_28d,
+        "non_run_garmin_training_load_sample_count": context.non_run_training_load_sample_count,
         "latest_activity_date": (
             context.latest_activity_date.isoformat()
             if context.latest_activity_date is not None

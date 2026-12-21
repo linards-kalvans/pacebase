@@ -96,8 +96,8 @@ def test_period_hand_calculated_category_totals_and_zero_provider_records() -> N
     assert running.distance_m == 8000.0
     assert running.duration_s == 3000
     assert running.elevation_gain_m == 70.0
-    assert running.training_load == 50.0
-    assert running.training_load_sample_count == 2
+    assert running.garmin_training_load == 50.0
+    assert running.garmin_training_load_sample_count == 2
     assert running.max_session_distance_m == 5000.0
     assert running.max_session_duration_s == 1800
 
@@ -112,14 +112,14 @@ def test_period_hand_calculated_category_totals_and_zero_provider_records() -> N
     # A recorded session without a distance is unknown, never zero.
     assert strength.distance_m is None
     assert strength.elevation_gain_m is None
-    assert strength.training_load is None
+    assert strength.garmin_training_load is None
 
     # Fully covered with zero provider-recorded activities.
     swimming = period.by_category["swimming"]
     assert swimming.activity_count == 0
     assert swimming.distance_m == 0.0
     assert swimming.duration_s == 0
-    assert swimming.training_load == 0.0
+    assert swimming.garmin_training_load == 0.0
 
     assert period.coverage_status == COVERAGE_COMPLETE
     assert period.covered_days == 7

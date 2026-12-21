@@ -76,7 +76,7 @@ class LoadWindow:
 class TrainingContext:
     """7-day and 28-day athlete-local training context."""
 
-    schema_version: str = "1.2"
+    schema_version: str = "3.0"
     method: str = TRAINING_CONTEXT_METHOD
     days_7: LoadWindow
     days_28: LoadWindow
@@ -91,7 +91,7 @@ class TrainingContext:
 class TrailRaceReadinessResult:
     """Trail race readiness with score, confidence, and probability band."""
 
-    schema_version: str = "1.2"
+    schema_version: str = "3.0"
     method: str = RACE_METHOD
     suitability: str
     confidence: str
@@ -124,7 +124,7 @@ class ComparableActivity:
 class SessionLoadContextResult:
     """Context for a proposed session — weekly projection and comparables."""
 
-    schema_version: str = "1.2"
+    schema_version: str = "3.0"
     method: str = SESSION_METHOD
     activity_type: str
     proposed_distance_m: float | None

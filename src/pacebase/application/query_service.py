@@ -37,7 +37,7 @@ from pacebase.analytics.trail_readiness import (
     calculate_trail_race_readiness,
     calculate_training_context,
 )
-from pacebase.analytics.volume import VolumeResult, calculate_volume
+from pacebase.analytics.volume import VolumeResult, calculate_garmin_summary, calculate_volume
 from pacebase.domain.activity_categories import CATEGORY_ORDER
 from pacebase.domain.entities import (
     Activity,
@@ -47,6 +47,7 @@ from pacebase.domain.entities import (
     DatasetSyncAttempt,
 )
 from pacebase.domain.errors import NotFoundError
+from pacebase.domain.measurements import ACTIVITY_METRICS, WELLNESS_METRICS
 
 MAX_DAYS = 3650
 DEFAULT_ROLLING_WINDOWS: tuple[int, ...] = (7, 28)
@@ -100,7 +101,7 @@ class RecentActivitiesResult:
     the caller did not filter by category).
     """
 
-    schema_version: str = "1.1"
+    schema_version: str = "3.0"
     period_days: int = 0
     sport: str | None = None
     category: str | None = None
@@ -115,7 +116,7 @@ class ActivityResult:
     ``category`` property; the canonical projection is unchanged.
     """
 
-    schema_version: str = "1.1"
+    schema_version: str = "3.0"
     activity: Activity | None = None
     streams: list[ActivityStream] = field(default_factory=list)
 
@@ -124,7 +125,7 @@ class ActivityResult:
 class WellnessRangeResult:
     """Daily wellness records within a date range."""
 
-    schema_version: str = "1.0"
+    schema_version: str = "3.0"
     start: date | None = None
     end: date | None = None
     wellness: list[DailyWellness] = field(default_factory=list)
@@ -134,10 +135,11 @@ class WellnessRangeResult:
 class TrainingSummaryResult:
     """Aggregated training metrics over a date range."""
 
-    schema_version: str = "2.0"
+    schema_version: str = "3.0"
     start: date | None = None
     end: date | None = None
     volume: VolumeResult | None = None
+    garmin: dict[str, dict[str, dict[str, float | int | None]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -149,7 +151,7 @@ class TrainingReadinessResult:
     reports missing required data.
     """
 
-    schema_version: str = "1.2"
+    schema_version: str = "3.0"
     recovery: RecoveryResult
     training_context: TrainingContext
     insufficient_data: bool
@@ -196,7 +198,7 @@ class DatasetOperationalQuality:
 class DataQualityResult:
     """Additive data-quality contract with as-of observations and metadata."""
 
-    schema_version: str = "1.0"
+    schema_version: str = "3.0"
     as_of: date | None = None
     timezone: str | None = None
     observations: dict[str, ObservationQuality] = field(default_factory=dict)
@@ -212,7 +214,9 @@ class QueryService:
         *,
         repository: _Reader,
         tz: Any = None,
+        source: str = "intervals",
     ) -> None:
+        self._source = source
         self._repository = repository
         self._tz = tz
 
@@ -327,7 +331,13 @@ class QueryService:
         activities = await self._repository.list_range(start_dt, end_dt)
         activities_dicts = [self._activity_to_dict(a) for a in activities]
         volume = calculate_volume(activities_dicts, end_day=end, tz=self._tz)
-        return TrainingSummaryResult(start=start, end=end, volume=volume)
+        wellness = await self._repository.list_wellness_range(
+            max(start, end - timedelta(days=27)), end
+        )
+        garmin = calculate_garmin_summary(
+            list(activities), list(wellness), end_day=end, tz=self._tz
+        )
+        return TrainingSummaryResult(start=start, end=end, volume=volume, garmin=garmin)
 
     @staticmethod
     def _validate_bounded_range(start: date, end: date) -> None:
@@ -484,6 +494,7 @@ class QueryService:
                 "resting_hr": w.resting_hr,
                 "hrv": w.hrv,
                 "sleep_duration": w.sleep_duration,
+                "metrics": w.metrics,
             }
             for w in wellness
         ]
@@ -656,13 +667,15 @@ class QueryService:
             "sleep_duration",
             "sleep_score",
             "stress",
-            "readiness",
             "weight",
             "vo2max",
         )
         missing = {
             name: sum(1 for record in wellness if getattr(record, name) is None) for name in fields
         }
+        missing.update(
+            {key: sum(row.metrics.get(key) is None for row in wellness) for key in WELLNESS_METRICS}
+        )
         warnings: list[str] = []
         if latest_wellness is None:
             warnings.append("no_wellness_records")
@@ -683,7 +696,7 @@ class QueryService:
             age_days=age_days,
             freshness=self._date_freshness(age_days),
             missing_field_counts=missing,
-            source="intervals" if wellness or latest_wellness is not None else None,
+            source=self._source if wellness or latest_wellness is not None else None,
             warnings=warnings,
             covered_days=covered_days,
             observed_days_within_coverage=observed_days_within_coverage,
@@ -703,11 +716,17 @@ class QueryService:
             tz = self._tz if self._tz is not None else UTC
             latest_date = latest_activity.astimezone(tz).date()
         age_days = (as_of - latest_date).days if latest_date is not None else None
-        fields = ("distance", "duration", "elevation_gain", "average_hr", "training_load")
+        fields = ("distance", "duration", "elevation_gain", "average_hr")
         missing = {
             name: sum(1 for activity in activities if getattr(activity, name) is None)
             for name in fields
         }
+        missing.update(
+            {
+                key: sum(row.metrics.get(key) is None for row in activities)
+                for key in ACTIVITY_METRICS
+            }
+        )
         warnings: list[str] = []
         if operational.last_attempt is None:
             warnings.append("dataset_metadata_unknown")
@@ -854,5 +873,5 @@ class QueryService:
             "distance": activity.distance,
             "duration": activity.duration,
             "elevation_gain": activity.elevation_gain,
-            "training_load": activity.training_load,
+            "training_load": activity.metrics.get("garmin_training_load"),
         }

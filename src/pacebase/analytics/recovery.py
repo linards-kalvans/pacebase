@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
+
+from pacebase.domain.measurements import WELLNESS_METRICS
 
 METHOD = "mean_non_null_28d"
 MINIMUM_SAMPLE_COUNT = 14
@@ -18,7 +20,7 @@ class RecoveryResult:
     No diagnosis, risk score, recommendation, or prescription fields.
     """
 
-    schema_version: str = "1.0"
+    schema_version: str = "3.0"
     method: str = METHOD
     insufficient_data: bool = True
     sample_count: int = 0
@@ -34,6 +36,7 @@ class RecoveryResult:
     sleep_baseline_mean: float | None = None
     sleep_deviation: float | None = None
     sleep_sample_count: int = 0
+    garmin_metrics: dict[str, dict[str, float | int | None]] = field(default_factory=dict)
 
 
 def _metric_stats(
@@ -86,7 +89,21 @@ def calculate_recovery(
     sample_count = max(hrv_count, rhr_count, sleep_count)
     insufficient = sample_count < MINIMUM_SAMPLE_COUNT
 
+    names = (name for name in WELLNESS_METRICS if name != "sleep_quality_qualifier")
+    extra = {}
+    for name in names:
+        rows = [{"date": row["date"], name: row.get("metrics", {}).get(name)} for row in in_window]
+        latest, baseline, count = _metric_stats(rows, name)
+        extra[name] = {
+            "latest": latest,
+            "baseline_mean": baseline,
+            "deviation": _deviation(latest, baseline),
+            "sample_count": count,
+            "missing_days": WINDOW_DAYS - len({r["date"] for r in rows if r[name] is not None}),
+        }
+
     return RecoveryResult(
+        garmin_metrics=extra,
         insufficient_data=insufficient,
         sample_count=sample_count,
         hrv_latest=hrv_latest,

@@ -142,11 +142,18 @@ def map_activity(payload: Mapping[str, Any], *, source: str) -> Activity:
     )
 
 
-def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
+def map_wellness(
+    payload: Mapping[str, Any], *, source: str, generic_hrv_type: str | None = None
+) -> DailyWellness:
     """Map an Intervals wellness payload to a domain ``DailyWellness``.
 
     Handles both the legacy format (snake_case keys, ``calendar_date`` field)
     and the current API format (camelCase keys, ``id`` as ISO date string).
+
+    ``generic_hrv_type`` is the operator-configured type for the unlabeled
+    ``hrv`` field. It is applied only when the generic value is present and
+    no explicit non-blank SDNN alias supplies provenance. Unset keeps the
+    generic value untyped.
     """
     external_id: str
 
@@ -201,6 +208,7 @@ def map_wellness(payload: Mapping[str, Any], *, source: str) -> DailyWellness:
         hrv_type = "sdnn"
     elif payload.get("hrv") is not None:
         hrv_value = _optional_int(payload.get("hrv"), external_id=external_id)
+        hrv_type = generic_hrv_type
 
     return DailyWellness(
         source_updated_at=None,

@@ -8,9 +8,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
-from pacebase.adapters.intervals.mapper import map_activity, map_wellness
 from pacebase.application.sync_window import DateWindowPlanner, SyncDateWindow
-from pacebase.config import load_settings
+from pacebase.config import _redact, load_settings
 from pacebase.domain.activity_categories import is_running_activity_type
 from pacebase.domain.entities import (
     Activity,
@@ -27,6 +26,7 @@ from pacebase.domain.errors import (
     SourcePayloadError,
     SourceTransportError,
 )
+from pacebase.domain.types import MetricValues
 from pacebase.ports.repositories import RepositoryProtocol
 from pacebase.ports.source import SourceAdapter
 
@@ -51,6 +51,18 @@ def _utcnow() -> datetime:
     return datetime.now(tz=UTC)
 
 
+def _combine_measurements(summary: MetricValues, streams: RunStreams) -> MetricValues:
+    """Prefer summary measurements. A corrupt file cannot revise prior FIT values."""
+    values = dict(summary)
+    for key in ("avg_ground_contact_time_ms", "avg_vertical_oscillation_mm"):
+        if key in values and values[key] is None:
+            if streams.decode_failed:
+                del values[key]
+            else:
+                values[key] = streams.dynamics.get(key)
+    return values
+
+
 class SyncService:
     """Coordinates one sync run: raw → normalize → upsert → window advance.
 
@@ -73,19 +85,23 @@ class SyncService:
         repository: RepositoryProtocol,
         window_planner: DateWindowPlanner | None = None,
         timezone: Any = None,
+        generic_hrv_type: str | None = None,
+        bootstrap_oldest: date | None = None,
     ) -> None:
         # ``timezone`` is intentionally untyped so legacy callers
         # (and tests that pre-date the date-window model) can pass
         # ``None`` while CLI wires the real ``ZoneInfo``.
         self._source = source
+        self._bootstrap_oldest = bootstrap_oldest
         self._repository = repository
         self._window_planner = window_planner
         self._timezone = timezone
+        self._generic_hrv_type = generic_hrv_type
 
     async def sync(self) -> SyncOutcome:
         """Run one full sync over activities and wellness."""
-        run: SyncRun = await self._repository.start_sync_run()
         window = await self._plan_window()
+        run: SyncRun = await self._repository.start_sync_run()
         try:
             activities = await self._sync_dataset(
                 dataset="activities",
@@ -216,11 +232,15 @@ class SyncService:
         if self._window_planner is not None:
             planner = self._window_planner
             if completed is None:
-                return planner.plan_bootstrap(bootstrap_date=None)
+                return planner.plan_bootstrap(bootstrap_date=self._bootstrap_oldest)
             return planner.plan_incremental(
                 now=completed,
                 timezone=configured_tz or ZoneInfo("UTC"),
             )
+
+        if completed is None and configured_tz is not None and self._bootstrap_oldest is not None:
+            planner = DateWindowPlanner(today=datetime.now(tz=configured_tz).date())
+            return planner.plan_bootstrap(bootstrap_date=self._bootstrap_oldest)
 
         if completed is not None and configured_tz is not None:
             planner = DateWindowPlanner(today=datetime.now(tz=configured_tz).date())
@@ -262,35 +282,55 @@ class SyncService:
 
             async for page in page_iter:
                 items = list(page.items)
-                raw_payloads = [
-                    RawPayload(
-                        source="intervals",
-                        entity_type=entity_type,
-                        entity_external_id=str(item.get("id", "")),
-                        fetch_time=_utcnow(),
-                        payload_json=json.dumps(item, default=str),
-                        request_path=f"/{entity_type}s",
-                        request_cursor=page.next_cursor,
-                    )
-                    for item in items
-                ]
+                metrics = dict(page.metrics)
+                raw_payloads = (
+                    list(page.raw_payloads)
+                    if page.raw_payloads is not None
+                    else [
+                        RawPayload(
+                            source=self._source.name,
+                            entity_type=entity_type,
+                            entity_external_id=self._source.external_id(item),
+                            fetch_time=_utcnow(),
+                            payload_json=json.dumps(item, default=str),
+                            request_path=page.request_path
+                            or ("/activities" if entity_type == "activity" else "/wellness"),
+                            request_cursor=page.next_cursor,
+                        )
+                        for item in items
+                    ]
+                )
                 raw_written += len(raw_payloads)
 
                 valid_activities: list[Activity] = []
                 valid_wellness: list[DailyWellness] = []
                 streams_map: dict[str, RunStreams] = {}
 
-                for item, raw in zip(items, raw_payloads):
+                for item in items:
                     try:
                         if entity_type == "activity":
-                            activity = map_activity(item, source="intervals")
+                            activity = self._source.map_activity(item, source=self._source.name)
                             valid_activities.append(activity)
                             if is_running_activity_type(activity.activity_type):
                                 streams = await self._source.run_streams(activity.external_id)
                                 if streams is not None:
-                                    streams_map[activity.external_id] = streams
+                                    if streams.decode_failed:
+                                        item_errors += 1
+                                    else:
+                                        streams_map[activity.external_id] = streams
+                                    if activity.external_id in metrics:
+                                        metrics[activity.external_id] = _combine_measurements(
+                                            metrics[activity.external_id], streams
+                                        )
+                                    if streams.raw_payload is not None:
+                                        raw_payloads.append(streams.raw_payload)
+                                        raw_written += 1
                         else:
-                            wellness = map_wellness(item, source="intervals")
+                            wellness = self._source.map_wellness(
+                                item,
+                                source=self._source.name,
+                                generic_hrv_type=self._generic_hrv_type,
+                            )
                             valid_wellness.append(wellness)
                     except SourcePayloadError:
                         item_errors += 1
@@ -315,6 +355,7 @@ class SyncService:
                     wellness=valid_wellness,
                     streams=streams_map,
                     cursor=cursor_to_persist,
+                    metrics=metrics,
                 )
 
                 projection_written += len(valid_activities) + len(valid_wellness)
@@ -366,13 +407,5 @@ def _dataset_failure_reason(exc: BaseException) -> str:
 
 
 def _safe_message(exc: BaseException) -> str:
-    """Return a truncated error message with the configured API key redacted."""
-    msg = str(exc) or type(exc).__name__
-    secret = os.environ.get("INTERVALS_API_KEY")
-    if secret:
-        msg = msg.replace(secret, "***")
-    return msg[:500]
-
-
-# Reference unused import to keep tz/datetime re-export explicit for tools.
-_ = (UTC, date)
+    """Scrub either provider key before writing a bounded error summary."""
+    return _redact(str(exc) or type(exc).__name__, os.environ)[:500]

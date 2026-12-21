@@ -80,7 +80,7 @@ def _run(
 
 
 # ---------------------------------------------------------------------------
-# Schema + method constants — schema_version == "1.1" for all three types
+# Schema + method constants — schema_version == "3.0" for all three types
 # ---------------------------------------------------------------------------
 
 
@@ -95,7 +95,7 @@ def test_race_readiness_schema_version() -> None:
         assessment_day=_ASSESSMENT_DAY,
         tz=_TZ,
     )
-    assert result.schema_version == "1.2"
+    assert result.schema_version == "3.0"
 
 
 def test_race_readiness_method_string() -> None:
@@ -116,7 +116,7 @@ def test_training_context_schema_version() -> None:
     from pacebase.analytics.trail_readiness import calculate_training_context
 
     result = calculate_training_context([_run(1)], assessment_day=_ASSESSMENT_DAY, tz=_TZ)
-    assert result.schema_version == "1.2"
+    assert result.schema_version == "3.0"
 
 
 def test_training_context_method_string() -> None:
@@ -139,7 +139,7 @@ def test_session_load_schema_version() -> None:
         assessment_day=_ASSESSMENT_DAY,
         tz=_TZ,
     )
-    assert result.schema_version == "1.2"
+    assert result.schema_version == "3.0"
 
 
 def test_session_load_method_string() -> None:

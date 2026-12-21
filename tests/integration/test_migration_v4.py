@@ -12,7 +12,10 @@ from typing import Any
 import aiosqlite
 import pytest
 
-from pacebase.adapters.sqlite.database import run_migrations  # type: ignore[import-untyped]
+from pacebase.adapters.sqlite.database import (
+    SCHEMA_VERSION,
+    run_migrations,  # type: ignore[import-untyped]
+)
 from pacebase.adapters.sqlite.schema import apply_initial_schema  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.schema_v2 import apply_v2_schema  # type: ignore[import-untyped]
 from pacebase.adapters.sqlite.schema_v3 import apply_v3_schema  # type: ignore[import-untyped]
@@ -98,7 +101,7 @@ async def test_v4_upgrades_populated_v3_and_seeds_empty_profile(db_path) -> None
         await run_migrations(db)
 
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 14
+        assert version_row[0] == SCHEMA_VERSION
         assert (
             await _rows(db, f"SELECT {_GOAL_LEGACY_COLUMNS} FROM goals ORDER BY id") == before_goals
         )
@@ -118,7 +121,13 @@ async def test_v4_upgrades_populated_v3_and_seeds_empty_profile(db_path) -> None
             == before_links
         )
         assert await _rows(db, "SELECT * FROM subjective_feelings ORDER BY id") == before_feelings
-        assert await _rows(db, "SELECT * FROM daily_wellness ORDER BY id") == before_wellness
+        after_wellness = await _rows(db, "SELECT * FROM daily_wellness ORDER BY id")
+        from pacebase.adapters.sqlite.schema_v15 import WELLNESS_COLUMNS
+
+        for row in after_wellness:
+            for name in WELLNESS_COLUMNS:
+                assert row.pop(name) is None
+        assert after_wellness == before_wellness
 
         profiles = await _rows(db, "SELECT * FROM athlete_profile")
         assert len(profiles) == 1
@@ -157,7 +166,7 @@ async def test_v4_migration_is_idempotent(db_path) -> None:
         await run_migrations(db)
         await run_migrations(db)
         version_row = await (await db.execute("PRAGMA user_version")).fetchone()
-        assert version_row[0] == 14
+        assert version_row[0] == SCHEMA_VERSION
         profiles = await (await db.execute("SELECT COUNT(*) FROM athlete_profile")).fetchone()
         assert profiles[0] == 1
 

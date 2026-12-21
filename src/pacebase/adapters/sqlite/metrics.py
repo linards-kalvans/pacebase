@@ -1,0 +1,54 @@
+"""Write extended measurements within the caller's page or replay transaction."""
+
+from collections.abc import AsyncIterator, Mapping
+
+import aiosqlite
+
+from pacebase.adapters.sqlite.schema_v15 import ACTIVITY_COLUMNS, WELLNESS_COLUMNS
+from pacebase.domain.types import MetricValues
+
+
+async def write_metrics(
+    db: aiosqlite.Connection,
+    *,
+    activities: Mapping[tuple[str, str], MetricValues],
+    wellness: Mapping[str, MetricValues],
+) -> None:
+    """Only SQL identifiers from the schema are interpolated. Bind every measurement."""
+    # Missing keys (a failed file decode) keep the old value. Explicit NULL clears it.
+    batches: dict[tuple[str, ...], list[tuple[object, ...]]] = {}
+    for identity, values in activities.items():
+        columns = tuple(key for key in ACTIVITY_COLUMNS if key in values)
+        if columns:
+            batches.setdefault(columns, []).append((*(values[key] for key in columns), *identity))
+    for columns, rows in batches.items():
+        assignments = ", ".join(f"{key}=?" for key in columns)
+        await db.executemany(
+            f"UPDATE activities SET {assignments} WHERE source=? AND external_id=?", rows
+        )
+    if wellness:
+        assignments = ", ".join(f"{key}=?" for key in WELLNESS_COLUMNS)
+        await db.executemany(
+            f"UPDATE daily_wellness SET {assignments} WHERE date=?",
+            [(*(values[key] for key in WELLNESS_COLUMNS), day) for day, values in wellness.items()],
+        )
+
+
+async def raw_watermark(db: aiosqlite.Connection) -> int:
+    async with db.execute("SELECT COALESCE(max(id),0) FROM raw_payloads") as cursor:
+        row = await cursor.fetchone()
+        assert row is not None
+        return int(row[0])
+
+
+async def raw_measurements(
+    db: aiosqlite.Connection, source: str
+) -> AsyncIterator[tuple[str, str, str]]:
+    """Read newest first. Keep each atomic wellness batch together and allow older FIT fallbacks."""
+    async with db.execute(
+        "SELECT entity_type, entity_external_id, payload_json FROM raw_payloads WHERE source=? "
+        "AND entity_type IN ('activity', 'activity_file', 'wellness') ORDER BY id DESC",
+        (source,),
+    ) as cursor:
+        async for row in cursor:
+            yield row[0], row[1], row[2]

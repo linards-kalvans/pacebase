@@ -93,20 +93,20 @@ async def test_record_get_list_roundtrip_keeps_provider_effort_separate(
         session_rpe=5,
         notes="felt controlled",
     )
-    assert created["schema_version"] == "1.0"
+    assert created["schema_version"] == "3.0"
     assert created["session_rpe"] == 5
     assert created["rpe_scale"] == "0-10"
-    assert created["provider_perceived_effort"] == 8
+    assert "provider_perceived_effort" not in created
     assert created["recorded_activity_found"] is True
     assert created["planned_workout_found"] is True
     assert created["untracked"] is False
 
     fetched = await _invoke(server, "get_activity_feedback", feedback_id=created["id"])
     assert fetched["id"] == created["id"]
-    assert fetched["provider_perceived_effort"] == 8
+    assert "provider_perceived_effort" not in fetched
 
     listed = await _invoke(server, "list_activity_feedback", limit=10, offset=0)
-    assert listed["schema_version"] == "1.0"
+    assert listed["schema_version"] == "3.0"
     assert [item["id"] for item in listed["feedback"]] == [created["id"]]
 
 
@@ -133,7 +133,7 @@ async def test_notes_only_and_untracked_workout(migrated_db: SQLiteRepository) -
     )
     assert untracked["untracked"] is True
     assert untracked["recorded_activity_found"] is False
-    assert untracked["provider_perceived_effort"] is None
+    assert "provider_perceived_effort" not in untracked
     assert untracked["planned_workout_found"] is True
 
 

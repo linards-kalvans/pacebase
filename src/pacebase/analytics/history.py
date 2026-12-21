@@ -56,8 +56,8 @@ class CategorySummary:
     distance_m: float | None = None
     duration_s: int | None = None
     elevation_gain_m: float | None = None
-    training_load: float | None = None
-    training_load_sample_count: int = 0
+    garmin_training_load: float | None = None
+    garmin_training_load_sample_count: int = 0
     max_session_distance_m: float | None = None
     max_session_duration_s: int | None = None
     max_session_elevation_gain_m: float | None = None
@@ -89,7 +89,7 @@ class PeriodSummary:
 class PeriodTrainingSummaryResult:
     """Exact inclusive calendar-date training summary."""
 
-    schema_version: str = "1.0"
+    schema_version: str = "3.0"
     summary: PeriodSummary | None = None
 
 
@@ -97,7 +97,7 @@ class PeriodTrainingSummaryResult:
 class RollingTrainingSummaryResult:
     """Full trailing windows ending at ``as_of``."""
 
-    schema_version: str = "1.0"
+    schema_version: str = "3.0"
     as_of: date | None = None
     windows: list[PeriodSummary] = field(default_factory=list)
 
@@ -106,7 +106,7 @@ class RollingTrainingSummaryResult:
 class TrainingHistoryResult:
     """Time series grouped by calendar week or month."""
 
-    schema_version: str = "1.0"
+    schema_version: str = "3.0"
     start: date | None = None
     end: date | None = None
     group_by: str = GROUP_BY_CALENDAR_WEEK
@@ -192,7 +192,7 @@ class LongestRunWindow:
 class AthleteSummaryResult:
     """Compact deterministic athlete history summary."""
 
-    schema_version: str = "1.0"
+    schema_version: str = "3.0"
     as_of: date | None = None
     lookback_days: int = 365
     requested_start: date | None = None
@@ -399,8 +399,10 @@ def _materialize_categories(
             elevation_gain_m=_numeric_total(
                 slot.elevations, activity_count=count, complete=complete
             ),
-            training_load=_numeric_total(slot.loads, activity_count=count, complete=complete),
-            training_load_sample_count=len(slot.loads),
+            garmin_training_load=_numeric_total(
+                slot.loads, activity_count=count, complete=complete
+            ),
+            garmin_training_load_sample_count=len(slot.loads),
             max_session_distance_m=_max_float(slot.distances),
             max_session_duration_s=_max_int(slot.durations),
             max_session_elevation_gain_m=_max_float(slot.elevations),

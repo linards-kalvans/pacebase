@@ -376,6 +376,99 @@ def test_map_wellness_unlabeled_zero_hrv_is_not_treated_as_missing() -> None:
     assert wellness.hrv_type is None
 
 
+def test_map_wellness_generic_hrv_type_labels_untyped_value() -> None:
+    """Configured generic type labels a present untyped provider value."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 78,
+    }
+
+    wellness = map_wellness(payload, source="intervals", generic_hrv_type="rmssd")
+
+    assert wellness.hrv == 78
+    assert wellness.hrv_type == "rmssd"
+
+
+def test_map_wellness_generic_hrv_type_labels_zero_value() -> None:
+    """A reported zero generic value is still labelled; zero is not absent."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 0,
+    }
+
+    wellness = map_wellness(payload, source="intervals", generic_hrv_type="sdnn")
+
+    assert wellness.hrv == 0
+    assert wellness.hrv_type == "sdnn"
+
+
+def test_map_wellness_explicit_sdnn_wins_over_generic_hrv_type() -> None:
+    """Explicit SDNN provenance takes precedence over the configured generic type."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": 64,
+    }
+
+    wellness = map_wellness(payload, source="intervals", generic_hrv_type="rmssd")
+
+    assert wellness.hrv == 64
+    assert wellness.hrv_type == "sdnn"
+
+
+def test_map_wellness_generic_hrv_type_not_applied_when_hrv_absent() -> None:
+    """Configured type must not label a missing generic value."""
+    payload = {
+        "id": "2026-08-11",
+    }
+
+    wellness = map_wellness(payload, source="intervals", generic_hrv_type="sdnn")
+
+    assert wellness.hrv is None
+    assert wellness.hrv_type is None
+
+
+def test_map_wellness_generic_hrv_type_applies_when_sdnn_is_null() -> None:
+    """A null SDNN alias is not an explicit claim; generic type still applies."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": None,
+    }
+
+    wellness = map_wellness(payload, source="intervals", generic_hrv_type="rmssd")
+
+    assert wellness.hrv == 90
+    assert wellness.hrv_type == "rmssd"
+
+
+def test_map_wellness_malformed_sdnn_still_raises_with_generic_type() -> None:
+    """Malformed explicit SDNN stays an error; generic type is not a fallback."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": 90,
+        "hrvSDNN": "not-a-number",
+    }
+
+    with pytest.raises(SourcePayloadError) as exc_info:
+        map_wellness(payload, source="intervals", generic_hrv_type="rmssd")
+
+    assert exc_info.value.external_id == "2026-08-11"  # type: ignore[attr-defined]
+
+
+def test_map_wellness_malformed_generic_hrv_still_raises_with_type_configured() -> None:
+    """A malformed generic value stays an error even when a type is configured."""
+    payload = {
+        "id": "2026-08-11",
+        "hrv": "not-a-number",
+    }
+
+    with pytest.raises(SourcePayloadError) as exc_info:
+        map_wellness(payload, source="intervals", generic_hrv_type="sdnn")
+
+    assert exc_info.value.external_id == "2026-08-11"  # type: ignore[attr-defined]
+
+
 def test_map_wellness_missing_calendar_date_raises_source_payload_error() -> None:
     """Missing calendar_date must raise SourcePayloadError."""
     with pytest.raises(SourcePayloadError):
