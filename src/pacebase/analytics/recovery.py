@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
+from pacebase.domain.archived_metrics import ARCHIVED_WELLNESS
 from pacebase.domain.measurements import WELLNESS_METRICS
 
 METHOD = "mean_non_null_28d"
@@ -24,6 +25,7 @@ class RecoveryResult:
     method: str = METHOD
     insufficient_data: bool = True
     sample_count: int = 0
+    hrv_type: str | None = None
     hrv_latest: float | None = None
     hrv_baseline_mean: float | None = None
     hrv_deviation: float | None = None
@@ -77,7 +79,9 @@ def calculate_recovery(
         key=lambda w: w["date"],
         reverse=True,
     )
-    hrv_latest, hrv_baseline, hrv_count = _metric_stats(in_window, "hrv")
+    hrv_type = next((w.get("hrv_type") for w in in_window if w.get("hrv") is not None), None)
+    matched = [w for w in in_window if w.get("hrv_type") == hrv_type]
+    hrv_latest, hrv_baseline, hrv_count = _metric_stats(matched, "hrv")
     rhr_latest, rhr_baseline, rhr_count = _metric_stats(in_window, "resting_hr")
     sleep_latest, sleep_baseline, sleep_count = _metric_stats(in_window, "sleep_duration")
 
@@ -89,7 +93,11 @@ def calculate_recovery(
     sample_count = max(hrv_count, rhr_count, sleep_count)
     insufficient = sample_count < MINIMUM_SAMPLE_COUNT
 
-    names = (name for name in WELLNESS_METRICS if name != "sleep_quality_qualifier")
+    names = (
+        name
+        for name in WELLNESS_METRICS
+        if name != "sleep_quality_qualifier" and ARCHIVED_WELLNESS.get(name) is not str
+    )
     extra = {}
     for name in names:
         rows = [{"date": row["date"], name: row.get("metrics", {}).get(name)} for row in in_window]
@@ -106,6 +114,7 @@ def calculate_recovery(
         garmin_metrics=extra,
         insufficient_data=insufficient,
         sample_count=sample_count,
+        hrv_type=hrv_type,
         hrv_latest=hrv_latest,
         hrv_baseline_mean=hrv_baseline,
         hrv_deviation=_deviation(hrv_latest, hrv_baseline),

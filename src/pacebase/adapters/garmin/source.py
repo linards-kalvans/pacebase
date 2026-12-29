@@ -95,7 +95,11 @@ class GarminAdapter:
                 ("summary", "/usersummary-service/v2/dailysummaries", params),
                 ("sleep", "/sleep-service/sleep/dailySleepSummariesByDate", params),
                 ("hrv", f"/hrv-service/hrv/daily/{start_key}/{end_key}", {}),
-                ("weight", f"/weight-service/weight/range/{start_key}/{end_key}", {}),
+                (
+                    "weight",
+                    f"/weight-service/weight/range/{start_key}/{end_key}",
+                    {"includeAll": "true"},
+                ),
                 (
                     "vo2",
                     f"/metrics-service/metrics/maxmet/daily/{start_key}/{end_key}",

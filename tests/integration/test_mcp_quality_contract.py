@@ -38,6 +38,7 @@ RECOVERY_KEYS = {
     "method",
     "insufficient_data",
     "sample_count",
+    "hrv_type",
     "hrv_latest",
     "hrv_baseline_mean",
     "hrv_deviation",

@@ -567,9 +567,9 @@ def _snapshot(path: Path) -> dict[str, Any]:
     snapshot: dict[str, Any] = {
         table: _rows(path, f"SELECT * FROM {table} ORDER BY rowid") for table in _V11_FULL_TABLES
     }
-    from pacebase.adapters.sqlite.schema_v15 import ACTIVITY_COLUMNS, WELLNESS_COLUMNS
+    from pacebase.domain.measurements import ACTIVITY_METRICS, WELLNESS_METRICS
 
-    for table, columns in (("activities", ACTIVITY_COLUMNS), ("daily_wellness", WELLNESS_COLUMNS)):
+    for table, columns in (("activities", ACTIVITY_METRICS), ("daily_wellness", WELLNESS_METRICS)):
         for row in snapshot[table]:
             for name in columns:
                 if name in row:

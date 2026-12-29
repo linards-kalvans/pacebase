@@ -13,7 +13,8 @@ import subprocess
 import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -33,7 +34,12 @@ from pacebase.application.session_load_service import SessionLoadService
 from pacebase.application.sync_service import SyncService
 from pacebase.application.workout_matching_service import WorkoutMatchingService
 from pacebase.config import Settings, load_settings
-from pacebase.domain.errors import ConfigurationError, SourceAuthenticationError
+from pacebase.domain.errors import (
+    ConfigurationError,
+    SourceAuthenticationError,
+    SourcePayloadError,
+    SourceTransportError,
+)
 from pacebase.ports.source import SourceAdapter
 
 
@@ -52,6 +58,7 @@ class Runtime:
     coaching_context_service: CoachingContextService | None = None
     session_load_service: SessionLoadService | None = None
     performance_service: PerformanceService | None = None
+    garmin_client: Any = None
     mcp_server: Any = None
     _db_cm: Any = None
 
@@ -63,14 +70,16 @@ class Runtime:
 async def build_runtime(settings: Settings | None = None) -> Runtime:
     """Build a fully-wired runtime asynchronously."""
     cfg = settings or load_settings()
+    garmin_client = None
     source: SourceAdapter
     if cfg.source == "garmin":
         from pacebase.adapters.garmin.client import GarminClient
         from pacebase.adapters.garmin.source import GarminAdapter
 
-        source = GarminAdapter(
-            client=GarminClient(api_key=cfg.garmin_api_key), timezone=cfg.timezone
+        garmin_client = GarminClient(
+            api_key=cfg.garmin_api_key, cache_dir=Path.home() / ".cache" / "pacebase-garmin"
         )
+        source = GarminAdapter(client=garmin_client, timezone=cfg.timezone)
     else:
         client = IntervalsClient(api_key=cfg.intervals_api_key, base_url=cfg.intervals_api_base_url)
         source = IntervalsAdapter(client=client)
@@ -119,6 +128,7 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
 
     return Runtime(
         settings=cfg,
+        garmin_client=garmin_client,
         repository=repository,
         sync_service=sync_service,
         query_service=query_service,
@@ -214,6 +224,12 @@ def main(
     )
     reimport_parser.add_argument("--start", required=True, type=date.fromisoformat)
     reimport_parser.add_argument("--end", required=True, type=date.fromisoformat)
+    details = sub.add_parser(
+        "garmin-details", help="Fetch missing Garmin details for an inclusive date range"
+    )
+    details.add_argument("--start", required=True, type=date.fromisoformat)
+    details.add_argument("--end", required=True, type=date.fromisoformat)
+    details.add_argument("--refresh", action="store_true")
     sub.add_parser("serve", help="Serve the MCP stdio interface")
     sub.add_parser(
         "install-systemd",
@@ -230,6 +246,21 @@ def main(
         return 2
 
     try:
+        if args.command == "garmin-details":
+            if args.start > args.end:
+                raise ConfigurationError("Invalid date range")
+
+            async def fetch() -> int:
+                settings = load_settings()
+                if settings.source != "garmin":
+                    raise ConfigurationError("Garmin source required")
+                runtime = await build_runtime(settings)
+                try:
+                    return await _details(runtime, args.start, args.end, refresh=args.refresh)
+                finally:
+                    await runtime.aclose()
+
+            return _run_coro(fetch)
         if args.command == "sync":
             return _run_sync(runtime_factory)
         if args.command == "reimport":
@@ -253,6 +284,31 @@ def main(
     return 2
 
 
+async def _details(runtime: Runtime, start: date, end: date, *, refresh: bool) -> int:
+    from pacebase.adapters.garmin.details import fetch_activity, fetch_day, project_detail
+    from pacebase.application.detail_sync import sync_details
+
+    try:
+        count = await sync_details(
+            runtime.repository,
+            start=start,
+            end=end,
+            tz=runtime.settings.timezone,
+            activity=partial(fetch_activity, runtime.garmin_client),
+            daily=partial(fetch_day, runtime.garmin_client),
+            project=project_detail,
+            refresh=refresh,
+        )
+    except (SourceAuthenticationError, SourceTransportError, SourcePayloadError) as error:
+        print(
+            f"Garmin details incomplete ({type(error).__name__}). Retry the range with garmin-details.",
+            file=sys.stderr,
+        )
+        return 2
+    print(f"Garmin detail responses saved: {count}", file=sys.stderr)
+    return 0
+
+
 def _run_sync(runtime_factory: RuntimeFactory | None) -> int:
     logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 
@@ -269,12 +325,24 @@ def _run_sync(runtime_factory: RuntimeFactory | None) -> int:
         _ = repo
         try:
             outcome = await sync_service.sync()
+            detail_status = 0
+            if (
+                runtime_factory is None
+                and outcome.exit_code == 0
+                and runtime.garmin_client is not None
+            ):
+                end = datetime.now(runtime.settings.timezone).date()
+                start = end - timedelta(days=1)
+                detail_status = await _details(runtime, start, end, refresh=True)
         finally:
             if runtime_factory is None:
                 await runtime.aclose()
-        sys.stdout.write(json.dumps(_serialise_outcome(outcome)) + "\n")
+        report = _serialise_outcome(outcome)
+        if detail_status:
+            report.update(exit_code=detail_status, detail_sync="incomplete")
+        sys.stdout.write(json.dumps(report) + "\n")
         sys.stdout.flush()
-        return outcome.exit_code
+        return outcome.exit_code or detail_status
 
     return _run_coro(go)
 
@@ -302,6 +370,13 @@ def _run_reimport(
             _repo, sync_service, _query = await _resolve_async(runtime_factory)
         try:
             outcome = await sync_service.reimport(start=start, end=end)
+            detail_status = 0
+            if (
+                runtime_factory is None
+                and outcome.exit_code == 0
+                and runtime.garmin_client is not None
+            ):
+                detail_status = await _details(runtime, start, end, refresh=True)
         except ConfigurationError as exc:
             sys.stderr.write(f"pacebase reimport: {exc}\n")
             sys.stderr.flush()
@@ -309,9 +384,12 @@ def _run_reimport(
         finally:
             if runtime_factory is None:
                 await runtime.aclose()
-        sys.stdout.write(json.dumps(_serialise_outcome(outcome)) + "\n")
+        report = _serialise_outcome(outcome)
+        if detail_status:
+            report.update(exit_code=detail_status, detail_sync="incomplete")
+        sys.stdout.write(json.dumps(report) + "\n")
         sys.stdout.flush()
-        return outcome.exit_code
+        return outcome.exit_code or detail_status
 
     return _run_coro(go)
 

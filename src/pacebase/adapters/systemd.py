@@ -78,7 +78,7 @@ def render_units(*, project_root: Path, uv_path: Path) -> RenderedUnits:
         "\n"
         "[Timer]\n"
         "OnBootSec=5min\n"
-        "OnCalendar=*:0/30\n"
+        "OnCalendar=*:07,37\n"
         "AccuracySec=1m\n"
         "Persistent=true\n"
         "\n"

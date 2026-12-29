@@ -98,7 +98,7 @@ class DailyWellness:
     source_updated_at: datetime | None = None
     resting_hr: int | None = None
     hrv: int | None = None
-    hrv_type: str | None = None  # ``"sdnn"``/``"rmssd"`` when known; None unknown
+    hrv_type: str | None = None  # Statistic or provider-specific series identifier
     sleep_duration: float | None = None  # hours
     sleep_score: float | None = None
     stress: float | None = None

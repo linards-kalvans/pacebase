@@ -20,7 +20,7 @@ def test_activity_mapping_keeps_missing_training_load_and_normalizes_type() -> N
     assert activity.training_load is None
 
 
-def test_wellness_keeps_zero_and_unknown_hrv_type() -> None:
+def test_wellness_keeps_zero_and_overnight_hrv_type() -> None:
     wellness = map_wellness(
         {
             "id": "2026-01-02",
@@ -33,4 +33,5 @@ def test_wellness_keeps_zero_and_unknown_hrv_type() -> None:
     assert wellness.sleep_duration == 8
     assert wellness.stress == 0
     assert wellness.hrv == 44
-    assert wellness.hrv_type is None
+    assert wellness.hrv_type == "garmin_overnight_average"
+    assert map_wellness({"id": "2026-01-02", "hrv": {"weeklyAvg": 44}}).hrv_type is None

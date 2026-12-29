@@ -16,7 +16,7 @@ async def test_v15_migration_adds_null_fields_and_is_idempotent(migrated_db):
         assert all(found[name][2] == kind and found[name][3] == 0 for name, kind in columns.items())
     await run_migrations(db)
     cursor = await db.execute("PRAGMA user_version")
-    assert (await cursor.fetchone())[0] == 15
+    assert (await cursor.fetchone())[0] == 16
 
 
 async def test_v15_rollback_on_ddl_error(migrated_db, monkeypatch):
@@ -42,7 +42,7 @@ def test_summary_projection_covers_every_new_column():
         (WELLNESS_COLUMNS, wellness_metrics),
     ):
         values = mapper({})
-        assert set(values) == set(columns)
+        assert set(columns) <= set(values)
         assert all(value is None for value in values.values())
 
 

@@ -5,6 +5,7 @@ from pacebase.adapters.garmin.metrics import (
     activity_metrics,
     wellness_metrics,
 )
+from pacebase.domain.archived_metrics import ARCHIVED_ACTIVITY, ARCHIVED_WELLNESS
 
 
 def test_activity_metrics_preserve_zero_and_reject_invalid_values():
@@ -14,7 +15,7 @@ def test_activity_metrics_preserve_zero_and_reject_invalid_values():
     assert result["garmin_training_load"] == 0
     assert result["avg_power_watts"] is None
     assert result["max_power_watts"] is None
-    assert set(result) == set(ACTIVITY_FIELDS) | {"training_effect_label"}
+    assert set(result) == set(ACTIVITY_FIELDS) | set(ARCHIVED_ACTIVITY) | {"training_effect_label"}
 
 
 def test_wellness_metrics_map_nested_data_and_missing_values():
@@ -45,7 +46,7 @@ def test_wellness_metrics_map_nested_data_and_missing_values():
     assert result["hrv_overnight_5min_high"] == 67
     assert result["hrv_baseline_balanced_low"] == 35
     assert result["sleep_rem_seconds"] is None
-    assert set(result) == set(WELLNESS_FIELDS) | set(TEXT_FIELDS)
+    assert set(result) == set(WELLNESS_FIELDS) | set(TEXT_FIELDS) | set(ARCHIVED_WELLNESS)
 
 
 def test_running_dynamics_and_training_label():

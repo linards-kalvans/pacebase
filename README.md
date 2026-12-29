@@ -81,8 +81,15 @@ that risk is unacceptable.
 
 Generate a [Personal API key](https://developer.garmin.com/gc-developer-program/personal/personal-api/)
 for your own non-commercial use. Store it as `GARMIN_PERSONAL_API_KEY` in the
-environment or a private `.env` file. Pacebase exchanges it for an in-memory
-bearer token. Replace the key before it expires. See the [Garmin FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq).
+environment or a private `.env` file. Replace the key before it expires. See the [Garmin FAQ](https://developer.garmin.com/gc-developer-program/personal/personal-faq).
+
+Pacebase reuses the bearer token for up to 23 hours across runs. It stores the
+token in plaintext in an owner-only file (0600) under `~/.cache/pacebase-garmin/`
+(0700), scoped by a fingerprint of the API key. Keep this directory private.
+A 401 on a data request triggers one fresh token exchange and one retry.
+For HTTP 429 or server errors, Pacebase saves Garmin's `Retry-After` deadline
+in the same directory. Delays over 60 seconds end the current request.
+Runs during the cooldown report a transport failure without contacting Garmin.
 
 To test the last 30 athlete-local dates without changing the existing timer,
 run these commands from the same directory as your usual sync. The blank
@@ -107,8 +114,13 @@ Set it back to `intervals` to return to the existing Intervals data.
 Garmin sync uses [Personal API](https://developer.garmin.com/gc-developer-program/personal/swagger-docs/)
 activity search and up to 30 days per wellness batch. It joins daily summaries,
 sleep, overnight HRV, weight and running VO₂ max by calendar date. Garmin's
-`restingValue` may fall back to the absolute minimum HR. Overnight HRV
-stays untyped. Garmin training load is stored separately from Intervals load.
+`restingValue` may fall back to the absolute minimum HR. Garmin overnight HRV uses the series
+identifier `garmin_overnight_average`. Daily wellness and recovery status return
+`hrv_type`. Recovery quality and coaching context expose `hrv.metric_type`
+inside recovery quality, with a baseline restricted to matching observations
+from earlier dates in the 28-day window. Garmin does not specify RMSSD or SDNN
+for this field. See [API coverage and gaps](docs/garmin-api-coverage.md).
+Garmin training load is stored separately from Intervals load.
 Readiness and perceived effort stay missing.
 Run pace is seconds per kilometre derived from recorded speed. Unsupported
 or corrupt activity files produce a partial result and preserve prior samples.
@@ -119,13 +131,13 @@ downloads can increase disk usage. Monitor it before enabling frequent syncs.
 
 ## Garmin measurements
 
-MCP schema `3.0` exposes the 48 measurements stored in SQLite schema v15.
+MCP schema `3.0` exposes 98 extended fields from SQLite schemas v15 and v16.
 Restart the stdio process to pick up the new response fields. The same
 contract applies to every source. Missing measurements return `null` and
 reported zeroes are preserved.
 
-- `get_recent_activities` and `get_activity` include all 15 activity fields
-  directly on each activity. `get_daily_wellness` includes all 33 daily fields.
+- `get_recent_activities` and `get_activity` include all 29 extended activity fields
+  directly on each activity. `get_daily_wellness` includes all 69 extended daily fields.
   Sleep stages use seconds and total sleep duration uses hours.
 - Training history, summaries, readiness, session load and reports use
   `garmin_training_load` and its sample counts. The old `training_load`
@@ -135,7 +147,7 @@ reported zeroes are preserved.
   with sample counts under `volume.days_7` and `volume.days_28`. Moderate
   and vigorous minutes include totals, observed days and averages per observed day.
 - `get_recovery_status` and the recovery section of `get_training_readiness`
-  expose `garmin_metrics` for all 32 numeric daily fields. Each entry gives the
+  expose `garmin_metrics` for all 56 numeric daily fields. Each entry gives the
   latest observation, mean of earlier observations in the 28-day window,
   deviation, sample count and missing days. The sleep quality label remains
   available on daily records. `get_data_quality` counts missing fields by dataset.
@@ -145,6 +157,9 @@ reported zeroes are preserved.
 
 | Table | Measurements |
 | --- | --- |
+| `activities` | Moving and elapsed seconds, descent, calories, steps, stride length in cm, laps, activity VO₂ max, top speed and seconds in HR zones 1–5 |
+| `daily_wellness` | Garmin HRV status and feedback, sleep start/end in UTC, nap seconds, sleep component scores and qualifiers |
+| `daily_wellness` | Active/resting calories, daily HR extremes, floors, hydration in ml, stress durations in ms, weight range, change, count and individual `weight_entries` |
 | `activities` | `garmin_training_load`, aerobic and anaerobic training effect, training effect label, Body Battery change |
 | `activities` | Average and maximum running cadence (steps/min), average, maximum and normalized power (watts), average ground contact time (ms) and vertical oscillation (mm) |
 | `activities` | Average, minimum and maximum respiration (breaths/min) |
@@ -174,6 +189,40 @@ activity. It applies pending schema migrations and updates the measurement
 columns in a single data transaction. It leaves raw history, local plans,
 stream samples and sync watermarks intact. If a sync appends raw records
 during processing, the update stops and can be retried.
+
+Add `--summaries-only` to skip FIT decoding and retain previously imported
+running dynamics when summaries omit them. Historical Garmin weights above
+1,000 are interpreted as grams and converted to kilograms. Weight deltas
+use the corresponding measurement's scale. An archived day with exactly one
+weigh-in can use the latest entry when the full list is absent.
+
+### Garmin details
+
+After a successful core sync the CLI refreshes today and yesterday in the
+athlete timezone. A successful reimport refreshes its requested dates.
+Each activity and each day's three charts commit independently. Detail errors
+return exit code 2 and preserve the completed core sync. To resume an older
+range without repeating completed requests, run the following command.
+Add `--refresh` to request fresh data, including dates with empty charts.
+
+```bash
+uv run pacebase garmin-details --start 2026-11-24 --end 2026-12-21
+```
+
+- `get_activity` returns `activity.garmin_detail` with selected measurements
+  and Garmin split summaries. An unfetched detail is null.
+- `get_daily_wellness(start, end, include_intraday=true)` accepts up to seven
+  inclusive days when requesting charts. The top-level `intraday` mapping
+  contains fetched dates only. Empty series have zero samples and null statistics.
+  HR and Body Battery pairs use epoch milliseconds. Garmin HRV timestamps
+  identify local or GMT time by field name.
+- Statistics are sample counts, extrema and unweighted means. Garmin returns
+  Body Battery extrema from 144 intervals per day. Their mean describes these
+  samples and is not a time-weighted average. HRV chart readings are separate
+  from Garmin's nightly average.
+- `get_training_summary` includes reported activity means, totals for additive
+  fields such as HR zone seconds, and daily totals and observed-day averages
+  for calories, hydration, stress duration, floors and naps.
 
 ## Sync
 
@@ -215,7 +264,7 @@ operational logs go to stderr.
 Cron (run every 30 minutes):
 
 ```cron
-*/30 * * * * cd /srv/pacebase && uv run pacebase sync >> /var/log/pacebase-sync.json 2>> /var/log/pacebase-sync.log
+7,37 * * * * cd /srv/pacebase && uv run pacebase sync >> /var/log/pacebase-sync.json 2>> /var/log/pacebase-sync.log
 ```
 
 systemd timer — see your distribution's `systemd.timer(5)` documentation.
@@ -407,11 +456,11 @@ uv run pacebase install-systemd
 This writes two unit files (`pacebase-sync.service` and
 `pacebase-sync.timer`) to `~/.config/systemd/user/`, reloads the user
 manager, and enables the timer with `--now`. The timer activates the
-service every 30 minutes (`OnUnitActiveSec=30m`) with batch jitter
-of up to one minute (`AccuracySec=1m`). No `Persistent=` directive
-is set, so missed intervals (machine off, user session inactive)
-do not catch up — stale data is preferred over duplicate ingestion
-from backlog.
+service at minutes 07 and 37 of each hour (`AccuracySec=1m`), plus five
+minutes after boot. The existing `Persistent=true` setting allows a catch-up
+activation after downtime. To update an existing installation without replacing
+a customized service, change the timer's calendar line to `OnCalendar=*:07,37`,
+then run `systemctl --user daemon-reload` and `systemctl --user restart pacebase-sync.timer`.
 
 The installer resolves four absolute paths at install time:
 
@@ -516,7 +565,7 @@ code (0 clean, 1 provider failure, 2 partial or invalid range). A new source-onl
 bootstrap cannot reconstruct local goals, GPX, plans, profile or feelings.
 Logical coaching-only export/import is not implemented.
 
-Runtime startup automatically migrates SQLite through schema v15. Schema v11
+Runtime startup automatically migrates SQLite through schema v16. Schema v11
 repairs the dataset attempt failure column: a v10 database that carries
 `dataset_sync_attempts.error_summary` is renamed to `error_reason` with its
 stored values intact, a normal v10 database with `error_reason` is left
@@ -526,7 +575,7 @@ SQLite's ASCII-only case folding. Later migrations stay additive: v12 adds the
 explicit race-result table, v13 adds separable official goal measurements, and
 v14 adds nullable race-result correction/retraction provenance plus the
 reported-result retry ledger. Schema v15 adds 15 nullable activity columns and
-33 nullable daily wellness columns for [Garmin measurements](#garmin-measurements).
+33 nullable daily wellness columns. Schema v16 adds 14 activity columns, 36 wellness columns and a detail table for [Garmin measurements](#garmin-measurements).
 Take a validated snapshot before
 upgrading; rollback means stopping writers and restoring a verified pre-upgrade
 backup with the previous application version, not running a downgrade

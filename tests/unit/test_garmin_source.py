@@ -44,6 +44,7 @@ async def test_wellness_batch_boundaries_and_original_responses():
     client.get_json.side_effect = first + second
     pages = [page async for page in source.wellness_pages(WINDOW)]
     assert len(pages) == 2 and not pages[0].items
+    assert "includeAll=true" in pages[0].raw_payloads[3].request_path
     assert [json.loads(p.payload_json) for p in pages[0].raw_payloads] == first
     assert "endDate=2026-01-30" in pages[0].raw_payloads[0].request_path
     assert "startDate=2026-01-31" in pages[1].raw_payloads[0].request_path

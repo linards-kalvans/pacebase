@@ -24,6 +24,7 @@ from pacebase.analytics.history import (
     calculate_rolling_summaries,
     calculate_training_history,
 )
+from pacebase.analytics.intraday import intraday_statistics
 from pacebase.analytics.recovery import WINDOW_DAYS, RecoveryResult, calculate_recovery
 from pacebase.analytics.recovery_quality import (
     RecoveryQualityResult,
@@ -72,6 +73,8 @@ class _Reader(Protocol):
 
     async def get_activity_by_source(self, source: str, external_id: str) -> Activity | None: ...
 
+    async def read_details(self, kind: str, start: str, end: str) -> dict[str, dict[str, Any]]: ...
+
     async def get_streams(self, activity_id: int) -> list[ActivityStream]: ...
 
     async def list_wellness_range(self, start: date, end: date) -> Sequence[DailyWellness]: ...
@@ -118,6 +121,7 @@ class ActivityResult:
 
     schema_version: str = "3.0"
     activity: Activity | None = None
+    garmin_detail: dict[str, Any] | None = None
     streams: list[ActivityStream] = field(default_factory=list)
 
 
@@ -310,7 +314,23 @@ class QueryService:
         streams: list[ActivityStream] = []
         if include_streams:
             streams = await self._repository.get_streams(activity_id)
-        return ActivityResult(activity=activity, streams=list(streams))
+        detail = None
+        if self._source == "garmin" and activity.source == "garmin":
+            key = activity.external_id
+            detail = (await self._repository.read_details("activity_detail", key, key)).get(key)
+        return ActivityResult(activity=activity, streams=list(streams), garmin_detail=detail)
+
+    async def intraday(self, *, start: date, end: date) -> dict[str, Any]:
+        if not 0 <= (end - start).days < 7:
+            raise ValueError("Intraday requests must cover one to seven days")
+        if self._source != "garmin":
+            return {}
+        rows = await self._repository.read_details(
+            "wellness_detail", start.isoformat(), end.isoformat()
+        )
+        return {
+            day: {**data, "statistics": intraday_statistics(data)} for day, data in rows.items()
+        }
 
     async def daily_wellness(self, *, start: date, end: date) -> WellnessRangeResult:
         if start > end:
@@ -493,6 +513,7 @@ class QueryService:
                 "date": w.date,
                 "resting_hr": w.resting_hr,
                 "hrv": w.hrv,
+                "hrv_type": w.hrv_type,
                 "sleep_duration": w.sleep_duration,
                 "metrics": w.metrics,
             }

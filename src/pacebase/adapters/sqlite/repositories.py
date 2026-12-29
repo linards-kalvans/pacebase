@@ -941,6 +941,47 @@ class SQLiteRepository:
             yield
 
     @_transactional_write
+    async def store_details(self, records: Sequence[tuple[RawPayload, dict[str, Any]]]) -> None:
+        """Archive each response and publish its sanitized projection atomically."""
+        for raw, projection in records:
+            stamp = _iso(raw.fetch_time)
+            await self._db.execute(
+                "INSERT INTO raw_payloads (source,entity_type,entity_external_id,fetch_time,payload_json,request_path) VALUES (?,?,?,?,?,?)",
+                (
+                    raw.source,
+                    raw.entity_type,
+                    raw.entity_external_id,
+                    stamp,
+                    raw.payload_json,
+                    raw.request_path,
+                ),
+            )
+            await self._db.execute(
+                "INSERT INTO garmin_details (kind,external_id,request_path,payload_json,fetched_at) VALUES (?,?,?,?,?) "
+                "ON CONFLICT(kind,external_id,request_path) DO UPDATE SET "
+                "payload_json=excluded.payload_json,fetched_at=excluded.fetched_at "
+                "WHERE excluded.fetched_at>=garmin_details.fetched_at",
+                (
+                    raw.entity_type,
+                    raw.entity_external_id,
+                    raw.request_path,
+                    json.dumps(projection, allow_nan=False),
+                    stamp,
+                ),
+            )
+
+    @_serialized_read
+    async def read_details(self, kind: str, start: str, end: str) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
+        async with self._db.execute(
+            "SELECT external_id,payload_json FROM garmin_details WHERE kind=? AND external_id BETWEEN ? AND ? ORDER BY fetched_at",
+            (kind, start, end),
+        ) as rows:
+            async for identity, payload in rows:
+                result.setdefault(identity, {}).update(json.loads(payload))
+        return result
+
+    @_transactional_write
     async def start_sync_run(self) -> SyncRun:
         now = datetime.now().astimezone()
         cursor = await self._db.execute(

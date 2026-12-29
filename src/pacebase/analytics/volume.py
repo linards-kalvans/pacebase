@@ -236,7 +236,24 @@ def calculate_garmin_summary(
     result = {}
     for days in (7, 28):
         window: dict[str, dict[str, float | int | None]] = {}
-        for key in ("aerobic_training_effect", "anaerobic_training_effect"):
+        for key in (
+            "aerobic_training_effect",
+            "anaerobic_training_effect",
+            "activity_calories",
+            "activity_steps",
+            "moving_duration_s",
+            "elapsed_duration_s",
+            "elevation_loss_m",
+            "avg_stride_length_cm",
+            "activity_vo2max",
+            "max_speed_mps",
+            "lap_count",
+            "hr_zone_1_seconds",
+            "hr_zone_2_seconds",
+            "hr_zone_3_seconds",
+            "hr_zone_4_seconds",
+            "hr_zone_5_seconds",
+        ):
             values = []
             for activity in activities:
                 start = activity.start_time
@@ -251,7 +268,30 @@ def calculate_garmin_summary(
                 "mean": sum(values) / len(values) if values else None,
                 "sample_count": len(values),
             }
-        for key in ("daily_moderate_intensity_minutes", "daily_vigorous_intensity_minutes"):
+            if key in {
+                "activity_calories",
+                "activity_steps",
+                "moving_duration_s",
+                "elapsed_duration_s",
+                "elevation_loss_m",
+                "lap_count",
+            } or key.startswith("hr_zone_"):
+                window[key]["total"] = sum(values) if values else None
+        for key in (
+            "daily_moderate_intensity_minutes",
+            "daily_vigorous_intensity_minutes",
+            "daily_active_calories",
+            "daily_resting_calories",
+            "daily_floors_ascended",
+            "daily_floors_descended",
+            "hydration_consumed_ml",
+            "hydration_goal_ml",
+            "stress_rest_ms",
+            "stress_low_ms",
+            "stress_medium_ms",
+            "stress_high_ms",
+            "nap_seconds",
+        ):
             values = []
             for day in wellness:
                 observed = day.date

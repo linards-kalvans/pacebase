@@ -36,6 +36,7 @@ async def test_provider_isolation(tmp_path):
 
 
 async def test_real_runtime_sync_and_revisions(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     import io
     import zipfile
     from pathlib import Path
@@ -119,7 +120,9 @@ async def test_real_runtime_sync_and_revisions(tmp_path, monkeypatch):
                 ],
             )
         if path.startswith("/hrv-service/hrv/daily/"):
-            return httpx.Response(204)
+            return httpx.Response(
+                200, json={"hrvSummaries": [{"calendarDate": key, "lastNightAvg": 40}]}
+            )
         if path.startswith("/weight-service/weight/range/"):
             return httpx.Response(
                 200,
@@ -178,7 +181,8 @@ async def test_real_runtime_sync_and_revisions(tmp_path, monkeypatch):
             day.sleep_score,
             day.weight,
             day.vo2max,
-        ) == (50, 0, None, 8, 75, 72.5, 52.3)
+        ) == (50, 0, 40, 8, 75, 72.5, 52.3)
+        assert day.hrv_type == "garmin_overnight_average"
         quality = await runtime.query_service.data_quality(as_of=today)
         assert quality.observations["wellness"].source == "garmin"
         expected = ((0, None, None, 85), (6000, 0, None))
@@ -186,11 +190,12 @@ async def test_real_runtime_sync_and_revisions(tmp_path, monkeypatch):
         from pacebase.backfill import backfill_metrics
 
         await repo._db.execute("UPDATE activities SET garmin_training_load=NULL")
-        await repo._db.execute("UPDATE daily_wellness SET daily_steps=NULL")
+        await repo._db.execute("UPDATE daily_wellness SET daily_steps=NULL, hrv_type=NULL")
         await repo._db.commit()
         for _ in range(2):
             assert await backfill_metrics(repo._db) == (2, 1)
             assert await measurements() == expected
+            assert (await repo.get_wellness(today)).hrv_type == "garmin_overnight_average"
         assert await repo.raw_payload_count("activity_file", "15") == 2
         await repo._db.execute(
             "UPDATE activities SET avg_ground_contact_time_ms=240 WHERE external_id='15'"

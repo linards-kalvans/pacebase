@@ -19,6 +19,7 @@ Tool errors translate domain validation and not-found into a clear
 from __future__ import annotations
 
 import dataclasses
+import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import Any, Protocol, cast
@@ -828,6 +829,7 @@ def _serialize_recovery(rec: RecoveryResult) -> dict[str, object]:
         "garmin_metrics": rec.garmin_metrics,
         "insufficient_data": rec.insufficient_data,
         "sample_count": rec.sample_count,
+        "hrv_type": rec.hrv_type,
         "hrv_latest": rec.hrv_latest,
         "hrv_baseline_mean": rec.hrv_baseline_mean,
         "hrv_deviation": rec.hrv_deviation,
@@ -1804,7 +1806,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
 
     @mcp.tool
     async def get_activity(activity_id: int, include_streams: bool = False) -> dict[str, object]:
-        """Return one activity by internal id with Garmin measurements and optional streams.
+        """Return one activity with Garmin measurements, detail summary, split summaries and optional streams.
 
         The activity payload carries both the raw ``activity_type``
         and the derived ``category``. Set ``include_streams=True`` to
@@ -1840,6 +1842,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
                 "average_pace": activity.average_pace,
                 "average_speed": activity.average_speed,
                 **{key: activity.metrics.get(key) for key in ACTIVITY_METRICS},
+                "garmin_detail": result.garmin_detail,
             },
             "streams": [
                 {
@@ -1852,11 +1855,23 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
         }
 
     @mcp.tool
-    async def get_daily_wellness(start: str, end: str) -> dict[str, object]:
-        """Return daily wellness including Body Battery, steps, sleep stages (seconds), HRV, respiration and SpO2 for the inclusive date range. Missing measurements are null."""
+    async def get_daily_wellness(
+        start: str, end: str, include_intraday: bool = False
+    ) -> dict[str, object]:
+        """Return daily wellness including Body Battery, steps, sleep stages (seconds), HRV, respiration and SpO2 for the inclusive date range. Missing measurements are null.
+
+        Set include_intraday for up to seven days of Garmin HRV readings, heart rate
+        and Body Battery samples plus unweighted statistics. Missing dates have no
+        detail record. Heart rate and Body Battery pairs use epoch milliseconds.
+        """
         start_date = _parse_iso_date_param(start, "start")
         end_date = _parse_iso_date_param(end, "end")
         try:
+            intraday = (
+                await query_service.intraday(start=start_date, end=end_date)
+                if include_intraday
+                else None
+            )
             result = await query_service.daily_wellness(start=start_date, end=end_date)
         except ValueError as exc:
             raise _server_error(str(exc)) from exc
@@ -1864,6 +1879,7 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
             "schema_version": result.schema_version,
             "start": result.start.isoformat() if result.start else None,
             "end": result.end.isoformat() if result.end else None,
+            **({"intraday": intraday} if include_intraday else {}),
             "wellness": [
                 {
                     "date": w.date.isoformat() if w.date else None,
@@ -1872,10 +1888,18 @@ def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
                     ),
                     "resting_hr": w.resting_hr,
                     "hrv": w.hrv,
+                    "hrv_type": w.hrv_type if w.hrv is not None else None,
                     "sleep_duration": w.sleep_duration,
                     "sleep_score": w.sleep_score,
                     "stress": w.stress,
-                    **{key: w.metrics.get(key) for key in WELLNESS_METRICS},
+                    **{
+                        key: w.metrics.get(key)
+                        for key in WELLNESS_METRICS
+                        if key != "weight_entries_json"
+                    },
+                    "weight_entries": json.loads(entries)
+                    if isinstance(entries := w.metrics.get("weight_entries_json"), str)
+                    else None,
                     "weight": w.weight,
                     "vo2max": w.vo2max,
                 }

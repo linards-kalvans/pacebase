@@ -4,7 +4,7 @@ from collections.abc import AsyncIterator, Mapping
 
 import aiosqlite
 
-from pacebase.adapters.sqlite.schema_v15 import ACTIVITY_COLUMNS, WELLNESS_COLUMNS
+from pacebase.domain.measurements import ACTIVITY_METRICS, WELLNESS_METRICS
 from pacebase.domain.types import MetricValues
 
 
@@ -18,7 +18,7 @@ async def write_metrics(
     # Missing keys (a failed file decode) keep the old value. Explicit NULL clears it.
     batches: dict[tuple[str, ...], list[tuple[object, ...]]] = {}
     for identity, values in activities.items():
-        columns = tuple(key for key in ACTIVITY_COLUMNS if key in values)
+        columns = tuple(key for key in ACTIVITY_METRICS if key in values)
         if columns:
             batches.setdefault(columns, []).append((*(values[key] for key in columns), *identity))
     for columns, rows in batches.items():
@@ -27,10 +27,13 @@ async def write_metrics(
             f"UPDATE activities SET {assignments} WHERE source=? AND external_id=?", rows
         )
     if wellness:
-        assignments = ", ".join(f"{key}=?" for key in WELLNESS_COLUMNS)
+        assignments = ", ".join(f"{key}=?" for key in WELLNESS_METRICS)
         await db.executemany(
             f"UPDATE daily_wellness SET {assignments} WHERE date=?",
-            [(*(values[key] for key in WELLNESS_COLUMNS), day) for day, values in wellness.items()],
+            [
+                (*(values.get(key) for key in WELLNESS_METRICS), day)
+                for day, values in wellness.items()
+            ],
         )
 
 

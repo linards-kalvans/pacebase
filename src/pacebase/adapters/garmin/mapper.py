@@ -19,6 +19,14 @@ def _optional_number(value: Any) -> int | float | None:
     return value
 
 
+def garmin_weight_kg(value: Any) -> float | None:
+    """Normalize documented kg or Garmin historical gram measurements."""
+    number = _optional_number(value)
+    if number is None:
+        return None
+    return float(number) / 1000 if abs(number) > 1000 else float(number)
+
+
 def _optional_int(value: Any) -> int | None:
     number = _optional_number(value)
     return int(number) if number is not None else None
@@ -98,15 +106,17 @@ def map_wellness(
     weight = payload.get("weight") or {}
     latest_weight = weight.get("latestWeight") or {}
     vo2 = payload.get("vo2") or {}
+    # Garmin HrvSummaryDTO identifies the overnight series but does not specify RMSSD or SDNN.
+    overnight = _optional_int(hrv.get("lastNightAvg"))
     return DailyWellness(
         date=day,
         resting_hr=_optional_int(heart.get("restingValue")),
-        hrv=_optional_int(hrv.get("lastNightAvg")),
-        hrv_type=None,
+        hrv=overnight,
+        hrv_type="garmin_overnight_average" if overnight is not None else None,
         sleep_duration=float(sleep_seconds) / 3600 if sleep_seconds is not None else None,
         sleep_score=_optional_number(overall.get("value")),
         stress=_optional_number(stress.get("avgLevel")),
-        weight=_optional_number(latest_weight.get("weight")),
+        weight=garmin_weight_kg(latest_weight.get("weight")),
         vo2max=_optional_number(
             vo2.get("vo2MaxPreciseValue")
             if vo2.get("vo2MaxPreciseValue") is not None

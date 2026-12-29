@@ -37,7 +37,7 @@ async def open_database(path: Path) -> AsyncIterator[aiosqlite.Connection]:
         await db.close()
 
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
 
@@ -161,6 +161,7 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
     from pacebase.adapters.sqlite.schema_v13 import apply_v13_schema
     from pacebase.adapters.sqlite.schema_v14 import apply_v14_schema
     from pacebase.adapters.sqlite.schema_v15 import apply_v15_schema
+    from pacebase.adapters.sqlite.schema_v16 import apply_v16_schema
 
     migrations: tuple[tuple[int, Migration], ...] = (
         (1, apply_initial_schema),
@@ -178,6 +179,7 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
         (13, apply_v13_schema),
         (14, apply_v14_schema),
         (15, apply_v15_schema),
+        (16, apply_v16_schema),
     )
     if migrations[-1][0] != SCHEMA_VERSION:
         raise RuntimeError(

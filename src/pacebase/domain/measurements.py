@@ -1,6 +1,9 @@
 """Public Garmin measurement names for fitness reads."""
 
+from pacebase.domain.archived_metrics import ARCHIVED_ACTIVITY, ARCHIVED_WELLNESS
+
 ACTIVITY_METRICS = (
+    *ARCHIVED_ACTIVITY,
     "garmin_training_load",
     "aerobic_training_effect",
     "anaerobic_training_effect",
@@ -18,6 +21,7 @@ ACTIVITY_METRICS = (
     "training_effect_label",
 )
 WELLNESS_METRICS = (
+    *ARCHIVED_WELLNESS,
     "body_battery_min",
     "body_battery_max",
     "body_battery_charged",

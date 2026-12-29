@@ -147,6 +147,7 @@ def serialize_recovery(recovery: Any) -> dict[str, Any]:
         "method": recovery.method,
         "insufficient_data": recovery.insufficient_data,
         "sample_count": recovery.sample_count,
+        "hrv_type": recovery.hrv_type,
         "hrv_latest": recovery.hrv_latest,
         "hrv_baseline_mean": recovery.hrv_baseline_mean,
         "hrv_deviation": recovery.hrv_deviation,

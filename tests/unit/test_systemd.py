@@ -127,14 +127,14 @@ def test_rendered_service_uses_absolute_paths_only(tmp_path: Path) -> None:
 
 
 def test_rendered_timer_has_correct_fields(tmp_path: Path) -> None:
-    """Timer must contain OnBootSec, OnCalendar=*/30, AccuracySec=1m, WantedBy, Persistent."""
+    """Timer must contain OnBootSec, offset OnCalendar, AccuracySec=1m, WantedBy, Persistent."""
     render_units, _install, _RenderedUnits, _InstallResult = _import_systemd()
 
     uv = _make_uv_path(tmp_path)
     units = render_units(project_root=Path("/srv/pacebase"), uv_path=uv)
 
     assert "OnBootSec=5min" in units.timer
-    assert "OnCalendar=*:0/30" in units.timer
+    assert "OnCalendar=*:07,37" in units.timer
     assert "AccuracySec=1m" in units.timer
     assert "Persistent=true" in units.timer
     assert "[Install]" in units.timer

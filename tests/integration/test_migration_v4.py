@@ -122,10 +122,10 @@ async def test_v4_upgrades_populated_v3_and_seeds_empty_profile(db_path) -> None
         )
         assert await _rows(db, "SELECT * FROM subjective_feelings ORDER BY id") == before_feelings
         after_wellness = await _rows(db, "SELECT * FROM daily_wellness ORDER BY id")
-        from pacebase.adapters.sqlite.schema_v15 import WELLNESS_COLUMNS
+        from pacebase.domain.measurements import WELLNESS_METRICS
 
         for row in after_wellness:
-            for name in WELLNESS_COLUMNS:
+            for name in WELLNESS_METRICS:
                 assert row.pop(name) is None
         assert after_wellness == before_wellness
 
