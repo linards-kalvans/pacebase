@@ -34,20 +34,26 @@ async def fetch_activity(client: Any, external_id: str) -> list[RawPayload]:
 
 
 async def fetch_day(client: Any, day: date) -> list[RawPayload]:
+    return [
+        await fetch_daily_chart(client, day, kind) for kind in ("hrv", "heart_rate", "body_battery")
+    ]
+
+
+async def fetch_daily_chart(client: Any, day: date, kind: str) -> RawPayload:
+    """Fetch one chart independently so a later failure can resume at that chart."""
     key = day.isoformat()
-    results = []
-    for path, params, expected in (
-        (f"/hrv-service/hrv/{key}", {}, dict),
-        ("/wellness-service/wellness/dailyHeartRate", {"date": key}, dict),
-    ):
-        value = await client.get_json(path, params=params)
-        if value is not None and not isinstance(value, expected):
-            raise SourcePayloadError("Invalid Garmin daily detail")
-        results.append(
-            _raw("wellness_detail", key, path + ("?" + urlencode(params) if params else ""), value)
-        )
-    results.append(await fetch_body_battery(client, day))
-    return results
+    if kind == "body_battery":
+        return await fetch_body_battery(client, day)
+    if kind == "hrv":
+        path, params = f"/hrv-service/hrv/{key}", {}
+    elif kind == "heart_rate":
+        path, params = "/wellness-service/wellness/dailyHeartRate", {"date": key}
+    else:
+        raise ValueError("Unknown Garmin chart")
+    value = await client.get_json(path, params=params)
+    if value is not None and not isinstance(value, dict):
+        raise SourcePayloadError("Invalid Garmin daily detail")
+    return _raw("wellness_detail", key, path + ("?" + urlencode(params) if params else ""), value)
 
 
 async def fetch_body_battery(client: Any, day: date) -> RawPayload:

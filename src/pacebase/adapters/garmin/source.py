@@ -14,17 +14,21 @@ from zoneinfo import ZoneInfo
 from pacebase.adapters.garmin.mapper import activity_start, map_activity, map_wellness
 from pacebase.adapters.garmin.metrics import activity_metrics, wellness_metrics
 from pacebase.application.sync_window import SyncDateWindow
-from pacebase.domain.entities import RawPayload, RunStreams
+from pacebase.domain.entities import Activity, RawPayload, RunStreams
 from pacebase.domain.errors import SourcePayloadError
 from pacebase.domain.types import Page
 
 
 class GarminAdapter:
     name = "garmin"
-    map_activity = staticmethod(map_activity)
+
+    def map_activity(self, item: Mapping[str, Any], *, source: str = "garmin") -> Activity:
+        return map_activity(item, source=source, hierarchy=self.hierarchy)
+
     map_wellness = staticmethod(map_wellness)
 
     def __init__(self, *, client: Any, timezone: ZoneInfo) -> None:
+        self.hierarchy: dict[str, str] = {}
         self._client = client
         self._timezone = timezone
 
@@ -100,11 +104,6 @@ class GarminAdapter:
                     f"/weight-service/weight/range/{start_key}/{end_key}",
                     {"includeAll": "true"},
                 ),
-                (
-                    "vo2",
-                    f"/metrics-service/metrics/maxmet/daily/{start_key}/{end_key}",
-                    {"sport": "RUNNING"},
-                ),
             ):
                 response = await self._client.get_json(path, params=query)
                 responses[name] = response
@@ -118,6 +117,13 @@ class GarminAdapter:
                         request_path=path + ("?" + urlencode(query) if query else ""),
                     )
                 )
+            # Keep the existing wellness archive shape so offline backfill continues
+            # to reconstruct the same running projection.
+            from pacebase.adapters.garmin.vo2 import fetch_vo2
+
+            vo2_raw = await fetch_vo2(self._client, day, end)
+            responses["vo2"] = json.loads(vo2_raw.payload_json)
+            raw.append(replace(vo2_raw, entity_type="wellness"))
             items = wellness_items(responses, day, end)
             yield Page(
                 items=items,
@@ -133,6 +139,8 @@ class GarminAdapter:
             raise SourcePayloadError("Invalid Garmin activity ID")
         path = f"/download-service/files/activity/{external_id}"
         data = await self._client.get_bytes(path)
+        if not data:
+            return None
         raw = RawPayload(
             source="garmin",
             entity_type="activity_file",

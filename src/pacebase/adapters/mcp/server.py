@@ -1752,6 +1752,44 @@ class PacebaseServer:
 def _register_query_tools(mcp: FastMCP, query_service: QueryService) -> None:
     """Register the original eight MVP read tools plus additive read tools."""
 
+    if query_service.supports_run_execution:
+
+        @mcp.tool
+        async def get_sport_detail(
+            activity_id: int, offset: int = 0, limit: int = 200
+        ) -> dict[str, object]:
+            """Read up to 1000 cycling, hiking, strength or multisport FIT records and activity links."""
+            try:
+                return await query_service.sport_detail(activity_id, offset, limit)
+            except (ValueError, NotFoundError) as exc:
+                raise _server_error(str(exc)) from exc
+
+        @mcp.tool
+        async def get_sport_vo2max(start: str, end: str) -> dict[str, object]:
+            """Read daily VO2 max observations by sport for up to 366 days inclusive (YYYY-MM-DD)."""
+            try:
+                return await query_service.sport_vo2max(
+                    date.fromisoformat(start), date.fromisoformat(end)
+                )
+            except ValueError as exc:
+                raise _server_error("Invalid VO2 date range") from exc
+
+        @mcp.tool
+        async def get_run_execution(
+            activity_id: int, offset: int = 0, limit: int = 200
+        ) -> dict[str, object]:
+            """Read a recorded run's FIT laps, pauses, zone sources and workout execution.
+
+            Sample pages contain 1–1000 records. Follow fit.next_offset until null.
+            Distance and altitude are metres, speed m/s, cadence_spm steps/min,
+            power watts, stance_time ms, vertical_oscillation mm and device
+            temperature °C. Coordinates and raw files are excluded.
+            """
+            try:
+                return await query_service.run_execution(activity_id, offset, limit)
+            except (ValueError, NotFoundError) as exc:
+                raise _server_error(str(exc)) from exc
+
     @mcp.tool
     async def get_recent_activities(
         days: int,

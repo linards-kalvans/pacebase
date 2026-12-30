@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from datetime import UTC, date, datetime
 from typing import Any
 
+from pacebase.adapters.garmin.sports import normalize_type
 from pacebase.domain.entities import Activity, DailyWellness
 from pacebase.domain.errors import SourcePayloadError
 
@@ -48,7 +49,9 @@ def activity_start(payload: Mapping[str, Any]) -> datetime:
     return start.astimezone(UTC)
 
 
-def map_activity(payload: Mapping[str, Any], *, source: str = "garmin") -> Activity:
+def map_activity(
+    payload: Mapping[str, Any], *, source: str = "garmin", hierarchy: dict[str, str] | None = None
+) -> Activity:
     raw_id = payload.get("activityId")
     if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id <= 0:
         raise SourcePayloadError("Garmin activity missing activityId")
@@ -59,21 +62,15 @@ def map_activity(payload: Mapping[str, Any], *, source: str = "garmin") -> Activ
         activity_type.get("typeKey") if isinstance(activity_type, Mapping) else activity_type
     )
     activity_type = activity_type if isinstance(activity_type, str) else "unknown"
-    activity_type = {
-        "running": "run",
-        "trail_running": "trailrun",
-        "treadmill_running": "treadmill",
-        "cycling": "ride",
-        "walking": "walk",
-        "hiking": "hike",
-        "swimming": "swim",
-        "strength_training": "strengthtraining",
-    }.get(activity_type, activity_type or "unknown")
+    parent = payload.get("parentId")
+    parent_id = str(parent) if type(parent) is int and parent > 0 and parent != raw_id else None
     speed = _optional_number(payload.get("averageSpeed"))
     return Activity(
         source=source,
         external_id=external_id,
-        activity_type=str(activity_type),
+        activity_type=normalize_type(activity_type, hierarchy),
+        provider_type=activity_type,
+        parent_external_id=parent_id,
         start_time=start,
         duration=_optional_int(payload.get("duration")),
         distance=_optional_number(payload.get("distance")),

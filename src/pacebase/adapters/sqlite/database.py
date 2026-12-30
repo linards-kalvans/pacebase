@@ -37,7 +37,7 @@ async def open_database(path: Path) -> AsyncIterator[aiosqlite.Connection]:
         await db.close()
 
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 18
 
 Migration = Callable[[aiosqlite.Connection], Awaitable[None]]
 
@@ -131,6 +131,26 @@ async def _ensure_schema_shapes(db: aiosqlite.Connection) -> None:
         raise
 
 
+@asynccontextmanager
+async def preview_garmin_repair(db: aiosqlite.Connection) -> AsyncIterator[None]:
+    """Allow a schema-16 preview without committing a migration or any repair state."""
+    from pacebase.adapters.sqlite.schema_v17 import apply_v17_schema
+    from pacebase.adapters.sqlite.schema_v18 import apply_v18_schema
+
+    await db.execute("BEGIN")
+    try:
+        version = await _read_user_version(db)
+        if version == 16:
+            await apply_v17_schema(db)
+        if version in (16, 17):
+            await apply_v18_schema(db)
+        elif version != SCHEMA_VERSION:
+            raise ConfigurationError("Repair preview requires schema 16 through 18")
+        yield
+    finally:
+        await db.rollback()
+
+
 async def run_migrations(db: aiosqlite.Connection) -> None:
     """Apply pending schema migrations transactionally and idempotently.
 
@@ -162,6 +182,8 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
     from pacebase.adapters.sqlite.schema_v14 import apply_v14_schema
     from pacebase.adapters.sqlite.schema_v15 import apply_v15_schema
     from pacebase.adapters.sqlite.schema_v16 import apply_v16_schema
+    from pacebase.adapters.sqlite.schema_v17 import apply_v17_schema
+    from pacebase.adapters.sqlite.schema_v18 import apply_v18_schema
 
     migrations: tuple[tuple[int, Migration], ...] = (
         (1, apply_initial_schema),
@@ -180,6 +202,8 @@ async def run_migrations(db: aiosqlite.Connection) -> None:
         (14, apply_v14_schema),
         (15, apply_v15_schema),
         (16, apply_v16_schema),
+        (17, apply_v17_schema),
+        (18, apply_v18_schema),
     )
     if migrations[-1][0] != SCHEMA_VERSION:
         raise RuntimeError(

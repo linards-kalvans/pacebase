@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from pacebase.adapters.sqlite.database import run_migrations
+from pacebase.adapters.sqlite.database import SCHEMA_VERSION, run_migrations
 from pacebase.adapters.sqlite.schema_v15 import ACTIVITY_COLUMNS, WELLNESS_COLUMNS
 
 
@@ -16,7 +16,7 @@ async def test_v15_migration_adds_null_fields_and_is_idempotent(migrated_db):
         assert all(found[name][2] == kind and found[name][3] == 0 for name, kind in columns.items())
     await run_migrations(db)
     cursor = await db.execute("PRAGMA user_version")
-    assert (await cursor.fetchone())[0] == 16
+    assert (await cursor.fetchone())[0] == SCHEMA_VERSION
 
 
 async def test_v15_rollback_on_ddl_error(migrated_db, monkeypatch):

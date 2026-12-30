@@ -14,7 +14,6 @@ import sys
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -67,7 +66,7 @@ class Runtime:
             await self._db_cm.__aexit__(None, None, None)
 
 
-async def build_runtime(settings: Settings | None = None) -> Runtime:
+async def build_runtime(settings: Settings | None = None, *, scheduled: bool = False) -> Runtime:
     """Build a fully-wired runtime asynchronously."""
     cfg = settings or load_settings()
     garmin_client = None
@@ -103,7 +102,21 @@ async def build_runtime(settings: Settings | None = None) -> Runtime:
         raise
 
     repository = SQLiteRepository(db)
+    if cfg.source == "garmin":
+        assert isinstance(source, GarminAdapter)
+        from pacebase.adapters.garmin.sports import cached_hierarchy, refresh_hierarchy
+
+        try:
+            source.hierarchy = (
+                await refresh_hierarchy(garmin_client, repository)
+                if scheduled
+                else await cached_hierarchy(repository)
+            )
+        except BaseException:
+            await db_cm.__aexit__(None, None, None)
+            raise
     sync_service = SyncService(
+        defer_run_files=scheduled and cfg.source == "garmin",
         source=source,
         repository=repository,
         timezone=cfg.timezone,
@@ -224,12 +237,28 @@ def main(
     )
     reimport_parser.add_argument("--start", required=True, type=date.fromisoformat)
     reimport_parser.add_argument("--end", required=True, type=date.fromisoformat)
+    replay = sub.add_parser(
+        "garmin-replay", help="Reclassify archived activities and rebuild run files offline"
+    )
+    replay.add_argument(
+        "--sports-only",
+        action="store_true",
+        help="Rebuild only sport-specific files and VO2 projections",
+    )
     details = sub.add_parser(
         "garmin-details", help="Fetch missing Garmin details for an inclusive date range"
     )
     details.add_argument("--start", required=True, type=date.fromisoformat)
     details.add_argument("--end", required=True, type=date.fromisoformat)
     details.add_argument("--refresh", action="store_true")
+    details.add_argument("--refresh-empty", action="store_true")
+    details.add_argument("--dry-run", action="store_true")
+    details.add_argument(
+        "--sports-only",
+        action="store_true",
+        help="Non-running originals and sport VO2 history only",
+    )
+    details.add_argument("--max-requests", type=int, default=None)
     sub.add_parser("serve", help="Serve the MCP stdio interface")
     sub.add_parser(
         "install-systemd",
@@ -246,6 +275,45 @@ def main(
         return 2
 
     try:
+        if args.command == "garmin-replay" or (args.command == "garmin-details" and args.dry_run):
+            if args.command == "garmin-details" and args.start > args.end:
+                raise ConfigurationError("Invalid date range")
+
+            async def local() -> int:
+                from pacebase.adapters.sqlite.database import preview_garmin_repair
+                from pacebase.adapters.sqlite.sports import replay_types
+                from pacebase.application.garmin_repair import describe_repair, plan_repair
+
+                cfg = load_settings(offline=True)
+                if cfg.source != "garmin" or not cfg.database_path.is_file():
+                    raise ConfigurationError("Existing Garmin database required")
+                async with open_database(cfg.database_path) as db:
+                    await verify_database_source(db, "garmin")
+                    repo = SQLiteRepository(db)
+                    if args.command == "garmin-replay":
+                        await run_migrations(db)
+                        if args.sports_only:
+                            print(json.dumps(await repo.replay_sports()))
+                            return 0
+                        report = await replay_types(repo)
+                        report["sports"] = await repo.replay_sports()
+                        report["fit"] = await repo.replay_fit()
+                        print(json.dumps(report))
+                        return 2 if report["fit"]["failed"] else 0
+                    async with preview_garmin_repair(db):
+                        requests = await plan_repair(
+                            repo,
+                            args.start,
+                            args.end,
+                            cfg.timezone,
+                            refresh_empty=args.refresh_empty,
+                            refresh_all=args.refresh,
+                            sports_only=args.sports_only,
+                        )
+                    print(json.dumps(describe_repair(requests)))
+                    return 0
+
+            return _run_coro(local)
         if args.command == "garmin-details":
             if args.start > args.end:
                 raise ConfigurationError("Invalid date range")
@@ -256,7 +324,15 @@ def main(
                     raise ConfigurationError("Garmin source required")
                 runtime = await build_runtime(settings)
                 try:
-                    return await _details(runtime, args.start, args.end, refresh=args.refresh)
+                    return await _repair_details(
+                        runtime,
+                        args.start,
+                        args.end,
+                        refresh_empty=args.refresh_empty,
+                        refresh_all=args.refresh,
+                        sports_only=args.sports_only,
+                        limit=args.max_requests,
+                    )
                 finally:
                     await runtime.aclose()
 
@@ -284,28 +360,66 @@ def main(
     return 2
 
 
-async def _details(runtime: Runtime, start: date, end: date, *, refresh: bool) -> int:
-    from pacebase.adapters.garmin.details import fetch_activity, fetch_day, project_detail
-    from pacebase.application.detail_sync import sync_details
+async def _repair_details(
+    runtime: Runtime,
+    start: date,
+    end: date,
+    *,
+    refresh_empty: bool = False,
+    refresh_all: bool = False,
+    sports_only: bool = False,
+    recent: date | None = None,
+    reimport: bool = False,
+    limit: int | None = None,
+) -> int:
+    from pacebase.adapters.garmin.repair import repair
+    from pacebase.application.garmin_repair import describe_repair, plan_repair
 
-    try:
-        count = await sync_details(
-            runtime.repository,
-            start=start,
-            end=end,
-            tz=runtime.settings.timezone,
-            activity=partial(fetch_activity, runtime.garmin_client),
-            daily=partial(fetch_day, runtime.garmin_client),
-            project=project_detail,
-            refresh=refresh,
+    if limit is not None and limit < 1:
+        raise ConfigurationError("--max-requests must be positive")
+    requests = await plan_repair(
+        runtime.repository,
+        start,
+        end,
+        runtime.settings.timezone,
+        refresh_empty=refresh_empty,
+        refresh_all=refresh_all,
+        sports_only=sports_only,
+    )
+    if recent is not None or reimport:
+        # Keep recent charts fresh, but leave empty and unsupported resources alone.
+        statuses = await runtime.repository.repair_statuses()
+        refresh = await plan_repair(
+            runtime.repository, recent or start, end, runtime.settings.timezone, refresh_all=True
         )
-    except (SourceAuthenticationError, SourceTransportError, SourcePayloadError) as error:
-        print(
-            f"Garmin details incomplete ({type(error).__name__}). Retry the range with garmin-details.",
-            file=sys.stderr,
-        )
-        return 2
-    print(f"Garmin detail responses saved: {count}", file=sys.stderr)
+        priority = [
+            r
+            for r in refresh
+            if (
+                r.kind in ("activity", "heart_rate", "body_battery", "hrv")
+                or (reimport and r.kind.endswith("_file"))
+            )
+            and (reimport or statuses.get((r.kind, r.identity)) not in ("empty", "unsupported"))
+        ]
+        seen = set(priority)
+        requests = priority + [
+            r for r in requests if r not in seen and not (reimport and r.kind == "file")
+        ]
+        if limit is not None:
+            limit += len(priority)
+    report = describe_repair(requests)
+    if requests:
+        try:
+            report["completed"] = await repair(
+                runtime.repository, runtime.garmin_client, requests, limit=limit
+            )
+        except (SourceAuthenticationError, SourceTransportError, SourcePayloadError) as error:
+            print(
+                f"Garmin repair incomplete ({type(error).__name__}). Retry the range.",
+                file=sys.stderr,
+            )
+            return 2
+    print(json.dumps(report), file=sys.stderr)
     return 0
 
 
@@ -314,7 +428,7 @@ def _run_sync(runtime_factory: RuntimeFactory | None) -> int:
 
     async def go() -> int:
         if runtime_factory is None:
-            runtime = await build_runtime()
+            runtime = await build_runtime(scheduled=True)
             repo, sync_service, _query = (
                 runtime.repository,
                 runtime.sync_service,
@@ -332,8 +446,20 @@ def _run_sync(runtime_factory: RuntimeFactory | None) -> int:
                 and runtime.garmin_client is not None
             ):
                 end = datetime.now(runtime.settings.timezone).date()
-                start = end - timedelta(days=1)
-                detail_status = await _details(runtime, start, end, refresh=True)
+                from pacebase.adapters.garmin.zones import refresh_zones
+
+                try:
+                    await refresh_zones(
+                        runtime.garmin_client, runtime.repository, runtime.settings.timezone
+                    )
+                except SourceAuthenticationError, SourceTransportError, SourcePayloadError:
+                    logging.getLogger(__name__).warning(
+                        "Zone refresh unavailable, retaining existing snapshots"
+                    )
+                oldest = runtime.settings.bootstrap_oldest or end - timedelta(days=29)
+                detail_status = await _repair_details(
+                    runtime, oldest, end, recent=max(oldest, end - timedelta(days=1)), limit=20
+                )
         finally:
             if runtime_factory is None:
                 await runtime.aclose()
@@ -376,7 +502,7 @@ def _run_reimport(
                 and outcome.exit_code == 0
                 and runtime.garmin_client is not None
             ):
-                detail_status = await _details(runtime, start, end, refresh=True)
+                detail_status = await _repair_details(runtime, start, end, reimport=True)
         except ConfigurationError as exc:
             sys.stderr.write(f"pacebase reimport: {exc}\n")
             sys.stderr.flush()

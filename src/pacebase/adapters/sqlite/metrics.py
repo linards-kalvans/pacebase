@@ -26,6 +26,13 @@ async def write_metrics(
         await db.executemany(
             f"UPDATE activities SET {assignments} WHERE source=? AND external_id=?", rows
         )
+    # A ride must never populate running cadence, including on offline backfill.
+    if activities:
+        await db.executemany(
+            """UPDATE activities SET avg_running_cadence_spm=NULL,max_running_cadence_spm=NULL
+            WHERE source=? AND external_id=? AND source='garmin' AND lower(type) IN ('ride','mountainbike','virtualride','gravelride')""",
+            list(activities),
+        )
     if wellness:
         assignments = ", ".join(f"{key}=?" for key in WELLNESS_METRICS)
         await db.executemany(

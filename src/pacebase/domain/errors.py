@@ -15,6 +15,10 @@ class SourceTransportError(Exception):
     """Upstream source transport failed after bounded retries."""
 
 
+class UnsupportedResourceError(SourceTransportError):
+    """An optional provider resource is unavailable."""
+
+
 class SourcePayloadError(Exception):
     """A single provider record is malformed.
 

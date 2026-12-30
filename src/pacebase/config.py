@@ -81,7 +81,7 @@ def _parse_generic_hrv_type(raw: str) -> str | None:
     return value
 
 
-def load_settings(env: Mapping[str, str] | None = None) -> Settings:
+def load_settings(env: Mapping[str, str] | None = None, *, offline: bool = False) -> Settings:
     """Load and validate settings.
 
     When ``env`` is provided, it is used instead of ``os.environ``. This
@@ -102,7 +102,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         raise ConfigurationError("PACEBASE_SOURCE must be intervals or garmin")
     key_name = "GARMIN_PERSONAL_API_KEY" if provider == "garmin" else "INTERVALS_API_KEY"
     raw_key = source.get(key_name, "").strip()
-    if not raw_key:
+    if not raw_key and not offline:
         raise ConfigurationError(f"{key_name} is required and must be non-empty")
 
     base_url = source.get("INTERVALS_API_BASE_URL", "").strip() or DEFAULT_BASE_URL

@@ -75,6 +75,14 @@ class _Reader(Protocol):
 
     async def read_details(self, kind: str, start: str, end: str) -> dict[str, dict[str, Any]]: ...
 
+    async def sport_detail(
+        self, external_id: str, sport: str | None, offset: int, limit: int
+    ) -> dict[str, Any]: ...
+    async def sport_vo2max(self, start: date, end: date) -> list[dict[str, Any]]: ...
+
+    async def fit_detail(self, external_id: str, offset: int, limit: int) -> dict[str, Any]: ...
+    async def zone_comparison(self, external_id: str, tz: Any) -> dict[str, Any]: ...
+
     async def get_streams(self, activity_id: int) -> list[ActivityStream]: ...
 
     async def list_wellness_range(self, start: date, end: date) -> Sequence[DailyWellness]: ...
@@ -319,6 +327,64 @@ class QueryService:
             key = activity.external_id
             detail = (await self._repository.read_details("activity_detail", key, key)).get(key)
         return ActivityResult(activity=activity, streams=list(streams), garmin_detail=detail)
+
+    @property
+    def supports_run_execution(self) -> bool:
+        return self._source == "garmin"
+
+    async def sport_detail(self, activity_id: int, offset: int, limit: int) -> dict[str, Any]:
+        from pacebase.application.garmin_repair import detail_sport
+
+        if not 1 <= limit <= 1000 or not 0 <= offset < 2**63:
+            raise ValueError("Invalid sample page")
+        activity = await self._repository.get_activity_by_id(activity_id)
+        if activity is None or activity.source != "garmin":
+            raise NotFoundError("Garmin activity not found")
+        sport = detail_sport(activity)
+        return {
+            "schema_version": "3.0",
+            "activity_id": activity_id,
+            "sport": sport or activity.category,
+            "parent_external_id": activity.parent_external_id,
+            **await self._repository.sport_detail(activity.external_id, sport, offset, limit),
+        }
+
+    async def sport_vo2max(self, start: date, end: date) -> dict[str, Any]:
+        if not 0 <= (end - start).days < 366:
+            raise ValueError("Expected 1 to 366 inclusive days")
+        return {
+            "schema_version": "3.0",
+            "unit": "mL/kg/min",
+            "measurements": await self._repository.sport_vo2max(start, end),
+        }
+
+    async def run_execution(
+        self, activity_id: int, offset: int = 0, limit: int = 200
+    ) -> dict[str, Any]:
+        from pacebase.analytics.workouts import compare_workout
+
+        if not 1 <= limit <= 1000 or not 0 <= offset < 2**63:
+            raise ValueError("Expected a nonnegative offset and a limit between 1 and 1000")
+        activity = await self._repository.get_activity_by_id(activity_id)
+        if (
+            not self.supports_run_execution
+            or activity is None
+            or activity.source != "garmin"
+            or activity.category != "running"
+        ):
+            raise NotFoundError("Recorded run not found")
+        key = activity.external_id
+        fit = await self._repository.fit_detail(key, offset, limit)
+        projection = (await self._repository.read_details("activity_workout", key, key)).get(key)
+        return {
+            "schema_version": "3.0",
+            "activity_id": activity_id,
+            "provider_type": activity.provider_type,
+            "fit": fit,
+            "zones": await self._repository.zone_comparison(key, self._tz or UTC),
+            "workout_fetched": projection is not None,
+            "execution": compare_workout(projection or {}, fit),
+        }
 
     async def intraday(self, *, start: date, end: date) -> dict[str, Any]:
         if not 0 <= (end - start).days < 7:

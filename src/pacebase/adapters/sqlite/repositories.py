@@ -15,6 +15,9 @@ from typing import Any, cast
 import aiosqlite
 
 from pacebase.adapters.sqlite.metrics import write_metrics
+from pacebase.adapters.sqlite.multisport import MultisportMixin
+from pacebase.adapters.sqlite.repair import RepairMixin, detail_kind, detail_status
+from pacebase.adapters.sqlite.zones import ZoneMixin
 from pacebase.domain.activity_categories import is_running_activity_type
 from pacebase.domain.activity_feedback import ActivityFeedback, ActivityFeedbackView
 from pacebase.domain.entities import (
@@ -44,7 +47,7 @@ from pacebase.domain.entities import (
     TrainingPlan,
     TrainingZone,
 )
-from pacebase.domain.errors import ConflictError, NotFoundError
+from pacebase.domain.errors import ConflictError, NotFoundError, SourcePayloadError
 from pacebase.domain.measurements import ACTIVITY_METRICS, WELLNESS_METRICS
 from pacebase.domain.plan_revisions import (
     plan_creation_diff,
@@ -117,6 +120,8 @@ def _row_to_activity(row: aiosqlite.Row) -> Activity:
         source=row["source"],
         external_id=row["external_id"],
         activity_type=row["type"],
+        provider_type=row["provider_type"],
+        parent_external_id=row["parent_external_id"],
         start_time=datetime.fromisoformat(row["start_time"]),
         source_updated_at=_parse_iso_dt(row["source_updated_at"]),
         duration=row["duration"],
@@ -605,7 +610,7 @@ def _serialized_read[F: Callable[..., Awaitable[Any]]](method: F) -> F:
     return cast(F, wrapper)
 
 
-class SQLiteRepository:
+class SQLiteRepository(RepairMixin, ZoneMixin, MultisportMixin):
     """Async SQLite-backed repository implementing all reader and writer protocols."""
 
     def __init__(self, db: aiosqlite.Connection) -> None:
@@ -653,9 +658,19 @@ class SQLiteRepository:
         return _row_to_activity(row)
 
     @_serialized_read
-    async def list_range(self, start: datetime, end: datetime) -> Sequence[Activity]:
+    async def list_repair_activities(self, start: datetime, end: datetime) -> Sequence[Activity]:
         cursor = await self._db.execute(
             "SELECT * FROM activities WHERE start_time >= ? AND start_time <= ? "
+            "ORDER BY start_time DESC",
+            (_iso(start), _iso(end)),
+        )
+        rows = await cursor.fetchall()
+        return [_row_to_activity(r) for r in rows]
+
+    @_serialized_read
+    async def list_range(self, start: datetime, end: datetime) -> Sequence[Activity]:
+        cursor = await self._db.execute(
+            "SELECT * FROM counted_activities WHERE start_time >= ? AND start_time <= ? "
             "ORDER BY start_time DESC",
             (_iso(start), _iso(end)),
         )
@@ -679,7 +694,7 @@ class SQLiteRepository:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError(f"limit must be a positive integer, got {limit!r}")
         cursor = await self._db.execute(
-            "SELECT * FROM activities WHERE start_time >= ? AND start_time <= ? "
+            "SELECT * FROM counted_activities WHERE start_time >= ? AND start_time <= ? "
             "ORDER BY start_time DESC, source, external_id LIMIT ?",
             (_iso(start), _iso(end), limit + 1),
         )
@@ -691,12 +706,12 @@ class SQLiteRepository:
     async def list_recent(self, since: datetime, sport: str | None = None) -> Sequence[Activity]:
         if sport is None:
             cursor = await self._db.execute(
-                "SELECT * FROM activities WHERE start_time >= ? ORDER BY start_time DESC",
+                "SELECT * FROM counted_activities WHERE start_time >= ? ORDER BY start_time DESC",
                 (_iso(since),),
             )
         else:
             cursor = await self._db.execute(
-                "SELECT * FROM activities WHERE start_time >= ? AND type = ? "
+                "SELECT * FROM counted_activities WHERE start_time >= ? AND type = ? "
                 "ORDER BY start_time DESC",
                 (_iso(since), sport),
             )
@@ -712,7 +727,7 @@ class SQLiteRepository:
     @_serialized_read
     async def latest_activity_start_time(self, *, on_or_before: datetime) -> datetime | None:
         cursor = await self._db.execute(
-            "SELECT start_time FROM activities WHERE start_time <= ? "
+            "SELECT start_time FROM counted_activities WHERE start_time <= ? "
             "ORDER BY start_time DESC LIMIT 1",
             (_iso(on_or_before),),
         )
@@ -956,7 +971,7 @@ class SQLiteRepository:
                     raw.request_path,
                 ),
             )
-            await self._db.execute(
+            change = await self._db.execute(
                 "INSERT INTO garmin_details (kind,external_id,request_path,payload_json,fetched_at) VALUES (?,?,?,?,?) "
                 "ON CONFLICT(kind,external_id,request_path) DO UPDATE SET "
                 "payload_json=excluded.payload_json,fetched_at=excluded.fetched_at "
@@ -969,6 +984,12 @@ class SQLiteRepository:
                     stamp,
                 ),
             )
+
+            kind = detail_kind(raw.entity_type, raw.request_path)
+            if kind and change.rowcount:
+                await self._record_status(
+                    kind, raw.entity_external_id, detail_status(kind, projection)
+                )
 
     @_serialized_read
     async def read_details(self, kind: str, start: str, end: str) -> dict[str, dict[str, Any]]:
@@ -1102,6 +1123,12 @@ class SQLiteRepository:
                     ),
                 )
 
+                if (
+                    raw.source == "garmin"
+                    and raw.entity_type in ("wellness", "vo2_history")
+                    and raw.entity_external_id.startswith("vo2/")
+                ):
+                    await self._project_vo2(raw)
             for activity in activities:
                 await self._upsert_activity(activity)
 
@@ -1128,6 +1155,16 @@ class SQLiteRepository:
                     internal_id = await self._resolve_activity_id_for_streams(
                         external_id, activities
                     )
+                    if internal_id is None:
+                        continue
+                    if (
+                        isinstance(samples, RunStreams)
+                        and samples.raw_payload is not None
+                        and samples.raw_payload.source == "garmin"
+                    ):
+                        from pacebase.adapters.sqlite.fit import replace_fit
+
+                        await replace_fit(self._db, internal_id, samples)
                     # Replace existing streams for this activity (revision semantics).
                     await self._db.execute(
                         "DELETE FROM activity_streams WHERE activity_id = ?",
@@ -1202,6 +1239,49 @@ class SQLiteRepository:
                 activity.perceived_effort,
             ),
         )
+
+        if activity.source == "garmin":
+            await self._update_garmin_type(activity)
+
+    async def _update_garmin_type(self, activity: Activity) -> None:
+        """Update sport metadata in the caller's transaction, keeping every raw revision."""
+        if activity.provider_type is not None:
+            await self._db.execute(
+                "UPDATE activities SET type=?,provider_type=?,parent_external_id=? "
+                "WHERE source=? AND external_id=?",
+                (
+                    activity.activity_type,
+                    activity.provider_type,
+                    activity.parent_external_id,
+                    *activity.identity,
+                ),
+            )
+        from pacebase.application.garmin_repair import detail_sport
+
+        sport = detail_sport(activity) or ""
+        await self._db.execute(
+            "DELETE FROM sport_records WHERE activity_id=(SELECT id FROM activities WHERE source=? AND external_id=?) AND sport<>?",
+            (*activity.identity, sport),
+        )
+        await self._db.execute(
+            "DELETE FROM garmin_repair_state WHERE external_id=? AND kind GLOB '*_file' AND kind<>?",
+            (activity.external_id, sport + "_file"),
+        )
+        if activity.category == "cycling":
+            await self._db.execute(
+                "UPDATE activities SET avg_running_cadence_spm=NULL,max_running_cadence_spm=NULL WHERE source=? AND external_id=?",
+                activity.identity,
+            )
+        if activity.category != "running":
+            for table in ("activity_streams", "garmin_fit_records", "garmin_fit_diagnostics"):
+                await self._db.execute(
+                    f"DELETE FROM {table} WHERE activity_id=(SELECT id FROM activities WHERE source=? AND external_id=?)",
+                    activity.identity,
+                )
+            await self._db.execute(
+                "DELETE FROM garmin_repair_state WHERE kind='file' AND external_id=?",
+                (activity.external_id,),
+            )
 
     async def _upsert_wellness(self, w: DailyWellness) -> None:
         await self._db.execute(
@@ -1307,6 +1387,60 @@ class SQLiteRepository:
                 }
             )
         return normalized, True
+
+    @_serialized_write
+    async def replay_fit(self, external_id: str | None = None) -> dict[str, int]:
+        from pacebase.adapters.sqlite.fit import replay_fit
+
+        return await replay_fit(self._db, external_id)
+
+    @_serialized_read
+    async def fit_detail(
+        self, external_id: str, offset: int = 0, limit: int = 500
+    ) -> dict[str, Any]:
+        from pacebase.adapters.sqlite.fit import read_fit
+
+        return await read_fit(self._db, external_id, offset, limit)
+
+    @_transactional_write
+    async def save_fit(self, external_id: str, streams: RunStreams) -> None:
+        """Persist a downloaded FIT original and its projection in one transaction."""
+        from pacebase.adapters.sqlite.fit import diagnostic, replace_run_streams
+
+        cursor = await self._db.execute(
+            "SELECT id, type FROM activities WHERE source='garmin' AND external_id=?",
+            (external_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None or not is_running_activity_type(row["type"]):
+            raise SourcePayloadError("Garmin running activity not found")
+        if (
+            streams.raw_payload is None
+            or streams.raw_payload.entity_external_id != external_id
+            or streams.raw_payload.entity_type != "activity_file"
+            or streams.raw_payload.source != "garmin"
+        ):
+            raise ValueError("Matching raw FIT payload required")
+        raw = streams.raw_payload
+        await self._db.execute(
+            "INSERT INTO raw_payloads (source,entity_type,entity_external_id,fetch_time,payload_json,request_path,request_cursor) VALUES (?,?,?,?,?,?,?)",
+            (
+                raw.source,
+                raw.entity_type,
+                raw.entity_external_id,
+                _iso(raw.fetch_time),
+                raw.payload_json,
+                raw.request_path,
+                raw.request_cursor,
+            ),
+        )
+        await self._record_status(
+            "file", external_id, "unsupported" if streams.decode_failed else "data"
+        )
+        if streams.decode_failed:
+            await diagnostic(self._db, row["id"], "decode_failed")
+        else:
+            await replace_run_streams(self._db, row["id"], streams)
 
     @_serialized_write
     async def apply_migrations(self) -> None:

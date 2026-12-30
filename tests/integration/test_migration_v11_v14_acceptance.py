@@ -569,7 +569,10 @@ def _snapshot(path: Path) -> dict[str, Any]:
     }
     from pacebase.domain.measurements import ACTIVITY_METRICS, WELLNESS_METRICS
 
-    for table, columns in (("activities", ACTIVITY_METRICS), ("daily_wellness", WELLNESS_METRICS)):
+    for table, columns in (
+        ("activities", (*ACTIVITY_METRICS, "provider_type", "parent_external_id")),
+        ("daily_wellness", WELLNESS_METRICS),
+    ):
         for row in snapshot[table]:
             for name in columns:
                 if name in row:

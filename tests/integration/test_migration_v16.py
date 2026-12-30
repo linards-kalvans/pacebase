@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 
 from pacebase.adapters.sqlite import schema_v16
-from pacebase.adapters.sqlite.database import run_migrations
+from pacebase.adapters.sqlite.database import SCHEMA_VERSION, run_migrations
 
 
 async def test_v16_shapes_and_idempotence(migrated_db):
@@ -29,7 +29,7 @@ async def test_v16_shapes_and_idempotence(migrated_db):
     assert all(row[3] for row in rows)
     await run_migrations(db)
     async with db.execute("PRAGMA user_version") as cursor:
-        assert (await cursor.fetchone())[0] == 16
+        assert (await cursor.fetchone())[0] == SCHEMA_VERSION
 
 
 async def test_v16_rolls_back_partial_ddl(migrated_db, monkeypatch):

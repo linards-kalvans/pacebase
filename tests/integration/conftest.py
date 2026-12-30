@@ -30,7 +30,7 @@ from tests.isolation_guard import (
 _real_build_runtime = cli.build_runtime
 
 
-async def _guard_build_runtime(settings: Any = None) -> Any:
+async def _guard_build_runtime(settings: Any = None, *, scheduled: bool = False) -> Any:
     """Tests-only guard: reject unsafe paths before ``build_runtime`` mkdirs.
 
     The root conftest also guards ``sqlite3.connect``/``aiosqlite.connect``,
@@ -39,7 +39,7 @@ async def _guard_build_runtime(settings: Any = None) -> Any:
     """
     cfg = settings or load_settings()
     assert_database_write_allowed(Path(cfg.database_path), configured_allowed_root())
-    return await _real_build_runtime(settings)
+    return await _real_build_runtime(settings, scheduled=scheduled)
 
 
 cli.build_runtime = _guard_build_runtime

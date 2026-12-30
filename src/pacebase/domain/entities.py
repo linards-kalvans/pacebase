@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from pacebase.domain.activity_categories import (
     CATEGORY_ORDER,
@@ -35,6 +36,8 @@ class Activity:
     source: str = "intervals"
     external_id: str = ""
     activity_type: str = ""
+    provider_type: str | None = None
+    parent_external_id: str | None = None
     start_time: datetime | None = None
     source_updated_at: datetime | None = None
     duration: int | None = None  # seconds
@@ -233,6 +236,10 @@ class RunStreams:
     seconds per kilometre; ``hr`` is beats per minute.
     """
 
+    fit_samples: list[dict[str, Any]] = field(default_factory=list)
+    fit_laps: list[dict[str, Any]] = field(default_factory=list)
+    fit_sessions: list[dict[str, Any]] = field(default_factory=list)
+    fit_events: list[dict[str, Any]] = field(default_factory=list)
     dynamics: Mapping[str, float] = field(default_factory=dict)
     decode_failed: bool = False
     raw_payload: RawPayload | None = field(default=None, repr=False)

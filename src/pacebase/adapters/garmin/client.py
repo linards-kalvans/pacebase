@@ -16,6 +16,7 @@ from pacebase.domain.errors import (
     SourceAuthenticationError,
     SourcePayloadError,
     SourceTransportError,
+    UnsupportedResourceError,
 )
 
 BASE_URL = "https://personal.connectapi.garmin.com"
@@ -104,6 +105,8 @@ class GarminClient:
                 if attempt < 3:
                     await self._sleep(delay if delay is not None else 2**attempt)
                     continue
+            if status in (404, 410, 501):
+                raise UnsupportedResourceError("Garmin resource unavailable")
             if not 200 <= status < 300:
                 raise SourceTransportError(f"Garmin request failed ({status})")
             return response

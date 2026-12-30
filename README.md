@@ -198,17 +198,35 @@ weigh-in can use the latest entry when the full list is absent.
 
 ### Garmin details
 
-After a successful core sync the CLI refreshes today and yesterday in the
-athlete timezone. A successful reimport refreshes its requested dates.
-Each activity and each day's three charts commit independently. Detail errors
-return exit code 2 and preserve the completed core sync. To resume an older
-range without repeating completed requests, run the following command.
-Add `--refresh` to request fresh data, including dates with empty charts.
+See [multisport storage and historical sync](docs/garmin-api-coverage.md#multisport-rollout-and-contract-review) for schema 18, sport-specific FIT records and VO₂ max.
+
+
+With `PACEBASE_SOURCE=garmin`, back up the Garmin database before upgrading.
+Read the [schema 17 rollout, rollback and MCP contract](docs/garmin-api-coverage.md#run-execution-and-rollout).
+The first two commands below run offline without an API key. Replay updates
+stored types and FIT projections. Dry run reports gaps without saving changes.
+Use the base database path in settings. Pacebase adds the Garmin suffix.
 
 ```bash
-uv run pacebase garmin-details --start 2026-11-24 --end 2026-12-21
+uv run pacebase garmin-replay
+uv run pacebase garmin-details --start 2026-11-24 --end 2026-12-21 --dry-run
+uv run pacebase garmin-details --start 2026-11-24 --end 2026-12-21 --max-requests 50
 ```
 
+Scheduled CLI sync refreshes the sport hierarchy and, after core success,
+observes heart rate zones. It refreshes recent activity details and daily
+charts for today and yesterday and repairs up to 20 additional missing
+resources newest first within the bootstrap window. Run files and attached
+workouts share this budget. Each successful resource commits separately.
+Detail transport errors return exit code 2 and preserve core progress.
+Request counts exclude authentication and transport retries.
+
+Repeat the date-range command to resume. Add `--refresh-empty` to include
+empty responses or `--refresh` to request everything in the range, including
+originals and unsupported resources. Reimport refreshes its requested dates.
+
+- `get_run_execution(activity_id, offset=0, limit=200)` returns a page of
+  recorded samples, laps, pauses, zone sources and workout execution.
 - `get_activity` returns `activity.garmin_detail` with selected measurements
   and Garmin split summaries. An unfetched detail is null.
 - `get_daily_wellness(start, end, include_intraday=true)` accepts up to seven

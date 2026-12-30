@@ -87,11 +87,13 @@ class SyncService:
         timezone: Any = None,
         generic_hrv_type: str | None = None,
         bootstrap_oldest: date | None = None,
+        defer_run_files: bool = False,
     ) -> None:
         # ``timezone`` is intentionally untyped so legacy callers
         # (and tests that pre-date the date-window model) can pass
         # ``None`` while CLI wires the real ``ZoneInfo``.
         self._source = source
+        self._defer_run_files = defer_run_files
         self._bootstrap_oldest = bootstrap_oldest
         self._repository = repository
         self._window_planner = window_planner
@@ -312,6 +314,14 @@ class SyncService:
                             activity = self._source.map_activity(item, source=self._source.name)
                             valid_activities.append(activity)
                             if is_running_activity_type(activity.activity_type):
+                                if self._defer_run_files and request_kind == "scheduled":
+                                    # Detail repair owns originals. Keep previously decoded dynamics.
+                                    if activity.external_id in metrics:
+                                        metrics[activity.external_id] = _combine_measurements(
+                                            metrics[activity.external_id],
+                                            RunStreams(decode_failed=True),
+                                        )
+                                    continue
                                 streams = await self._source.run_streams(activity.external_id)
                                 if streams is not None:
                                     if streams.decode_failed:
